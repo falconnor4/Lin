@@ -1538,8 +1538,30 @@ static void builtin_list(void) {
   lin_list_cons_id = lin_ctor_lookup("list.cons"); lin_list_nil_id = lin_ctor_lookup("list.nil");
 }
 
+/* The native cache (compiled units, kernels, a program's forms) where the drivers look for it: LIN_NATIVE_CACHE,
+   else XDG_CACHE_HOME or HOME's .cache.  When that one cannot be made -- a build sandbox's HOME is
+   /homeless-shelter, unwritable -- every compile would fail and every program fall to the net, which is right
+   but can be minutes where it was milliseconds (test/seq.lin, measured).  Then the cache is the temporary
+   directory's instead, said once through LIN_NATIVE_CACHE so every driver agrees. */
+static void native_cache_check(void) {
+  const char *env = getenv("LIN_NATIVE_CACHE"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+  if (env && env[0]) return;
+  const char *dir = xdg && xdg[0] ? lin_internf("%s/lin/native", xdg) : home && home[0] ? lin_internf("%s/.cache/lin/native", home) : NULL;
+  if (dir) {
+    size_t L = strlen(dir) + 1; char p[L]; memcpy(p, dir, L);
+    for (char *c = p + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(p, 0700); *c = '/'; }
+    mkdir(p, 0700);
+    if (!access(dir, W_OK)) return;
+  }
+  const char *tmp = getenv("TMPDIR");
+  const char *fb = lin_internf("%s/lin-native-%u", tmp && tmp[0] ? tmp : "/tmp", (unsigned)getuid());
+  mkdir(fb, 0700);
+  setenv("LIN_NATIVE_CACHE", fb, 1);
+}
+
 int main(int argc, char **argv) {
   bump_stack();
+  native_cache_check();
   lin_domains_init();
   builtin_list();
   /* No driver is loaded by default: the core runs pure Lin, and a program asks for an accelerator
