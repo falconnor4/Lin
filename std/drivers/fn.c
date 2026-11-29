@@ -37,6 +37,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
@@ -2573,7 +2574,12 @@ static int run_cc(const char *src, const char *so) {
   const char *cc = getenv("LIN_NATIVE_CC"); if (!cc || !cc[0]) cc = "cc";
   pid_t pid = fork();
   if (pid < 0) return 0;
-  if (pid == 0) { execlp(cc, cc, "-O3", "-march=native", "-ffp-contract=off", "-w", "-fPIC", "-shared", "-pthread", "-o", so, src, "-lm", (char *)NULL); _exit(127); }
+  if (pid == 0) {
+    /* The compiler's chatter is never the program's output: a wrapper's notes (nix's "Skipping impure flag
+       -march=native") landed in what a program printed.  Its diagnostics are kept under LIN_FN_DEBUG. */
+    int nul = open("/dev/null", O_WRONLY);
+    if (nul >= 0) { dup2(getenv("LIN_FN_DEBUG") ? 2 : nul, 1); if (!getenv("LIN_FN_DEBUG")) dup2(nul, 2); }
+    execlp(cc, cc, "-O3", "-march=native", "-ffp-contract=off", "-w", "-fPIC", "-shared", "-pthread", "-o", so, src, "-lm", (char *)NULL); _exit(127); }
   int st = 0;
   return waitpid(pid, &st, 0) >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
