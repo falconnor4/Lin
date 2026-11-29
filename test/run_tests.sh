@@ -45,7 +45,7 @@ for f in test/levels.lin test/basics.lin test/booleans.lin test/combinators.lin 
 done
 
 printf "[Tier 2: Foreign Function Interface & System Drivers]\n"
-for f in test/float_share.lin test/ffi.lin test/ffi_advanced.lin test/ffi_systems.lin test/driver_gpu.lin test/gpu_dispatch.lin test/unison.lin test/simd_fold.lin; do
+for f in test/float_share.lin test/ffi.lin test/ffi_advanced.lin test/ffi_systems.lin test/driver_gpu.lin test/gpu_dispatch.lin test/unison.lin test/simd_fold.lin test/redeclare_value.lin; do
   run_test "$f"
 done
 

@@ -822,6 +822,17 @@ static void process_def(Term *t) {
   } else {
     d->name = t->name;
   }
+  /* A NAME DECLARED AGAIN (the latest declaration wins: a library module loaded after a program, or one that
+     declares the same datatype as another).  The definitions' cached expansions may hold a VALUE MARKER for it
+     (expand_def: a reference standing for the precompiled value of the definition of that name) -- read again,
+     the name now finds this new definition, which has no value yet, and the marker has no body to fall back on.
+     So the caches are dropped and rebuilt against the definitions as they now are; what was already compiled
+     into a net keeps the definition it was compiled with. */
+  if (!dsn && lookup_raw(d->name))                 /* (never under an expansion: its own cache entries are in use) */
+    for (int i = 0; i < ndefs - 1; i++) {
+      term_free(defs[i].expanded); defs[i].expanded = NULL;
+      term_free(defs[i].expanded_sh); defs[i].expanded_sh = NULL;
+    }
   def_index((int)(d - defs));
   d->sch = sch; d->typed = (t->type == TDEFX); d->rec = rec; d->raw = NULL;
   /* A self-referential body becomes the standard fixpoint `Y (\name. body)`.  The binder carries
