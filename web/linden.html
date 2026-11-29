@@ -19,8 +19,15 @@
   canvas { display: block; width: 100%; max-width: 800px; image-rendering: pixelated; background: #000; border-radius: 8px; border: 1px solid var(--line); touch-action: none; }
   #status { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
   pre { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--err); white-space: pre-wrap; margin: 8px 0 0; }
-  .pad { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-  .pad button { min-width: 56px; min-height: 44px; }
+  /* touch controls: a d-pad on the left, the buttons on the right; shown on touch screens only */
+  .pad { display: none; justify-content: space-between; align-items: center; margin-top: 12px; gap: 16px; user-select: none; -webkit-user-select: none; touch-action: none; }
+  @media (pointer: coarse) { .pad { display: flex; } }
+  .dpad { display: grid; grid-template-columns: repeat(3, 56px); grid-template-rows: repeat(3, 56px); gap: 4px; }
+  .dpad [data-k="4"] { grid-column: 2; grid-row: 1; } .dpad [data-k="1"] { grid-column: 1; grid-row: 2; }
+  .dpad [data-k="2"] { grid-column: 3; grid-row: 2; } .dpad [data-k="8"] { grid-column: 2; grid-row: 3; }
+  .acts { display: grid; grid-template-columns: repeat(2, 64px); gap: 8px; }
+  .acts [data-k="64"] { grid-column: span 2; min-height: 40px; }
+  .pad button { min-width: 0; min-height: 56px; font-size: 18px; touch-action: none; }
   kbd { font: 12px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; background: var(--panel); }
 </style>
 </head>
@@ -28,7 +35,7 @@
 <main>
   <h1>Linden</h1>
   <p class="sub"><a href="index.html">Lin playground</a></p>
-  <p class="sub">A Lin game, its frames computed by the Lin engine compiled to WebAssembly. Arrows or <kbd>WASD</kbd> to move, <kbd>Space</kbd>/<kbd>Z</kbd>, <kbd>X</kbd>, <kbd>Enter</kbd>.</p>
+  <p class="sub">A Lin game, its frames computed by the Lin engine compiled to WebAssembly. Arrows or <kbd>WASD</kbd> to move, <kbd>Space</kbd>/<kbd>Z</kbd>, <kbd>X</kbd>, <kbd>Enter</kbd> -- or a gamepad, or the buttons on a touch screen.</p>
   <div class="bar">
     <select id="game" aria-label="Game"></select>
     <button class="run" id="start" disabled>Start</button>
@@ -36,8 +43,8 @@
   </div>
   <canvas id="screen" width="160" height="120" tabindex="0" aria-label="Game screen"></canvas>
   <div class="pad" aria-label="Touch controls">
-    <button data-k="1">◀</button><button data-k="2">▶</button><button data-k="4">▲</button><button data-k="8">▼</button>
-    <button data-k="16">A</button><button data-k="32">B</button><button data-k="64">Start</button>
+    <div class="dpad"><button data-k="4" aria-label="Up">▲</button><button data-k="1" aria-label="Left">◀</button><button data-k="2" aria-label="Right">▶</button><button data-k="8" aria-label="Down">▼</button></div>
+    <div class="acts"><button data-k="32">B</button><button data-k="16">A</button><button data-k="64">Start</button></div>
   </div>
   <pre id="err"></pre>
 </main>
@@ -48,6 +55,33 @@ const $ = (id) => document.getElementById(id);
 const KEYS = { ArrowLeft: 1, KeyA: 1, ArrowRight: 2, KeyD: 2, ArrowUp: 4, KeyW: 4, ArrowDown: 8, KeyS: 8,
                Space: 16, KeyZ: 16, KeyX: 32, ShiftLeft: 32, ShiftRight: 32, Enter: 64 };
 let held = 0, touch = 0, lin = null, raf = 0, mouse = [0, 0, 0];
+// A gamepad, in the standard mapping: the left stick or the d-pad, A/B, Start.
+function pad() {
+  let k = 0;
+  for (const g of navigator.getGamepads ? navigator.getGamepads() : []) {
+    if (!g) continue;
+    const b = (i) => g.buttons[i] && g.buttons[i].pressed, ax = g.axes[0] || 0, ay = g.axes[1] || 0;
+    if (ax < -0.5 || b(14)) k |= 1; if (ax > 0.5 || b(15)) k |= 2; if (ay < -0.5 || b(12)) k |= 4; if (ay > 0.5 || b(13)) k |= 8;
+    if (b(0)) k |= 16; if (b(1) || b(2)) k |= 32; if (b(9)) k |= 64;
+  }
+  return k;
+}
+// Sound: Linden mixes it (examples/linden/linden.c, SOUND); the page asks for the next samples a little ahead of
+// the audio clock and queues them.  The context starts on the Start click: a page may not make sound before one.
+let audio = null, audioAt = 0;
+function sound() {
+  if (!audio || !lin) return;
+  const rate = lin._linden_rate(), ahead = audio.currentTime + 0.1;
+  if (audioAt < audio.currentTime) audioAt = audio.currentTime + 0.02;
+  while (audioAt < ahead) {
+    const n = 1024, p = lin._linden_audio(n);
+    if (!p) { audioAt = ahead; break; }                      // (nothing has sounded yet)
+    const s = new Int16Array(lin.HEAPU8.buffer, p, n), buf = audio.createBuffer(1, n, rate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = s[i] / 32768;
+    const src = audio.createBufferSource(); src.buffer = buf; src.connect(audio.destination); src.start(audioAt);
+    audioAt += n / rate;
+  }
+}
 addEventListener('keydown', (e) => { const k = KEYS[e.code]; if (k && lin) { held |= k; e.preventDefault(); } });
 addEventListener('keyup', (e) => { const k = KEYS[e.code]; if (k) held &= ~k; });
 addEventListener('blur', () => { held = 0; touch = 0; });
@@ -75,7 +109,8 @@ function blit() {
   cx.putImageData(img, 0, 0);
 }
 async function start() {
-  cancelAnimationFrame(raf); $('err').textContent = ''; $('start').disabled = true; $('status').textContent = 'starting…';
+  cancelAnimationFrame(raf); $('err').textContent = '';
+  try { if (!audio) audio = new AudioContext(); if (audio.state === 'suspended') audio.resume(); audioAt = 0; } catch { audio = null; } $('start').disabled = true; $('status').textContent = 'starting…';
   try {
     const src = await (await fetch('./dist/games/' + $('game').value)).text();
     lin = await createLin({ locateFile: (p) => './dist/' + p, print: () => {}, printErr: (s) => { $('err').textContent += s + '\n'; } });
@@ -87,9 +122,9 @@ async function start() {
     // shows its next picture, draw that.
     let n = 0, ms = 0, last = performance.now();
     const tick = () => {
-      lin._linden_input(held | touch, mouse[0], mouse[1], mouse[2]);
+      lin._linden_input(held | touch | pad(), mouse[0], mouse[1], mouse[2]);
       const t0 = performance.now(), alive = lin._lin_resume(); ms += performance.now() - t0; n++;
-      blit();
+      blit(); sound();
       if (performance.now() - last > 500) { $('status').textContent = `${(ms / n).toFixed(1)} ms of Lin per frame`; n = 0; ms = 0; last = performance.now(); }
       if (alive) raf = requestAnimationFrame(tick); else { $('status').textContent = 'the game ended'; $('start').disabled = false; }
     };

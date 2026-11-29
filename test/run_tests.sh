@@ -197,6 +197,16 @@ else
 fi
 rm -f "$LT_LOG"
 
+# Tier 2.798: Linden's sprites (pixel art, PNG files) and sound, and the tutorial game that uses them: the same
+# picture and sound compiled on one thread or four and on the net (test/linden_assets.sh).
+LA_LOG=$(mktemp)
+if bash test/linden_assets.sh "$LIN_BIN" >"$LA_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/linden_assets.sh ($(tail -1 "$LA_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_assets.sh"; cat "$LA_LOG"
+fi
+rm -f "$LA_LOG"
+
 # Tier 2.795: effects that loop, their state read into compiled units each turn (test/io_loop.sh).
 # ----------------------------------------------------------------------------
 IL_LOG=$(mktemp)

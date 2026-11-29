@@ -27,6 +27,8 @@
  *     6 x y ch s c            one character (its code)
  *     7 x y w h c             rectangle outline
  *     8 x y w h p...          an image: w*h pixels, row by row (what a game renders itself -- a 3D view)
+ *     9 x y id flags s        sprite `id` (see SPRITES); flags 1 mirror left-right, 2 top-bottom; s pixels a pixel
+ *    10 wave f0 f1 ms vol     a sound starts (see SOUND): 0 square 1 triangle 2 saw 3 noise, Hz, ms, percent
  *
  * Colours are 0xRRGGBB.  A command cut short by the end of the list is ignored, as is an unknown op
  * (which ends the frame: its length is not known, so nothing after it can be read).
@@ -37,6 +39,7 @@
  *
  *     linden_mouse   x + 65536*y + 2^32*buttons, in frame pixels
  *     linden_ticks   milliseconds since the first frame
+ *     linden_sprite  sprites, each 0 and a string of pixel art or 1 and a PNG file's path: how many there are
  *
  * THREE PLACES A FRAME CAN GO, one rasteriser (a 0xRRGGBB buffer of W*H):
  *   an X11 window      when there is a display: scaled up, paced to LINDEN_FPS (default 60).
@@ -162,6 +165,262 @@ static void draw_num(int64_t x, int64_t y, int64_t n, int64_t s, uint32_t c) {
   for (int i = 0; i < len; i++) draw_char(x + i * 4 * s, y, buf[i], s, c);
 }
 
+/* ---------------- sprites ----------------
+ * A sprite is a picture the plugin keeps, made once when the game starts (linden.lin's `game_with`) and drawn by
+ * its number as often as a frame likes: what a frame sends for it is five words, not its pixels.  Its pixels are
+ * 0x01RRGGBB where opaque and 0 where not -- a sprite has holes, the frame under it shows through.
+ * Two ways to make one:
+ *   pixel art, a string: rows split by '/' or a newline, a character a pixel -- '0'..'9' 'a'..'f' the sixteen
+ *     colours of the palette below, '.' (or ' ') a hole.  A row shorter than the widest is holes to the right.
+ *   a PNG file, by its path: 8-bit grey, grey+alpha, RGB, RGBA, or a palette (1, 2, 4 or 8 bits, with tRNS),
+ *     not interlaced.  A pixel less than half opaque is a hole. */
+typedef struct { int w, h; uint32_t *px; } Sprite;
+static Sprite *sprites; static int nsprites, csprites;
+static const uint32_t palette[16] = {
+  0x000000, 0xffffff, 0x4a4a52, 0xa8a8b0, 0xd9402b, 0xf08a24, 0xf5d547, 0x8fd14f,
+  0x2f8f3a, 0x1f4d2b, 0x5fb8e8, 0x2e5fb8, 0x1d2a5a, 0x8a4fb8, 0xf29ac2, 0x8a5a33,
+};
+static int sprite_add(int w, int h, uint32_t *px) {
+  if (nsprites == csprites) {
+    int c = csprites ? csprites * 2 : 16; Sprite *t = realloc(sprites, sizeof *t * (size_t)c);
+    if (!t) { free(px); return -1; }
+    sprites = t; csprites = c;
+  }
+  sprites[nsprites] = (Sprite){ w, h, px };
+  return nsprites++;
+}
+static int sprite_art(const char *s) {
+  int w = 0, h = 0, x = 0, n;
+  while (*s == '\n') s++;                                  /* (a string written from its next line) */
+  n = (int)strlen(s);
+  for (int i = 0; i <= n; i++) {
+    int c = i < n ? (unsigned char)s[i] : '/';
+    if (c == '/' || c == '\n') { if (x || i < n) { if (x > w) w = x; h++; } x = 0; }
+    else if (c != '\r' && c != '\t') x++;
+  }
+  if (!w || !h) return -1;
+  uint32_t *px = calloc((size_t)w * h, sizeof *px); if (!px) return -1;
+  int y = 0; x = 0;
+  for (int i = 0; i < n; i++) {
+    int c = (unsigned char)s[i];
+    if (c == '/' || c == '\n') { y++; x = 0; continue; }
+    if (c == '\r' || c == '\t') continue;
+    int k = c >= '0' && c <= '9' ? (int)(c - '0') : c >= 'a' && c <= 'f' ? (int)(c - 'a' + 10) : c >= 'A' && c <= 'F' ? (int)(c - 'A' + 10) : -1;
+    if (k >= 0 && y < h) px[(size_t)y * w + x] = 0x01000000u | palette[k];
+    x++;
+  }
+  return sprite_add(w, h, px);
+}
+
+/* inflate (RFC 1951): what a PNG's pixels are compressed with. */
+typedef struct { const unsigned char *p; size_t n, pos; unsigned bit; unsigned char *out; size_t on, oc; } Inf;
+static int inf_bit(Inf *z) {
+  if (z->pos >= z->n) return -1;
+  int b = z->p[z->pos] >> z->bit & 1;
+  if (++z->bit == 8) { z->bit = 0; z->pos++; }
+  return b;
+}
+static int inf_bits(Inf *z, int k) { int v = 0; for (int i = 0; i < k; i++) { int b = inf_bit(z); if (b < 0) return -1; v |= b << i; } return v; }
+static int inf_put(Inf *z, unsigned char c) {
+  if (z->on == z->oc) { size_t c2 = z->oc ? z->oc * 2 : 65536; unsigned char *t = realloc(z->out, c2); if (!t) return 0; z->out = t; z->oc = c2; }
+  z->out[z->on++] = c; return 1;
+}
+/* a canonical Huffman code: counts per length and the symbols in order (lengths up to 15, the format's) */
+typedef struct { short count[16], sym[288]; } Huff;
+static void huff_build(Huff *h, const unsigned char *len, int n) {
+  short offs[16]; memset(h->count, 0, sizeof h->count);
+  for (int i = 0; i < n; i++) h->count[len[i]]++;
+  h->count[0] = 0; offs[1] = 0;
+  for (int i = 1; i < 15; i++) offs[i + 1] = (short)(offs[i] + h->count[i]);
+  for (int i = 0; i < n; i++) if (len[i]) h->sym[offs[len[i]]++] = (short)i;
+}
+static int huff_dec(Inf *z, const Huff *h) {
+  int code = 0, first = 0, idx = 0;
+  for (int l = 1; l < 16; l++) {
+    int b = inf_bit(z); if (b < 0) return -1;
+    code |= b; int c = h->count[l];
+    if (code - c < first) return h->sym[idx + (code - first)];
+    idx += c; first += c; first <<= 1; code <<= 1;
+  }
+  return -1;
+}
+static const short len_base[] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+static const short len_extra[] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+static const short dist_base[] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+static const short dist_extra[] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+static int inf_block(Inf *z, const Huff *lit, const Huff *dist) {
+  for (;;) {
+    int s = huff_dec(z, lit);
+    if (s < 0) return 0;
+    if (s < 256) { if (!inf_put(z, (unsigned char)s)) return 0; continue; }
+    if (s == 256) return 1;
+    s -= 257; if (s >= 29) return 0;
+    int e = inf_bits(z, len_extra[s]); if (e < 0) return 0;
+    int len = len_base[s] + e, d = huff_dec(z, dist);
+    if (d < 0 || d >= 30) return 0;
+    int de = inf_bits(z, dist_extra[d]); if (de < 0) return 0;
+    size_t back = (size_t)(dist_base[d] + de);
+    if (back > z->on) return 0;
+    for (int i = 0; i < len; i++) if (!inf_put(z, z->out[z->on - back])) return 0;
+  }
+}
+static int inflate_all(Inf *z) {
+  for (;;) {
+    int last = inf_bit(z), type = inf_bits(z, 2);
+    if (last < 0 || type < 0) return 0;
+    if (type == 0) {
+      if (z->bit) { z->bit = 0; z->pos++; }
+      if (z->pos + 4 > z->n) return 0;
+      unsigned len = z->p[z->pos] | z->p[z->pos + 1] << 8; z->pos += 4;
+      if (z->pos + len > z->n) return 0;
+      for (unsigned i = 0; i < len; i++) if (!inf_put(z, z->p[z->pos + i])) return 0;
+      z->pos += len;
+    } else if (type == 1) {
+      static Huff fl, fd; static int made;
+      if (!made) {
+        unsigned char l[288];
+        for (int i = 0; i < 288; i++) l[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+        huff_build(&fl, l, 288);
+        for (int i = 0; i < 30; i++) l[i] = 5;
+        huff_build(&fd, l, 30); made = 1;
+      }
+      if (!inf_block(z, &fl, &fd)) return 0;
+    } else if (type == 2) {
+      int hl = inf_bits(z, 5), hd = inf_bits(z, 5), hc = inf_bits(z, 4);
+      if (hl < 0 || hd < 0 || hc < 0) return 0;
+      hl += 257; hd += 1; hc += 4;
+      static const unsigned char ord[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+      unsigned char cl[19] = {0}, l[320] = {0};
+      for (int i = 0; i < hc; i++) { int v = inf_bits(z, 3); if (v < 0) return 0; cl[ord[i]] = (unsigned char)v; }
+      Huff ch; huff_build(&ch, cl, 19);
+      for (int i = 0; i < hl + hd;) {
+        int s = huff_dec(z, &ch); if (s < 0) return 0;
+        if (s < 16) { l[i++] = (unsigned char)s; continue; }
+        int rep, v = 0;
+        if (s == 16) { if (!i) return 0; v = l[i - 1]; rep = 3 + inf_bits(z, 2); }
+        else if (s == 17) rep = 3 + inf_bits(z, 3);
+        else rep = 11 + inf_bits(z, 7);
+        if (rep < 3 || i + rep > hl + hd) return 0;
+        while (rep--) l[i++] = (unsigned char)v;
+      }
+      Huff lit, dist; huff_build(&lit, l, hl); huff_build(&dist, l + hl, hd);
+      if (!inf_block(z, &lit, &dist)) return 0;
+    } else return 0;
+    if (last) return 1;
+  }
+}
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static int paeth(int a, int b, int c) { int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c); return pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+static int sprite_png(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) { fprintf(stderr, "linden: cannot open '%s'\n", path); return -1; }
+  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+  unsigned char *b = sz > 8 ? malloc((size_t)sz) : NULL;
+  if (!b || fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); fclose(f); fprintf(stderr, "linden: cannot read '%s'\n", path); return -1; }
+  fclose(f);
+  int id = -1; unsigned char *idat = NULL; size_t nidat = 0;
+  uint32_t w = 0, h = 0; int depth = 0, ctype = -1, inter = 0, npal = 0;
+  uint32_t pal[256]; for (int i = 0; i < 256; i++) pal[i] = 0xff000000u;
+  Inf z = {0};
+  if (memcmp(b, "\x89PNG\r\n\x1a\n", 8)) goto bad;
+  for (size_t at = 8; at + 12 <= (size_t)sz;) {
+    uint32_t len = be32(b + at); const unsigned char *t = b + at + 4, *d = b + at + 8;
+    if (at + 12 + len > (size_t)sz) goto bad;
+    if (!memcmp(t, "IHDR", 4) && len >= 13) { w = be32(d); h = be32(d + 4); depth = d[8]; ctype = d[9]; inter = d[12]; }
+    else if (!memcmp(t, "PLTE", 4)) { npal = (int)len / 3; for (int i = 0; i < npal && i < 256; i++) pal[i] = 0xff000000u | (uint32_t)d[i*3] << 16 | (uint32_t)d[i*3+1] << 8 | d[i*3+2]; }
+    else if (!memcmp(t, "tRNS", 4) && ctype == 3) { for (uint32_t i = 0; i < len && i < 256; i++) pal[i] = (pal[i] & 0xffffff) | (uint32_t)d[i] << 24; }
+    else if (!memcmp(t, "IDAT", 4)) { unsigned char *q = realloc(idat, nidat + len); if (!q) goto bad; idat = q; memcpy(idat + nidat, d, len); nidat += len; }
+    else if (!memcmp(t, "IEND", 4)) break;
+    at += 12 + len;
+  }
+  int chans = ctype == 0 ? 1 : ctype == 2 ? 3 : ctype == 3 ? 1 : ctype == 4 ? 2 : ctype == 6 ? 4 : 0;
+  if (!w || !h || !chans || inter || !idat || nidat < 2 || (ctype != 3 && depth != 8) || (ctype == 3 && depth != 1 && depth != 2 && depth != 4 && depth != 8)) {
+    fprintf(stderr, "linden: '%s': only 8-bit (or palette) non-interlaced PNGs are read\n", path); goto out;
+  }
+  size_t stride = ((size_t)w * chans * depth + 7) / 8, bpp = (size_t)(chans * depth + 7) / 8;
+  z.p = idat + 2; z.n = nidat - 2;                       /* (past the zlib header; the checksum after is not checked) */
+  if (!inflate_all(&z) || z.on < (stride + 1) * h) goto bad;
+  unsigned char *prev = calloc(stride, 1); uint32_t *px = calloc((size_t)w * h, sizeof *px);
+  if (!prev || !px) { free(prev); free(px); goto bad; }
+  for (uint32_t y = 0; y < h; y++) {
+    unsigned char *row = z.out + y * (stride + 1), ft = row[0]; row++;
+    for (size_t i = 0; i < stride; i++) {
+      int a = i >= bpp ? row[i - bpp] : 0, up = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
+      row[i] = (unsigned char)(row[i] + (ft == 1 ? a : ft == 2 ? up : ft == 3 ? (a + up) / 2 : ft == 4 ? paeth(a, up, c) : 0));
+    }
+    for (uint32_t x = 0; x < w; x++) {
+      uint32_t argb;
+      if (ctype == 3) { int k = (int)(x * depth), v = row[k >> 3] >> (8 - depth - (k & 7)) & ((1 << depth) - 1); argb = pal[v]; }
+      else { const unsigned char *p = row + x * chans;
+        argb = ctype == 0 ? 0xff000000u | p[0] * 0x010101u : ctype == 4 ? (uint32_t)p[1] << 24 | p[0] * 0x010101u
+             : ctype == 2 ? 0xff000000u | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2] : (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]; }
+      px[(size_t)y * w + x] = (argb >> 24) >= 128 ? 0x01000000u | (argb & 0xffffff) : 0;
+    }
+    memcpy(prev, row, stride);
+  }
+  free(prev);
+  id = sprite_add((int)w, (int)h, px);
+  goto out;
+bad:
+  fprintf(stderr, "linden: '%s' is not a PNG this can read\n", path);
+out:
+  free(z.out); free(idat); free(b);
+  return id;
+}
+/* a sprite at x y: flags 1 mirrors it left to right, 2 top to bottom; s pixels per pixel */
+static void draw_sprite(int64_t x, int64_t y, int64_t id, int64_t flags, int64_t s) {
+  if (id < 0 || id >= nsprites || s < 1 || !sprites[id].px) return;
+  const Sprite *sp = &sprites[id];
+  for (int j = 0; j < sp->h; j++) for (int i = 0; i < sp->w; i++) {
+    uint32_t c = sp->px[(size_t)((flags & 2) ? sp->h - 1 - j : j) * sp->w + ((flags & 1) ? sp->w - 1 - i : i)];
+    if (c) fill_rect(x + i * s, y + j * s, s, s, c & 0xffffff);
+  }
+}
+
+/* ---------------- sound ----------------
+ * A frame can carry sounds as it carries pictures: `10 wave f0 f1 ms vol` starts one when the frame is drawn --
+ * a tone sliding from f0 to f1 Hz over ms milliseconds, at vol percent.  Waves: 0 square, 1 triangle, 2 saw,
+ * 3 noise.  So a sound is an event of the frame it is in, as pure as the picture: a game plays one by putting it
+ * in the frame where the thing happens.  One synthesiser mixes them (mono, 16-bit), and the frame's samples go
+ * wherever the frame does: ALSA where there is a window (libasound, opened at run time, when a sound is first
+ * played; LINDEN_AUDIO=0 keeps it closed), the page's Web Audio in the browser, and headless a WAV file
+ * (LINDEN_WAV=path) -- a frame's worth of samples a frame, so a scripted run sounds the same every time. */
+#define RATE 22050                       /* samples a second: enough for a beep's harmonics, and half the work */
+typedef struct { int wave; double f0, f1, ph; int64_t n, len; double vol; uint32_t lfsr; } Voice;
+static Voice *voices; static int nvoices, cvoices;
+static int sound_used;
+static void sound_start(int64_t wave, int64_t f0, int64_t f1, int64_t ms, int64_t vol) {
+  if (ms <= 0 || vol <= 0 || wave < 0 || wave > 3) return;
+  if (nvoices == cvoices) { int c = cvoices ? cvoices * 2 : 8; Voice *t = realloc(voices, sizeof *t * (size_t)c); if (!t) return; voices = t; cvoices = c; }
+  voices[nvoices++] = (Voice){ (int)wave, (double)f0, (double)f1, 0, 0, ms * RATE / 1000, (vol > 100 ? 100 : vol) / 100.0, 0xACE1u };
+  sound_used = 1;
+}
+static void sound_mix(int16_t *out, int n) {
+  for (int k = 0; k < n; k++) {
+    double s = 0;
+    for (int v = 0; v < nvoices; v++) {
+      Voice *o = &voices[v];
+      if (o->n >= o->len) continue;
+      double t = (double)o->n / (double)o->len, f = o->f0 + (o->f1 - o->f0) * t, ph = o->ph, w;
+      switch (o->wave) {
+        case 0: w = ph < 0.5 ? 1 : -1; break;
+        case 1: w = ph < 0.5 ? 4 * ph - 1 : 3 - 4 * ph; break;
+        case 2: w = 2 * ph - 1; break;
+        default: w = (o->lfsr & 1) ? 1 : -1; break;
+      }
+      double env = o->n < RATE / 500 ? (double)o->n / (RATE / 500) : t > 0.7 ? (1 - t) / 0.3 : 1;   /* 2 ms in, the last 30% out: no clicks */
+      s += w * env * o->vol * 0.3;
+      o->ph += f / RATE;
+      if (o->ph >= 1) { o->ph -= 1; if (o->wave == 3) o->lfsr = (o->lfsr >> 1) ^ (-(o->lfsr & 1u) & 0xB400u); }
+      o->n++;
+    }
+    if (s > 1) s = 1; else if (s < -1) s = -1;
+    out[k] = (int16_t)(s * 32767);
+  }
+  int m = 0; for (int v = 0; v < nvoices; v++) if (voices[v].n < voices[v].len) voices[m++] = voices[v];
+  nvoices = m;
+}
+
 /* Run a frame's commands.  0: the list does not even state a size. */
 static int render(int argc, const int64_t *a) {
   if (argc < 2 || a[0] <= 0 || a[1] <= 0) return 0;
@@ -171,7 +430,7 @@ static int render(int argc, const int64_t *a) {
     fb = nb; W = (int)a[0]; H = (int)a[1];
     memset(fb, 0, (size_t)W * H * sizeof *fb);
   }
-  static const int len[] = { 1, 5, 5, 4, 7, 5, 5, 5 };
+  static const int len[] = { 1, 5, 5, 4, 7, 5, 5, 5, 0, 5, 5 };
   int i = 2;
   while (i < argc) {
     int64_t op = a[i++];
@@ -198,6 +457,8 @@ static int render(int argc, const int64_t *a) {
       case 6: draw_char(p[0], p[1], p[2], p[3], (uint32_t)p[4]); break;
       case 7: fill_rect(p[0], p[1], p[2], 1, (uint32_t)p[4]); fill_rect(p[0], p[1] + p[3] - 1, p[2], 1, (uint32_t)p[4]);
               fill_rect(p[0], p[1], 1, p[3], (uint32_t)p[4]); fill_rect(p[0] + p[2] - 1, p[1], 1, p[3], (uint32_t)p[4]); break;
+      case 9: draw_sprite(p[0], p[1], p[2], p[3], p[4]); break;
+      case 10: sound_start(p[0], p[1], p[2], p[3], p[4]); break;
     }
   }
   return 1;
@@ -215,6 +476,15 @@ LD_EXPORT uint32_t *linden_fb(void) { return fb; }
 LD_EXPORT int linden_w(void) { return W; }
 LD_EXPORT int linden_h(void) { return H; }
 LD_EXPORT void linden_input(int keys, int mx, int my, int mb) { held = keys; mouse_x = mx; mouse_y = my; mouse_b = mb; }
+/* the page's Web Audio asks for the next n samples (at linden_rate a second); 0 while nothing has sounded */
+static int16_t *audio_buf; static int audio_cap;
+LD_EXPORT int linden_rate(void) { return RATE; }
+LD_EXPORT int16_t *linden_audio(int n) {
+  if (!sound_used || n <= 0) return NULL;
+  if (n > audio_cap) { int16_t *t = realloc(audio_buf, sizeof *t * (size_t)n); if (!t) return NULL; audio_buf = t; audio_cap = n; }
+  sound_mix(audio_buf, n);
+  return audio_buf;
+}
 static int present(void) { lin_io_yield = 1; return answer(); }   /* the page's turn: show it, then resume */
 #else
 
@@ -231,7 +501,65 @@ static void write_ppm(const char *path) {
   for (size_t i = 0; i < (size_t)W * H; i++) { unsigned char rgb[3] = { fb[i] >> 16, fb[i] >> 8, fb[i] }; fwrite(rgb, 1, 3, f); }
   fclose(f);
 }
-static void at_exit(void) { if (ppm_path && !strchr(ppm_path, '%')) write_ppm(ppm_path); }
+/* headless sound: a frame's worth of samples a frame (RATE / LINDEN_FPS, the remainder carried), into LINDEN_WAV */
+static const char *wav_path; static int16_t *wav; static size_t nwav, cwav; static double wav_carry;
+static void wav_frame(double fps) {
+  double want = RATE / fps + wav_carry; int n = (int)want; wav_carry = want - n;
+  if (nwav + (size_t)n > cwav) { size_t c = (cwav ? cwav * 2 : 65536) + (size_t)n; int16_t *t = realloc(wav, sizeof *t * c); if (!t) return; wav = t; cwav = c; }
+  sound_mix(wav + nwav, n); nwav += (size_t)n;
+}
+static void put32(FILE *f, uint32_t v) { unsigned char b[4] = { v, v >> 8, v >> 16, v >> 24 }; fwrite(b, 1, 4, f); }
+static void put16(FILE *f, unsigned v) { unsigned char b[2] = { v, v >> 8 }; fwrite(b, 1, 2, f); }
+static void write_wav(const char *path) {
+  FILE *f = fopen(path, "wb");
+  if (!f) { fprintf(stderr, "linden: cannot write '%s'\n", path); return; }
+  fwrite("RIFF", 1, 4, f); put32(f, (uint32_t)(36 + nwav * 2)); fwrite("WAVEfmt ", 1, 8, f);
+  put32(f, 16); put16(f, 1); put16(f, 1); put32(f, RATE); put32(f, RATE * 2); put16(f, 2); put16(f, 16);
+  fwrite("data", 1, 4, f); put32(f, (uint32_t)(nwav * 2));
+  for (size_t i = 0; i < nwav; i++) put16(f, (uint16_t)wav[i]);
+  fclose(f);
+}
+static void at_exit(void) {
+  if (ppm_path && !strchr(ppm_path, '%')) write_ppm(ppm_path);
+  if (wav_path) write_wav(wav_path);
+}
+
+/* ALSA, opened at run time (no build dependency: a machine without it is silent, nothing else) */
+#ifndef LINDEN_NO_X11
+#include <dlfcn.h>
+typedef struct snd_pcm snd_pcm_t;
+static snd_pcm_t *pcm; static int alsa_state;            /* 0 not tried, 1 open, 2 not available */
+static long (*a_avail)(snd_pcm_t *); static long (*a_write)(snd_pcm_t *, const void *, unsigned long);
+static int (*a_recover)(snd_pcm_t *, int, int);
+static void alsa_frame(void) {
+  if (!sound_used || alsa_state == 2) return;
+  if (!alsa_state) {
+    alsa_state = 2;
+    const char *a = getenv("LINDEN_AUDIO"); if (a && !strcmp(a, "0")) return;
+    void *lib = dlopen("libasound.so.2", RTLD_NOW); if (!lib) return;
+    int (*a_open)(snd_pcm_t **, const char *, int, int) = (int (*)(snd_pcm_t **, const char *, int, int))dlsym(lib, "snd_pcm_open");
+    int (*a_set)(snd_pcm_t *, int, int, unsigned, unsigned, int, unsigned) = (int (*)(snd_pcm_t *, int, int, unsigned, unsigned, int, unsigned))dlsym(lib, "snd_pcm_set_params");
+    a_avail = (long (*)(snd_pcm_t *))dlsym(lib, "snd_pcm_avail_update");
+    a_write = (long (*)(snd_pcm_t *, const void *, unsigned long))dlsym(lib, "snd_pcm_writei");
+    a_recover = (int (*)(snd_pcm_t *, int, int))dlsym(lib, "snd_pcm_recover");
+    /* playback (0), non-blocking (1); 16-bit little-endian (2), interleaved (3), mono, 80 ms of buffer */
+    if (!a_open || !a_set || !a_avail || !a_write || !a_recover || a_open(&pcm, "default", 0, 1) < 0) return;
+    if (a_set(pcm, 2, 3, 1, RATE, 1, 80000) < 0) return;
+    alsa_state = 1;
+  }
+  long n = a_avail(pcm);
+  if (n < 0) { a_recover(pcm, (int)n, 1); return; }
+  if (n == 0) return;
+  int16_t buf[1024];
+  while (n > 0) {                                          /* (keep the device's buffer full: its length is the latency) */
+    int k = n > 1024 ? 1024 : (int)n;
+    sound_mix(buf, k);
+    long w = a_write(pcm, buf, (unsigned long)k);
+    if (w < 0) { a_recover(pcm, (int)w, 1); break; }
+    n -= k;
+  }
+}
+#endif
 
 static int scripted_keys(int64_t f) {
   const char *s = getenv("LINDEN_KEYS");
@@ -312,8 +640,10 @@ static int present(void) {
     const char *h = getenv("LINDEN_HEADLESS"), *fr = getenv("LINDEN_FRAMES");
     headless = h && *h && strcmp(h, "0");
     if (fr && *fr) frame_budget = strtoll(fr, NULL, 10);
-    ppm_path = getenv("LINDEN_PPM");
-    if (ppm_path && *ppm_path) atexit(at_exit); else ppm_path = NULL;
+    ppm_path = getenv("LINDEN_PPM"); wav_path = getenv("LINDEN_WAV");
+    if (!(ppm_path && *ppm_path)) ppm_path = NULL;
+    if (!(wav_path && *wav_path)) wav_path = NULL;
+    if (ppm_path || wav_path) atexit(at_exit);
 #ifndef LINDEN_NO_X11
     if (!headless && !x_open()) headless = 1;
 #else
@@ -327,12 +657,14 @@ static int present(void) {
     snprintf(path, n, ppm_path, (int)nframes);
     write_ppm(path);
   }
-  if (headless) held = scripted_keys(nframes);
+  const char *fps = getenv("LINDEN_FPS"); double rate = fps && atof(fps) > 0 ? atof(fps) : 60.0;
+  if (headless) { held = scripted_keys(nframes); if (wav_path) wav_frame(rate); else if (sound_used) nvoices = 0; }
 #ifndef LINDEN_NO_X11
   else {
     x_present();
-    static double next; const char *fps = getenv("LINDEN_FPS");
-    double period = 1000.0 / (fps && atof(fps) > 0 ? atof(fps) : 60.0), t = now_ms();
+    alsa_frame();
+    static double next;
+    double period = 1000.0 / rate, t = now_ms();
     if (next == 0 || t > next + period) next = t;      /* (late: do not try to catch up) */
     next += period;
     if (next > t) usleep((useconds_t)((next - t) * 1000));
@@ -357,6 +689,17 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
     return 1;
   }
   if (!strcmp(fn, "mouse")) { *out = (int64_t)mouse_x + 65536 * (int64_t)mouse_y + ((int64_t)mouse_b << 32); return 1; }
+  if (!strcmp(fn, "sprite")) {
+    /* kind, string, kind, string, ...: every sprite of the game in one call (a string reaches a call as one C
+       string).  The answer is how many there are now; the first of these is numbered the count before. */
+    for (int i = 0; i + 1 < argc; i += 2) {
+      const char *str = (const char *)(intptr_t)args[i + 1];
+      int id = !str ? -1 : args[i] == 0 ? sprite_art(str) : sprite_png(str);
+      if (id < 0) sprite_add(0, 0, NULL);                  /* (a sprite that failed keeps its number, drawn as nothing) */
+    }
+    *out = nsprites;
+    return 1;
+  }
   if (!strcmp(fn, "ticks")) { *out = t_start ? (int64_t)(now_ms() - t_start) : 0; return 1; }
   return 0;
 }

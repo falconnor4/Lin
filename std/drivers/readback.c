@@ -288,7 +288,7 @@ static Val run_ffi(Net *n, Port p) {
   /* Never call a symbol unless every operand is there: guessing the arity called libc `getenv()` with
      no arguments at all and segfaulted (a three-deep `_ffi` nest inside a precompiled define).  Fewer
      decoded values than slots = not foldable yet, so decline and let the redex be retried. */
-  int slots = net_spine_slots(n, argp);
+  int slots = net_spine_slots(n, argp), spine = slots >= 0;
   if (slots < 0) slots = 0;                                  /* not a cons spine: only the empty arg list is concrete */
   size_t n_ = slots ? (size_t)slots : 1;
   Val *fargs = calloc(n_, sizeof *fargs);
@@ -296,6 +296,10 @@ static Val run_ffi(Net *n, Port p) {
   if (!fargs || !c_args) { free(fargs); free(c_args); return v; }
   int argc = net_spine_args(n, argp, doms, ndoms, fargs, slots);
   if (argc < slots || (slots == 0 && argc != 0)) { free(fargs); free(c_args); return v; }
+  /* NOT A LIST, AND NOT A VALUE EITHER: the arguments are not there yet -- a definition precompiled with them a free
+     variable (`(\a (ccall "f" a))`).  Calling with none made the call once, at definition, and baked its answer in:
+     measured, linden.lin's sprite loader asked for its first sprite with no arguments and never for the second. */
+  if (!spine && argc == 0) { free(fargs); free(c_args); return v; }
   for (int i = 0; i < argc; i++)
     if (fargs[i].kind == 2) c_args[i] = (int64_t)(intptr_t)fargs[i].sv;   /* sv already IS a stable C string: no copy to keep alive */
     else c_args[i] = fargs[i].iv;
