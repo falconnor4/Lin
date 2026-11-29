@@ -385,7 +385,7 @@ static const char r_src[] =
   "  uint w = inw[r];\n"
   "  for (uint i = 0u; i < 6u; i++) u[i] = i;\n"
   "  for (uint i = 0u; i < 6u; i++) { uint t = (w >> (3u * i)) & 7u; if (t < 6u) punion(i, t); }\n"
-  "  if (((w >> 18) & 1u) == 0u) { punion(1u, 5u); punion(2u, 4u); } else { punion(1u, 4u); punion(2u, 5u); }\n"
+  "  if (((w >> (6u * 3u)) & 1u) == 0u) { punion(1u, 5u); punion(2u, 4u); } else { punion(1u, 4u); punion(2u, 5u); }\n"
   "  uint k = 0u;\n"
   "  for (uint i = 0u; i < 6u; i++) {\n"
   "    if (pfind(i) != i) continue;\n"
@@ -408,7 +408,7 @@ static void r_ops(uint32_t w, uint32_t *out) {
   int u[6], k = 0;
   for (int i = 0; i < 6; i++) u[i] = i;
   for (int i = 0; i < 6; i++) { uint32_t t = (w >> (3 * i)) & 7u; if (t < 6) r_union(u, i, (int)t); }
-  if (!((w >> 18) & 1u)) { r_union(u, 1, 5); r_union(u, 2, 4); } else { r_union(u, 1, 4); r_union(u, 2, 5); }
+  if (!((w >> (6 * 3)) & 1u)) { r_union(u, 1, 5); r_union(u, 2, 4); } else { r_union(u, 1, 4); r_union(u, 2, 5); }
   for (int i = 0; i < 6; i++) {
     if (r_find(u, i) != i) continue;
     uint32_t e0 = 0, e1 = 0, ne = 0;
@@ -589,7 +589,7 @@ static int gpu_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *chang
     Port p1 = redexes[i*2], p2 = redexes[i*2+1];
     int rule = r_rule(n, &p1, &p2), a = p1.node, b = p2.node, ok = rule >= 0;
     if (ok && (r_pair[a] == r_wave || r_pair[b] == r_wave || r_near[a] == r_wave || r_near[b] == r_wave)) ok = 0;
-    uint32_t w = (uint32_t)(rule > 0) << 18;
+    uint32_t w = (uint32_t)(rule > 0) << (6 * 3);   /* (the bit after the six ports' fields) */
     for (int j = 0; ok && j < 6; j++) {
       Port e = n->wire[(j < 3 ? a : b) * 3 + j % 3];
       uint32_t t = e.node < 0 ? 7u : e.node == a ? (uint32_t)e.port : e.node == b ? 3u + (uint32_t)e.port : 6u;
