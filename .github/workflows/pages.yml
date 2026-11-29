@@ -32,7 +32,7 @@ jobs:
       - name: WebAssembly build, the games' units compiled ahead
         run: |
           LINDEN_FRAMES=300 bash web/build.sh -o web/dist examples/linden/wisps.lin examples/linden/leaves.lin examples/linden/garden.lin examples/linden/three.lin
-          mkdir -p _site && cp web/index.html web/linden.html _site/ && cp -r web/dist _site/dist
+          mkdir -p _site && cp web/index.html web/linden.html web/coi.js _site/ && cp -r web/dist _site/dist
       - name: The build runs (node)
         run: |
           printf '(add 1 2)\n' > /tmp/smoke.lin
