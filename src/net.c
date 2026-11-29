@@ -23,6 +23,8 @@ static void fx_alloc_note(Net *n, int id);
 static void fx_rebuild(Net *n);
 static void fx_dirty_fan(Net *n, int fan);
 static inline int lv_is_fresh(const Net *n, Scope s);
+static inline int lv_is_tracked(const Net *n, Scope s);
+static Scope fx_rebase_derived(Net *n, const Net *src, Scope lvl, Scope s);
 static int reduce_depth;  /* how deep the reducer is; only the outermost may publish or reclaim */
 int lin_reduce_nested(void) { return reduce_depth > 1; }   /* (inside a force made from within a reduction: someone above holds ports of this net) */
 static int nested_reduce; /* a driver's reducer ran inside the wave being dispatched (see net_flush_free) */
@@ -67,7 +69,7 @@ static void lv_rehash(Net *n, int cap) {
   /* ids are 1..nlv: `l < nlv` left the LAST live level out of the table, so looking its path up
      again interned a second id for a path that already had one. */
   for (int l = 1; l <= n->nlv; l++) {
-    if (!n->lv_parent[l] && n->lv_bit[l] == 3) continue;   /* a fresh label: no path names it (net_fresh_label) */
+    if (!n->lv_parent[l] && n->lv_bit[l] >= 3) continue;   /* a fresh or derived label: no path names it (net_fresh_label, fx_derive) */
     unsigned h = ((unsigned)n->lv_parent[l] * 2654435761u + (unsigned)n->lv_bit[l]) & (unsigned)(cap - 1);
     while (n->lv_hash[h]) h = (h + 1) & (unsigned)(cap - 1);
     n->lv_hash[h] = l; }
@@ -125,11 +127,14 @@ Scope scope_rebase(Net *n, const Net *src, Scope lvl, Scope s) {
      the target trie.)  result = lvl ++ path_of(s) */
   int cur = (int)lvl;
   if (!s) return (Scope)cur;
-  if (!src->lv_parent[s] && src->lv_bit[s] == 3) {   /* a fresh label: a fresh one here, one per source label */
+  if (!src->lv_parent[s] && (src->lv_bit[s] == 3 || src->lv_bit[s] == 5)) {   /* a fresh label: a fresh one here, one per source label */
     static const Net *mf_src, *mf_dst; static Scope *mf; static int mfcap;
     if (mf_src != src || mf_dst != n) { mf_src = src; mf_dst = n; if (mf) memset(mf, 0, (size_t)mfcap * sizeof *mf); }
     if ((int)s >= mfcap) { int c = (int)s * 2 + 64; mf = realloc(mf, (size_t)c * sizeof *mf); memset(mf + mfcap, 0, (size_t)(c - mfcap) * sizeof *mf); mfcap = c; }
-    if (!mf[s]) mf[s] = net_fresh_label(n);
+    if (!mf[s]) {
+      Scope r = src->lv_bit[s] == 3 ? net_fresh_label(n) : fx_rebase_derived(n, src, lvl, s);   /* (it may recurse: mf may move) */
+      mf[s] = r;
+    }
     return mf[s];
   }
   int d = src->lv_depth[s];
@@ -264,7 +269,7 @@ Port net_alloc(Net *n, int tag, Scope sc) {
     abort();
   }
   n->tag[id] = tag; n->dead[id] = 0; n->scope[id] = sc;
-  if (tag == DUP && sc && lv_is_fresh(n, sc)) fx_alloc_note(n, id);
+  if (tag == DUP && sc && lv_is_tracked(n, sc)) fx_alloc_note(n, id);
   for (int i = 0; i < 3; i++) n->wire[id * 3 + i] = NONE;
   return (Port){id, 0};
 }
@@ -474,15 +479,34 @@ int64_t net_sweep(Net *n) {
    exactly what wires to the other side give.  The rule then retires the whole label: every fan becomes the wire
    principal -- other copy, and the values the fan-ins held for the dead side get erasers.  Local in what it
    rewrites (each fan and its own ports), decided at the safepoint, and only for labels no position can name. */
-typedef struct { int *v; int n, cap; Scope lab; unsigned char dirty; } FxSet;
+/* A FAN THAT CROSSES A CALL'S COPY TAKES A LABEL OF THE CALL'S OWN.  A fresh label copies a whole value -- a recursive
+   call's copy of its definition (y_expand) -- and that value has fans of its own, labelled by their positions in the
+   source.  Copied as they stand, the fan in the call's copy and the fan left in the definition carry ONE label, and
+   they are two acts of sharing: when the call shares something that reaches back into the definition (the recursive
+   function itself, passed to a branch as an argument and used twice there), the two meet, annihilate where they should
+   pass through, and the call is cut off from its own recursion (measured: `(nd (ts l) (ts r))` in a match arm that
+   takes `ts` read back with an unreduced call inside it).  So the rule that commutes an ordinary fan P with a fresh fan
+   L gives P's copy on the CALL's side (L's port 1) a derived label, one per (P, L), and leaves the copy on the
+   DEFINITION's side (port 2) its own: every fan that crosses L to the call's side, in whatever order, takes the same
+   label, so the call's fans still pair with each other, and with nothing else.  The definition's side keeping its
+   labels is what makes retiring L (the call's copy unobservable: every fan a wire to the definition's side) agree with
+   copying the rest of it.  A derived label is a level no path names (parent 0, bit 5), tracked like a fresh one so that
+   it is reused once no fan carries it; the (P, L) -> derived table lives while L does -- once L has no fan, no fan can
+   be derived from it again, and the labels already derived simply stay distinct. */
+typedef struct { int *v; int n, cap; Scope lab; unsigned char dirty; int *dv; int ndv, cdv; } FxSet;   /* dv: the labels derived from this one (a fresh label's) */
 struct LinFresh {
   int *slot_of;  int slotcap;               /* level -> set + 1 (0: not a live fresh label) */
   FxSet *set;    int nset, cset;
   int *freeset;  int nfreeset, cfreeset;    /* sets whose label died: reused */
   Scope *freelv; int nfreelv, cfreelv;      /* fresh levels no fan carries: reused */
   int *dirty;    int ndirty, cdirty;
+  uint64_t *dh_key; int *dh_val; int dh_cap, dh_used;   /* (P, L) -> derived label: open addressing, ~0 a tombstone */
+  int *dv_p, *dv_l; int dvcap;             /* derived label -> (P, L); dv_l 0: no longer in the table */
+  Scope *freedv; int nfreedv, cfreedv;      /* derived levels no fan carries: reused */
 };
 static inline int lv_is_fresh(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && n->lv_bit[s] == 3; }
+static inline int lv_is_derived(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && n->lv_bit[s] == 5; }
+static inline int lv_is_tracked(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && (n->lv_bit[s] == 3 || n->lv_bit[s] == 5); }
 static struct LinFresh *fx_get(Net *n) { if (!n->fx) n->fx = calloc(1, sizeof *n->fx); return n->fx; }
 static int fx_set_of(Net *n, Scope lab, int make) {
   struct LinFresh *f = fx_get(n);
@@ -498,7 +522,7 @@ static int fx_set_of(Net *n, Scope lab, int make) {
     if (f->nset == f->cset) f->set = realloc(f->set, (size_t)(f->cset = f->cset ? f->cset * 2 : 64) * sizeof(FxSet));
     k = f->nset++; f->set[k] = (FxSet){0};
   }
-  f->set[k].n = 0; f->set[k].lab = lab; f->set[k].dirty = 0;
+  f->set[k].n = 0; f->set[k].lab = lab; f->set[k].dirty = 0; f->set[k].ndv = 0;
   f->slot_of[lab] = k + 1;
   return k;
 }
@@ -514,6 +538,83 @@ Scope net_fresh_label(Net *n) {
   fx_set_of(n, (Scope)l, 1);
   return (Scope)l;
 }
+/* ---- the (P, L) -> derived table ---- */
+#define DH_TOMB (~(uint64_t)0)
+static inline uint64_t dh_k(Scope p, Scope l) { return ((uint64_t)(uint32_t)p << 32 | (uint32_t)l) + 1; }   /* (+1: never 0, the empty slot) */
+static inline unsigned dh_h(uint64_t k, int cap) { k ^= k >> 29; k *= 0xbf58476d1ce4e5b9ULL; k ^= k >> 32; return (unsigned)k & (unsigned)(cap - 1); }
+static void dh_put(struct LinFresh *f, uint64_t k, int v);
+static void dh_grow(struct LinFresh *f) {
+  uint64_t *ok = f->dh_key; int *ov = f->dh_val, oc = f->dh_cap;
+  int live = 0; for (int i = 0; i < oc; i++) live += ok[i] && ok[i] != DH_TOMB;
+  int c = 64; while (c < (live + 1) * 4) c *= 2;
+  f->dh_key = calloc((size_t)c, sizeof *f->dh_key); f->dh_val = malloc((size_t)c * sizeof *f->dh_val); f->dh_cap = c; f->dh_used = 0;
+  for (int i = 0; i < oc; i++) if (ok[i] && ok[i] != DH_TOMB) dh_put(f, ok[i], ov[i]);
+  free(ok); free(ov);
+}
+static void dh_put(struct LinFresh *f, uint64_t k, int v) {
+  if ((f->dh_used + 1) * 2 > f->dh_cap) dh_grow(f);
+  unsigned h = dh_h(k, f->dh_cap);
+  while (f->dh_key[h] && f->dh_key[h] != DH_TOMB) h = (h + 1) & (unsigned)(f->dh_cap - 1);
+  if (!f->dh_key[h]) f->dh_used++;
+  f->dh_key[h] = k; f->dh_val[h] = v;
+}
+static int dh_find(const struct LinFresh *f, uint64_t k) {   /* the slot, or -1 */
+  if (!f->dh_cap) return -1;
+  for (unsigned h = dh_h(k, f->dh_cap);; h = (h + 1) & (unsigned)(f->dh_cap - 1)) {
+    if (!f->dh_key[h]) return -1;
+    if (f->dh_key[h] == k) return (int)h;
+  }
+}
+static void dv_forget(struct LinFresh *f, int d) {           /* derived label d leaves the table */
+  if (d >= f->dvcap || !f->dv_l[d]) return;
+  int h = dh_find(f, dh_k(f->dv_p[d], f->dv_l[d]));
+  if (h >= 0 && f->dh_val[h] == d) f->dh_key[h] = DH_TOMB;
+  f->dv_l[d] = 0;
+}
+static void dv_record(Net *n, int d, Scope p, Scope l) {
+  struct LinFresh *f = n->fx;
+  if (d >= f->dvcap) {
+    int c = d * 2 + 64;
+    f->dv_p = realloc(f->dv_p, (size_t)c * sizeof(int)); f->dv_l = realloc(f->dv_l, (size_t)c * sizeof(int));
+    memset(f->dv_p + f->dvcap, 0, (size_t)(c - f->dvcap) * sizeof(int)); memset(f->dv_l + f->dvcap, 0, (size_t)(c - f->dvcap) * sizeof(int));
+    f->dvcap = c;
+  }
+  f->dv_p[d] = (int)p; f->dv_l[d] = (int)l;
+  dh_put(f, dh_k(p, l), d);
+  int k = fx_set_of(n, l, 1); FxSet *x = &f->set[k];
+  if (x->ndv == x->cdv) x->dv = realloc(x->dv, (size_t)(x->cdv = x->cdv ? x->cdv * 2 : 8) * sizeof(int));
+  x->dv[x->ndv++] = d;
+}
+static int fx_new_derived(Net *n) {               /* a derived level, not yet in the table */
+  struct LinFresh *f = fx_get(n);
+  int d;
+  if (f->nfreedv) d = (int)f->freedv[--f->nfreedv];
+  else {
+    if (n->nlv + 2 > n->lvcap) lv_ensure(n, n->nlv + 2);
+    d = ++n->nlv;                                   /* not interned: no path reaches it */
+    n->lv_parent[d] = 0; n->lv_bit[d] = 5; n->lv_depth[d] = 1;
+  }
+  fx_set_of(n, (Scope)d, 1);
+  return d;
+}
+/* the label a fan of label p takes on fresh label l's CALL side (port 1).  Serial only: it may grow the trie. */
+static Scope fx_derive(Net *n, Scope p, Scope l) {
+  struct LinFresh *f = fx_get(n);
+  int h = dh_find(f, dh_k(p, l));
+  if (h >= 0) return (Scope)f->dh_val[h];
+  int d = fx_new_derived(n);
+  dv_record(n, d, p, l);
+  return (Scope)d;
+}
+/* a derived label copied into another net (scope_rebase): derived there from what it was derived from here, so a fan
+   derived after the copy pairs with one derived before it; one whose fresh label is gone stays distinct there too */
+static Scope fx_rebase_derived(Net *n, const Net *src, Scope lvl, Scope s) {
+  const struct LinFresh *sf = src->fx;
+  if (!sf || (int)s >= sf->dvcap || !sf->dv_l[s]) return (Scope)fx_new_derived(n);
+  Scope p = scope_rebase(n, src, lvl, (Scope)sf->dv_p[s]);
+  Scope l = scope_rebase(n, src, lvl, (Scope)sf->dv_l[s]);
+  return fx_derive(n, p, l);
+}
 static void fx_note(Net *n, int fan) {
   int k = fx_set_of(n, n->scope[fan], 1);
   FxSet *x = &n->fx->set[k];
@@ -521,7 +622,7 @@ static void fx_note(Net *n, int fan) {
   x->v[x->n++] = fan;
 }
 static void fx_dirty_fan(Net *n, int fan) {
-  if (!lv_is_fresh(n, n->scope[fan])) return;
+  if (!lv_is_tracked(n, n->scope[fan])) return;
   int k = fx_set_of(n, n->scope[fan], 0);
   if (k < 0) return;
   struct LinFresh *f = n->fx;
@@ -561,16 +662,27 @@ static void fx_check(Net *n, int k) {
     if (v > 0 && v < n->nn && !n->dead[v] && n->tag[v] == DUP && n->scope[v] == x->lab) x->v[m++] = v;
   }
   x->n = m;
+  int derived = lv_is_derived(n, x->lab);
   if (!m) {                                         /* the duplication is over: its label and set are reused */
     f->slot_of[x->lab] = 0;
-    if (f->nfreelv == f->cfreelv) f->freelv = realloc(f->freelv, (size_t)(f->cfreelv = f->cfreelv ? f->cfreelv * 2 : 64) * sizeof(Scope));
-    f->freelv[f->nfreelv++] = x->lab;
+    if (derived) {
+      dv_forget(f, (int)x->lab);
+      if (f->nfreedv == f->cfreedv) f->freedv = realloc(f->freedv, (size_t)(f->cfreedv = f->cfreedv ? f->cfreedv * 2 : 64) * sizeof(Scope));
+      f->freedv[f->nfreedv++] = x->lab;
+    } else {
+      for (int i = 0; i < x->ndv; i++) { int d = x->dv[i]; if (d < f->dvcap && f->dv_l[d] == (int)x->lab) dv_forget(f, d); }
+      x->ndv = 0;                                   /* (no fan of it is left to derive from: what was derived stays distinct) */
+      if (f->nfreelv == f->cfreelv) f->freelv = realloc(f->freelv, (size_t)(f->cfreelv = f->cfreelv ? f->cfreelv * 2 : 64) * sizeof(Scope));
+      f->freelv[f->nfreelv++] = x->lab;
+    }
     if (f->nfreeset == f->cfreeset) f->freeset = realloc(f->freeset, (size_t)(f->cfreeset = f->cfreeset ? f->cfreeset * 2 : 64) * sizeof(int));
     f->freeset[f->nfreeset++] = k;
     return;
   }
+  if (derived) return;                              /* (a derived label is an ordinary one: only its reuse is tracked) */
   for (int dead = 1; dead <= 2; dead++) {
     int keep = 3 - dead, ok = 1;
+    if (keep == 1 && x->ndv) continue;              /* the call's side relabelled what crossed it: the definition's fans would disagree */
     for (int i = 0; i < m && ok; i++) {
       int v = x->v[i];
       if (!fx_wired(n, v, 0) || !fx_wired(n, v, keep)) { ok = 0; break; }   /* (a cut principal or kept side: undecided) */
@@ -607,13 +719,24 @@ static void fx_process(Net *n) {
 }
 static void fx_free(Net *n) {
   struct LinFresh *f = n->fx; if (!f) return;
-  for (int i = 0; i < f->nset; i++) free(f->set[i].v);
-  free(f->set); free(f->slot_of); free(f->freeset); free(f->freelv); free(f->dirty); free(f); n->fx = NULL;
+  for (int i = 0; i < f->nset; i++) { free(f->set[i].v); free(f->set[i].dv); }
+  free(f->set); free(f->slot_of); free(f->freeset); free(f->freelv); free(f->dirty);
+  free(f->dh_key); free(f->dh_val); free(f->dv_p); free(f->dv_l); free(f->freedv);
+  free(f); n->fx = NULL;
 }
-/* a net made from another's arrays (a copy, a load): its fresh fans, found again */
+/* a net made from another's arrays (a copy, a load): its fresh and derived fans, found again */
 static void fx_rebuild(Net *n) {
   fx_free(n);
-  for (int i = 1; i < n->nn; i++) if (!n->dead[i] && n->tag[i] == DUP && lv_is_fresh(n, n->scope[i])) fx_note(n, i);
+  for (int i = 1; i < n->nn; i++) if (!n->dead[i] && n->tag[i] == DUP && lv_is_tracked(n, n->scope[i])) fx_note(n, i);
+}
+/* a copy's table of derivations: the same levels (net_copy keeps ids), for the fresh labels that still have a fan */
+static void fx_copy_derived(Net *c, const Net *n) {
+  const struct LinFresh *f = n->fx; if (!f || !c->fx) return;
+  for (int d = 1; d < f->dvcap && d <= n->nlv; d++)
+    if (f->dv_l[d] && lv_is_derived(c, (Scope)d) && fx_set_of(c, (Scope)f->dv_l[d], 0) >= 0) {
+      if (fx_set_of(c, (Scope)d, 0) < 0) fx_set_of(c, (Scope)d, 1);   /* (no fan yet: a set, so it is freed with the rest) */
+      dv_record(c, d, (Scope)f->dv_p[d], (Scope)f->dv_l[d]);
+    }
 }
 
 void net_sever(Net *n, Port p) {
@@ -736,9 +859,9 @@ static void pair_boundary(Net *n, int n1, int n2, const int *ca, const int *cb, 
 /* The 2x2 split both duplication rules perform: two copies of each interacting node, cross-connected
    so copy i of the first meets copy j of the second.  One description, so the two cannot drift. */
 static void split2(Net *n, int t1, Scope s1a, Scope s1b,
-                   int t2, Scope s2, int *m1, int *m2, int *d1, int *d2) {
+                   int t2, Scope s2a, Scope s2b, int *m1, int *m2, int *d1, int *d2) {
   *m1 = net_alloc(n, t1, s1a).node; *m2 = net_alloc(n, t1, s1b).node;
-  *d1 = net_alloc(n, t2, s2).node; *d2 = net_alloc(n, t2, s2).node;
+  *d1 = net_alloc(n, t2, s2a).node; *d2 = net_alloc(n, t2, s2b).node;
   net_link(n, (Port){*d1, 1}, (Port){*m1, 1}, 0); net_link(n, (Port){*d1, 2}, (Port){*m2, 1}, 0);
   net_link(n, (Port){*d2, 1}, (Port){*m1, 2}, 0); net_link(n, (Port){*d2, 2}, (Port){*m2, 2}, 0);
 }
@@ -823,7 +946,11 @@ int net_interact(Net *n, Port p1, Port p2) {
       Port t[4] = { WIRE(n, ((Port){n1, 1})), WIRE(n, ((Port){n1, 2})),
                     WIRE(n, ((Port){n2, 1})), WIRE(n, ((Port){n2, 2})) };
       int m1, m2, d1, d2;
-      split2(n, DUP, sa, sa, DUP, sb, &m1, &m2, &d1, &d2);
+      /* m1/m2 land on n2's ports 1/2, d1/d2 on n1's: an ordinary fan crossing a fresh one takes the call's label on
+         the call's side (see A FAN THAT CROSSES A CALL'S COPY) */
+      int fa = lv_is_fresh(n, sa), fb = lv_is_fresh(n, sb);
+      Scope s1a = fb && !fa ? fx_derive(n, sa, sb) : sa, s2a = fa && !fb ? fx_derive(n, sb, sa) : sb;
+      split2(n, DUP, s1a, sa, DUP, s2a, sb, &m1, &m2, &d1, &d2);
       const int cp[4] = {d1, d2, m1, m2};
       link_copies(n, n1, n2, t, cp);
       retire(n, n1, n2);
@@ -842,7 +969,7 @@ int net_interact(Net *n, Port p1, Port p2) {
     Port t[4] = { WIRE(n, ((Port){n1, 1})), WIRE(n, ((Port){n1, 2})),
                   WIRE(n, ((Port){n2, 1})), WIRE(n, ((Port){n2, 2})) };
     int m1, m2, d1, d2;
-    split2(n, t1, lvl_prefix2(n, 1, sn, sd), lvl_prefix2(n, 2, sn, sd), DUP, sd, &m1, &m2, &d1, &d2);
+    split2(n, t1, lvl_prefix2(n, 1, sn, sd), lvl_prefix2(n, 2, sn, sd), DUP, sd, sd, &m1, &m2, &d1, &d2);
     const int cp[4] = {d1, d2, m1, m2};
     link_copies(n, n1, n2, t, cp);
     retire(n, n1, n2);
@@ -1408,6 +1535,7 @@ void lin_reduce_wave_parallel(Net *n, Port *curr, int wave_cnt, int *changed) {
       /* gamma-delta allocates level ids, and interning writes the net's shared trie, so those pairs
          run in the serial phase; the rest of the batch stays parallel. */
       int ok = (n->tag[p1.node] == DUP) == (n->tag[p2.node] == DUP);
+      if (ok && n->tag[p1.node] == DUP && lv_is_fresh(n, n->scope[p1.node]) != lv_is_fresh(n, n->scope[p2.node])) ok = 0;   /* (a derived label is made: serial) */
       int nodes[6], m = 0;
       if (ok) {
         m = pair_nb(n, p1, p2, nodes);
@@ -1656,6 +1784,7 @@ Net *net_copy(const Net *n) {
   c->nlv = 0; c->lvcap = 0; c->lv_hcap = 0; c->lv_hash = NULL;
   c->lv_parent = NULL; c->lv_depth = NULL; c->lv_bit = NULL;
   net_level_set(c, n->nlv, n->lv_parent + 1, n->lv_bit + 1);   /* rebuild the trie: parents precede children, ids reload directly */
+  fx_copy_derived(c, n);
   c->act = NULL; c->actcap = c->atop = 0; c->steps = 0; c->dem_out = NULL; c->dem_cnt = c->dem_cap = 0; c->act_of = malloc((size_t)c->cap * sizeof(int)); memset(c->act_of, 0xff, (size_t)c->cap * sizeof(int));
   c->root = NULL; c->nroot = 0; c->rootcap = 0; c->free_head = -1; c->nfree = 0; c->pend_head = -1; c->pins = 0;
   c->era = NULL; c->era_top = c->era_cap = 0; c->pend = NULL; c->pend_top = c->pend_cap = 0;

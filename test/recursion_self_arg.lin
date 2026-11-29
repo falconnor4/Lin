@@ -1,0 +1,66 @@
+; A recursive function that passes ITSELF to a match arm as an argument, and the arm uses it.
+;
+; The defect this pins, measured before the fix with the compiler off (LIN_FN_OFF=1, so only the net runs):
+; `(ts te 2 2 7)` below read back as a closure with `((((? ...) 2) 0) 7)` inside -- a recursive call never
+; reduced -- where the same program with the arms reaching `ts` directly gave the value.  A plain tree copy
+; that hands itself to its `nd` arm, `(nd (ts l) (ts r))`, did the same at depth 2.
+;
+; The cause was the labels.  A call copies its definition through ONE fan with a label of the call's own
+; (std/drivers/fn.c, y_expand; net_fresh_label), and the definition's own fans -- the one sharing `ts` inside the
+; arm -- were copied into the call with their source labels unchanged.  When the call then shared `ts` (which
+; reaches back into the definition), the call's fan met the definition's fan of the same label and annihilated
+; where the two should pass through.  The core now gives an ordinary fan crossing a call's fan a label derived
+; from the pair on the call's side (src/net.c, A FAN THAT CROSSES A CALL'S COPY).
+;
+; test/run_tests.sh runs this file twice: as it stands, and with LIN_FN_OFF=1.
+
+(datatype (Tr a) (te) (tv (v0 a) (v1 a)) (tn (c0 Tr a) (c1 Tr a)))
+(datatype T (lf) (nd (l T) (r T)))
+
+; --- the reported program: the arms take `ts` as their third parameter ---
+(define dig (\i (\d (band (shr i d) 1))))
+(define ts (\t (\i (\d (\x ((match t
+  (te (\i (\d (\ts (\x ((if (eq d 0) (\x (tv x x)) (\x (ts (tn te te) i d x))) x))))))
+  ((tv v0 v1) (\i (\d (\ts (\x (let ((k (band i 1))) (tv (if (eq k 0) x v0) (if (eq k 1) x v1))))))))
+  ((tn c0 c1) (\i (\d (\ts (\x (let ((k (dig i d))) (tn ((if (eq k 0) (\c0 (ts c0 i (sub d 1) x)) (\c0 c0)) c0) ((if (eq k 1) (\c1 (ts c1 i (sub d 1) x)) (\c1 c1)) c1)))))))))
+  i d ts x))))))
+(ts te 2 2 7)
+; expect => (tn (tn te (tv 7 7)) te)
+
+; --- the same program with the arms reaching `ts` directly: the control, which always worked ---
+(define ts2 (\t (\i (\d (\x ((match t
+  (te (\i (\d (\x ((if (eq d 0) (\x (tv x x)) (\x (ts2 (tn te te) i d x))) x)))))
+  ((tv v0 v1) (\i (\d (\x (let ((k (band i 1))) (tv (if (eq k 0) x v0) (if (eq k 1) x v1)))))))
+  ((tn c0 c1) (\i (\d (\x (let ((k (dig i d))) (tn ((if (eq k 0) (\c0 (ts2 c0 i (sub d 1) x)) (\c0 c0)) c0) ((if (eq k 1) (\c1 (ts2 c1 i (sub d 1) x)) (\c1 c1)) c1))))))))
+  i d x))))))
+(ts2 te 2 2 7)
+; expect => (tn (tn te (tv 7 7)) te)
+
+; --- the smallest shape: a tree copy that hands itself to its `nd` arm, which uses it twice ---
+(define cp (\t ((match t (lf (\ts lf)) ((nd l r) (\ts (nd (ts l) (ts r))))) cp)))
+(cp (nd lf lf))
+; expect => (nd lf lf)
+(cp (nd (nd lf lf) lf))
+; expect => (nd (nd lf lf) lf)
+(cp (nd lf (nd lf lf)))
+; expect => (nd lf (nd lf lf))
+(cp (nd (nd (nd lf lf) lf) (nd lf (nd lf lf))))
+; expect => (nd (nd (nd lf lf) lf) (nd lf (nd lf lf)))
+
+; --- both uses in the arm recurse, and the depth comes in as a number ---
+(define grow (\t (\d ((match t
+   (lf (\d (\ts (if (eq d 0) lf (ts (nd lf lf) d)))))
+   ((nd l r) (\d (\ts (nd (ts l (sub d 1)) (ts r (sub d 1)))))))
+   d grow))))
+(grow lf 2)
+; expect => (nd (nd lf lf) (nd lf lf))
+(grow (nd lf lf) 2)
+; expect => (nd (nd lf lf) (nd lf lf))
+
+; --- the self shared through a selection: `(if ... ts ts)` ---
+(define pick (\t (\d ((match t
+   (lf (\d (\ts (if (eq d 0) lf (ts (nd lf lf) d)))))
+   ((nd l r) (\d (\ts (nd l ((if (eq d 2) ts ts) r (sub d 1)))))))
+   d pick))))
+(pick lf 2)
+; expect => (nd lf (nd lf lf))

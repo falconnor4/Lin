@@ -64,6 +64,7 @@ string or a constructor, and no node carries a name or a payload.
 | `LAM` × `APP` | Beta reduction: the argument is wired to the binder and the body to the result |
 | `DUP` × `DUP`, same label | The two cancel, and their copies are wired pairwise |
 | `DUP` × `DUP`, different labels | They pass through each other |
+| `DUP` × fresh-labelled `DUP` | They pass through each other; the ordinary fan's copy on the call's side takes a label derived from the pair (see below) |
 | `DUP` × `LAM` or `APP` | The node is copied, and the duplication moves to its other ports |
 | `ERA` × any node | The node is removed, and erasers are placed on its other ports |
 | A fresh label's copy no longer observable | Every fan of the label becomes a wire to the other copy (see below) |
@@ -97,6 +98,19 @@ safepoint, only for labels whose fans just lost a copy or left, and it rewrites
 only those fans and their own ports. A recursive call's copy of its definition is
 the case it was made for (see [the drivers](drivers.md)): without it, every call
 leaves its fans waiting in the definition and later calls walk through them all.
+
+A call's copy has fans of its own: the definition's fans, copied into it. Copied
+with their source labels, a fan in the call and the fan it came from in the
+definition would carry one label while being two acts of sharing. A call that
+shares something reaching back into the definition (the recursive function itself,
+passed to a `match` arm and used twice there) would then make them meet, and they
+would annihilate where they should pass through. So when an ordinary fan commutes
+with a fresh one, its copy on the call's side (the fresh fan's first copy port)
+takes a label derived from the pair, the same for every fan that crosses there,
+and the copy on the definition's side keeps its own. Fans of one call still pair
+with each other and with nothing else. Because the definition's side keeps its
+labels, retiring the label onto that side agrees with copying the rest. A derived
+label is a level no path names, and it is reused once no fan carries it.
 
 A `let` binds one net that every use shares, including uses inside its own value.
 A recursive definition is therefore a cycle in the net, not an unrolling.
