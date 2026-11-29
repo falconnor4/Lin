@@ -89,6 +89,12 @@
             program = "${testRunner}/bin/lin-test";
             meta.description = "Run Lin test suite";
           };
+          # `nix run .#linden -- three`: a Linden game (wisps, leaves, three), in a window where X11 is.
+          linden = {
+            type = "app";
+            program = "${lin}/bin/lin-linden";
+            meta.description = "Linden games (wisps, leaves, three)";
+          };
           bench = {
             type = "app";
             program = "${benchRunner}/bin/lin-bench";

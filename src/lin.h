@@ -153,6 +153,7 @@ void net_link(Net *n, Port a, Port b, int enqueue);
    so the subgraph behind it is reclaimed by the erasure rules (a shared one, behind a DUP, survives for its
    other user -- the eraser only collapses the fan).  `p`'s own end is left unconnected. */
 void net_sever(Net *n, Port p);
+void net_retire_pair(Net *n, int a, int b);   /* the two nodes a rule consumed, retired as the core's rules retire them */
 /* Consume node `v`: free it and erase every live neighbour still wired to it.  What a driver uses to
    dispose of structure it rewrote; mark the nodes of a group dead FIRST and their mutual wires are skipped. */
 void net_drop(Net *n, int v);
@@ -166,6 +167,15 @@ int64_t net_force(Net *n, Port p);
 /* Force `p` to WHNF and return a port that still names the value: what readback needs, and the reason
    the core owns it (the caller would otherwise hold a port the rule it fired consumed). */
 Port net_force_val(Net *n, Port p);
+/* Force the value a consumer's port leads to AS DATA: the value, and if it is a constructor (any Scott-encoded
+   datatype, list, number) each field, to the end; a function is left as it is.  `limit`: the step count to stop
+   at (0: none) -- what is left then stays lazy.  1: forced to the end, and the value is a constructor (data). */
+/* A PURE FOREIGN CALL IN DATA IS ITS VALUE: a float parsed from a literal, an int made a float -- what forcing data
+   to its values meets (net_force_data) is folded to the number it computes, by the provider that knows the calls
+   (std/drivers/readback.c sets it): 1 when the value at `use` was replaced. */
+extern int (*lin_data_fold)(Net *n, Port use);
+int net_force_data(Net *n, Port use, int64_t limit);
+int net_reify_data(Net *n, Port use);
 /* Free what no ROOT and no demand root reaches (net.c: WHAT NOTHING CAN REACH).  A safepoint operation. */
 int64_t net_sweep(Net *n);
 /* Register an extra demand root: a port whose weak head normal form the caller is about to observe. */

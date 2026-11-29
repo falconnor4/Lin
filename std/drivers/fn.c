@@ -37,6 +37,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
@@ -1347,7 +1348,7 @@ static void ex_dump(const Expr *e, int d) {         /* (LIN_FN_DEBUG=4: a tree, 
   if (e->c && e->op != E_CTOR) ex_dump(e->c, d + 1);
   for (int i = 0; i < e->nargs && e->args; i++) ex_dump(e->args[i], d + 1);
 }
-static void plistn(Buf *b, int typed, int n) { for (int i = 0; i < n; i++) put(b, typed ? "%slong p%d" : "%sp%d", i ? ", " : "", i); }
+static void plistn(Buf *b, int typed, int n) { for (int i = 0; i < n; i++) put(b, typed ? "%sint64_t p%d" : "%sp%d", i ? ", " : "", i); }
 static void plist(Buf *b, int typed) { plistn(b, typed, arity); }
 static int emit_op(Buf *b, int64_t k, const char *x, const char *y) {
   static const char *const fn[LIN_OP_N] = { [LIN_OP_ADD] = "lin_i64_add", [LIN_OP_MUL] = "lin_i64_mul",
@@ -1459,7 +1460,7 @@ static int fork_open(Buf *b, Buf *pre, const Expr *x, int budget, Buf *call, int
   { unsigned char *seen = calloc((size_t)eid + 1, 1); captures(x, seen, &cap, &nc); free(seen); }
   Buf sb = nbuf(512);
   put(&sb, "static int64_t site%d(", k); plistn(&sb, 1, np);
-  for (int c = 0; c < nc; c++) put(&sb, "%slong v%d", np || c ? ", " : "", cap[c]->var);
+  for (int c = 0; c < nc; c++) put(&sb, "%sint64_t v%d", np || c ? ", " : "", cap[c]->var);
   put(&sb, "%sint d) { return ", np || nc ? ", " : "");
   *ok = emit_region(&sb, pre, x, 1, budget - 1);   /* (the same scope: the locals it reads are its parameters) */
   put(&sb, "; }\ntypedef struct { int64_t p[%d]; int64_t v[%d]; int d; int64_t r; } S%d;\n", np + 1, nc + 1, k);
@@ -1548,7 +1549,7 @@ static void lift(void) {
   lifted = nfun;
 }
 static void fv_params(Buf *b, int f, int typed, int lead) {   /* a function's extra parameters, after its own */
-  for (int i = 0; i < nfv[f]; i++) put(b, typed ? "%slong l%d_%" PRId64 "" : "%sl%d_%" PRId64 "", (lead || i) ? ", " : "", fvs[f][i].h + 1, fvs[f][i].k);
+  for (int i = 0; i < nfv[f]; i++) put(b, typed ? "%sint64_t l%d_%" PRId64 "" : "%sl%d_%" PRId64 "", (lead || i) ? ", " : "", fvs[f][i].h + 1, fvs[f][i].k);
 }
 /* INDEXED FIELDS.  A datatype with many fields of one kind is how a program says "an array of k slots" in pure Lin
    (std/array.lin's trie nodes): choosing slot k is a decision tree of comparisons, and replacing it is one
@@ -2184,7 +2185,7 @@ static int emit_ixu(Buf *b, Buf *pre, const Expr *e, const Expr *K, const Expr *
   if (t == ixu_always) put(b, "; int64_t *_o = t%d; int _r = 1; t%d = 0; ", t, t);   /* (see spec_ix_only) */
   else {
     put(b, "; int64_t *_o; int _r = t%d != 0; if (_r) { _o = t%d; t%d = 0; } else { _o = lin_alloc(%d); ", t, t, t, W);
-    if (!e->untag) put(b, "_o[0] = %" PRId64 "L; ", e->k);
+    if (!e->untag) put(b, "_o[0] = %" PRId64 "LL; ", e->k);
     for (int i = 0; i < e->nargs; i++) { put(b, "_o[%d] = ", i + off); if (!emitx(b, pre, e->args[i]->c, par, budget - 1)) return 0; put(b, "; "); }
     put(b, "} ");
   }
@@ -2339,7 +2340,7 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
   switch (e->op) {
   case E_CONST:
     if (kt_on && emitting == -1 && !e->box) { put(b, "lin_kt[%d]", kt_index(e->k)); return 1; }   /* (THE ENTRY'S CONSTANTS) */
-    if (e->k == INT64_MIN) put(b, "(-%" PRId64 "L-1)", -(e->k + 1)); else put(b, "(%" PRId64 "L)", e->k); return 1;
+    if (e->k == INT64_MIN) put(b, "(-%" PRId64 "LL-1)", -(e->k + 1)); else put(b, "(%" PRId64 "LL)", e->k); return 1;
   case E_PARAM:   /* an outer function's parameter: lifted into this one's extra parameters */
     if (e->nargs == emitting) { put(b, "p%" PRId64 "", e->k); return 1; }
     if (emitting >= 0 && emitting < lifted && fv_has(emitting, e->nargs, e->k)) { put(b, "l%d_%" PRId64 "", e->nargs + 1, e->k); return 1; }
@@ -2374,12 +2375,12 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
      and picks the branch; a field is a word of the block. */
   case E_CTOR:
     uses_data = 1;
-    if (!e->nargs) { put(b, "(%" PRId64 "L)", e->k * 2 + 1); return 1; }
+    if (!e->nargs) { put(b, "(%" PRId64 "LL)", e->k * 2 + 1); return 1; }
     { const Expr *K2, *x0; if (ix_update(e, &K2, &x0)) return emit_ixu(b, pre, e, K2, x0, par, budget, 0); }
     if (e->tok) {                                    /* (see REUSE) built in the block an arm took apart, when it was unique */
       int t = e->tok - 1, W = e->nargs + !e->untag;
       put(b, "({ int64_t *_o; int _r = t%d != 0; if (_r) { _o = t%d; t%d = 0; } else _o = lin_alloc(%d); ", t, t, t, W);
-      if (!e->untag) put(b, "_o[0] = %" PRId64 "L; ", e->k);
+      if (!e->untag) put(b, "_o[0] = %" PRId64 "LL; ", e->k);
       for (int i = 0; i < e->nargs; i++) {
         if (e->ci && !field_live(e->ci, i)) continue;
         const Expr *a = e->args[i];
@@ -2391,7 +2392,7 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
       put(b, "(int64_t)_o; })"); return 1;
     }
     if (e->untag) put(b, "({ int64_t *_o = lin_alloc(%d); ", e->nargs);
-    else put(b, "({ int64_t *_o = lin_alloc(%d); _o[0] = %" PRId64 "L; ", e->nargs + 1, e->k);
+    else put(b, "({ int64_t *_o = lin_alloc(%d); _o[0] = %" PRId64 "LL; ", e->nargs + 1, e->k);
     for (int i = 0; i < e->nargs; i++) {
       if (e->ci && !field_live(e->ci, i)) continue;   /* (a field nobody reads is not computed) */
       put(b, "_o[%d] = (", i + !e->untag); if (!emitx(b, pre, e->args[i], par, budget - 1)) return 0; put(b, "); ");
@@ -2573,7 +2574,12 @@ static int run_cc(const char *src, const char *so) {
   const char *cc = getenv("LIN_NATIVE_CC"); if (!cc || !cc[0]) cc = "cc";
   pid_t pid = fork();
   if (pid < 0) return 0;
-  if (pid == 0) { execlp(cc, cc, "-O3", "-march=native", "-ffp-contract=off", "-w", "-fPIC", "-shared", "-pthread", "-o", so, src, "-lm", (char *)NULL); _exit(127); }
+  if (pid == 0) {
+    /* The compiler's chatter is never the program's output: a wrapper's notes (nix's "Skipping impure flag
+       -march=native") landed in what a program printed.  Its diagnostics are kept under LIN_FN_DEBUG. */
+    int nul = open("/dev/null", O_WRONLY);
+    if (nul >= 0) { dup2(getenv("LIN_FN_DEBUG") ? 2 : nul, 1); if (!getenv("LIN_FN_DEBUG")) dup2(nul, 2); }
+    execlp(cc, cc, "-O3", "-march=native", "-ffp-contract=off", "-w", "-fPIC", "-shared", "-pthread", "-o", so, src, "-lm", (char *)NULL); _exit(127); }
   int st = 0;
   return waitpid(pid, &st, 0) >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
@@ -2585,7 +2591,7 @@ typedef struct { uint64_t h; Entry entry; int *aborted; void (*release)(void); }
 extern const LinFnUnit lin_fn_units[];
 #endif
 typedef struct { uint64_t h; Entry fn; int arity, kind; unsigned strict; int *aborted;
-                 Shape res; Shape **fld; int64_t nctor; void (*release)(void); Shape *psh; int npsh; } Compiled;   /* psh: each runtime argument's shape */   /* kind 5: a data result, read by res/fld */   /* aborted: a data unit's guard fired */   /* strict: the parameters certainly evaluated */
+                 Shape res; Shape **fld; int64_t nctor; void (*release)(void); Shape *psh; int npsh; Entry here; } Compiled;   /* psh: each runtime argument's shape */   /* kind 5: a data result, read by res/fld */   /* aborted: a data unit's guard fired */   /* strict: the parameters certainly evaluated */
 static Compiled **done; static int ndone, donecap;
 /* THE ENTRY'S CONSTANTS.  While an io loop runs, the call a unit compiles is the same every step but for the
    numbers already built in its arguments -- the loop's state: a frame counter, a position.  Written into the C
@@ -2676,6 +2682,7 @@ static Compiled *compile_src(const char *src, int ar, int kind, Shape res) {
   }
   Entry e = hnd ? (Entry)(intptr_t)dlsym(hnd, "lin_fn_entry") : NULL;   /* one per object, loaded RTLD_LOCAL */
   int *ab = hnd ? (int *)dlsym(hnd, "lin_fn_aborted") : NULL;
+  Entry here = hnd ? (Entry)(intptr_t)dlsym(hnd, "lin_fn_entry_here") : NULL;
   if (!e) DBG("no compiler or the build failed for %s\n", c);
 #endif
   if (ndone >= donecap) done = realloc(done, (size_t)(donecap = donecap ? donecap * 2 : 32) * sizeof *done);
@@ -2690,8 +2697,11 @@ static Compiled *compile_src(const char *src, int ar, int kind, Shape res) {
 #endif
     cp->nctor = sh_nctor; cp->fld = calloc((size_t)sh_nctor + 1, sizeof *cp->fld);
     for (int64_t k = 1; k <= sh_nctor; k++) { int nk = lin_ctor_info(k)->k + 1; cp->fld[k] = malloc(sizeof **cp->fld * (size_t)nk); memcpy(cp->fld[k], sh_fld[k], sizeof **cp->fld * (size_t)nk); }
-    if (kind == 5 && !cp->release) e = NULL;
+    if (kind == 5 && !cp->release) e = cp->fn = NULL;   /* (a data unit's arena must be released: without it, no unit) */
   }
+#ifndef LIN_STATIC
+  cp->here = here;
+#endif
   done[ndone++] = cp;
   return e ? cp : NULL;
 }
@@ -2869,7 +2879,7 @@ static int red_defs(Buf *b, Buf *pre, const Red *red, int data) {
   put(b, "static int64_t g("); plist(b, 1); put(b, ") { return ");
   emitting = 0; fscope++; int ok = emit_region(b, pre, red->g, 0, 4096); put(b, "; }\n");
   put(b, "typedef struct { int64_t p[%d]; int64_t lo, block, r; int64_t *next; } R;\n", arity);
-  put(b, "static void *rrun(void *v) { R *q = v; int64_t acc = %" PRId64 "L;%s\n", id, data ? " LIN_TASK_START((size_t)256 << 20);" : "");
+  put(b, "static void *rrun(void *v) { R *q = v; int64_t acc = %" PRId64 "LL;%s\n", id, data ? " LIN_TASK_START((size_t)256 << 20);" : "");
   for (int i = 0; i < arity; i++) put(b, "  int64_t p%d = q->p[%d];\n", i, i);
   put(b, "  for (;;) { int64_t hi = __atomic_fetch_sub(q->next, q->block, __ATOMIC_RELAXED); if (hi <= q->lo) break;\n");
   put(b, "    int64_t lo = hi - q->block; if (lo < q->lo) lo = q->lo;\n    for (int64_t i = hi; i > lo; i--) { p%d = i%s; int64_t x = g(", red->iv, red->up ? " - 1" : "");
@@ -2881,7 +2891,7 @@ static void red_run(Buf *b, const Red *red, int data, const char *threads, const
   Buf lob = nbuf(32), hib = nbuf(32);
   Buf *mv = red->up ? &lob : &hib, *bd = red->up ? &hib : &lob;   /* the moving end, and the bound */
   put(mv, "p%d", red->iv);
-  if (red->bnd >= 0) put(bd, "p%d", red->bnd); else put(bd, "%" PRId64 "L", red->c);
+  if (red->bnd >= 0) put(bd, "p%d", red->bnd); else put(bd, "%" PRId64 "LL", red->c);
   const char *lo = lob.s, *hi = hib.s;
   /* a cheap step needs some thousands of iterations to pay for a thread; a step that CALLS (a whole inner loop)
      pays from a few per thread */
@@ -3703,6 +3713,15 @@ static Shape field_shape(Shape **fld, int64_t nctor, const LinCtor *c, int64_t i
     Shape s = desc_shape(&d, v.a->s, v.a->n);
     if (s.k) return s;
   }
+  /* a datatype of no parameters says all its fields hold in its declaration -- a world's `(ws list Wisp)` is a list
+     of wisps wherever the unit stores lists of other things too (the analysis's table joins every list's head) */
+  if (v.k == 5 && c && v.dt == c->dt && c->fdesc && !dt_nparams(c->dt)) {
+    const char *d = c->fdesc; for (int i = 0; i < j && *d; i++) d = fd_skip(d);
+    Shape s = desc_shape(&d, NULL, 0);
+    int known = s.k == 1 || s.k == 3 || (s.k == 5 && s.dt);
+    if (known && s.k == 5 && s.a) for (int i = 0; i < s.a->n; i++) if (!s.a->s[i].k) known = 0;
+    if (known && (!g.k || g.k == s.k)) return s;
+  }
   return g;
 }
 static Shape **sh_par, *sh_fun; static unsigned char *sh_built; static int sh_changed, sh_bad, sh_optimistic, sh_guessed, sh_no_fallback;
@@ -4042,10 +4061,10 @@ static const char *DATA_RT =
   "  pthread_mutex_lock(&lin_chm);\n"   /* (first what a finished thread left: see lin_task_end) */
   "  for (int i = lin_npool - 1; i >= 0; i--) if (lin_pool[i].e - lin_pool[i].p >= n) { lin_hp = lin_pool[i].p; lin_he = lin_pool[i].e; lin_pool[i] = lin_pool[--lin_npool]; pthread_mutex_unlock(&lin_chm); return; }\n"
   "  pthread_mutex_unlock(&lin_chm);\n"
-  "  int64_t g = lin_nch < 6 ? lin_nch : 6, sz = 65536L << g; if (sz < n) sz = n; int64_t *c;\n"
-  "  if (sz >= (1L << 18) && !(sz & ((1L << 18) - 1))) { c = aligned_alloc((size_t)1 << 21, (size_t)sz * 8); if (c) LIN_HUGE(c, (size_t)sz * 8); }\n"
+  "  int64_t g = lin_nch < 6 ? lin_nch : 6, sz = (int64_t)65536 << g; if (sz < n) sz = n; int64_t *c;\n"
+  "  if (sz >= ((int64_t)1 << 18) && !(sz & (((int64_t)1 << 18) - 1))) { c = aligned_alloc((size_t)1 << 21, (size_t)sz * 8); if (c) LIN_HUGE(c, (size_t)sz * 8); }\n"
   "  else c = malloc((size_t)sz * 8);\n"
-  "  if (!c || lin_fn_aborted || lin_used > (1L << 28) || (char *)__builtin_frame_address(0) < lin_stack_lo) { free(c); lin_fn_aborted = 1; longjmp(lin_jb, 1); }\n"
+  "  if (!c || lin_fn_aborted || lin_used > ((int64_t)1 << 28) || (char *)__builtin_frame_address(0) < lin_stack_lo) { free(c); lin_fn_aborted = 1; longjmp(lin_jb, 1); }\n"
   "  pthread_mutex_lock(&lin_chm);\n"
   "  if (lin_nch >= lin_cch) { lin_cch = lin_cch ? lin_cch * 2 : 64; lin_ch = realloc(lin_ch, (size_t)lin_cch * sizeof *lin_ch); }\n"
   "  lin_ch[lin_nch++] = c; lin_used += sz; pthread_mutex_unlock(&lin_chm); lin_hp = c; lin_he = c + sz; }\n"
@@ -4053,7 +4072,7 @@ static const char *DATA_RT =
   /* (SIZE CLASSES: a block under 8 words has a list of its own size; a larger one is rounded up to a power of two,
      one list per power -- so the block a freed vector leaves serves the next of its class, and memory stays the
      live data however large the blocks are) */
-  "static inline int lin_cls(int64_t n) { return n < 8 ? (int)n : 8 + (int)(8 * sizeof(int64_t)) - __builtin_clzl((uint64_t)(n - 1)); }\n"
+  "static inline int lin_cls(int64_t n) { return n < 8 ? (int)n : 8 + (int)(8 * sizeof(int64_t)) - __builtin_clzll((uint64_t)(n - 1)); }\n"
   /* EVERY BLOCK CARRIES A COUNT, in the word before it (so a field's offset is the same with or without it): how
      many references hold it.  A new block has one. */
   "#ifdef LIN_STATS\nstatic int64_t lin_na[9], lin_nf[9];\n#define LIN_NA(n) lin_na[(n) < 8 ? (n) : 8]++\n#define LIN_NF(n) lin_nf[(n) < 8 ? (n) : 8]++\n#else\n#define LIN_NA(n)\n#define LIN_NF(n)\n#endif\n"
@@ -4068,7 +4087,7 @@ static const char *DATA_RT =
   "  for (int s = 0; s <= mx; s++) if (cnt[s]) fprintf(stderr, \"lin: site %d holds %\" PRId64 \" blocks\\n\", s, cnt[s]); free(cnt); }\n"
   "#define LIN_LF(p) lin_leak_forget(p)\n#else\n#define LIN_LF(p)\n#define lin_leak_report()\n#endif\n"
   "static inline int64_t *lin_alloc(int64_t n) { LIN_NA(n); int c = lin_cls(n); int64_t *f = lin_fl[c]; if (f) { lin_fl[c] = (int64_t *)f[0]; f[-1] = 1; return f; }\n"
-  "  if (n >= 8) n = 1L << (c - 8);\n"
+  "  if (n >= 8) n = (int64_t)1 << (c - 8);\n"
   "  if (__builtin_expect(lin_hp + n + 1 > lin_he, 0)) lin_refill(n + 1); int64_t *r = lin_hp + 1; r[-1] = 1; lin_hp += n + 1; return r; }\n"
   /* (a count is positive while one thread alone can see the block, and is then plain arithmetic; what is handed to
      another thread is first marked SHARED -- its count negated, see gen_data_fns -- and a shared count is atomic.
@@ -4800,7 +4819,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
     for (int k = 0; safe && k < nesh; k++)            /* a data argument is read in by its shape: it must be known */
       if (esh[k].k && !shape_closed(esh[k], 0)) {
         safe = 0; DBG("declined: argument %d's shape is not known (%d %s)\n", k, esh[k].k, esh[k].dt ? esh[k].dt : "");
-        if (dbg > 1) for (int64_t c = 1; c <= sh_nctor; c++) { const LinCtor *ci = lin_ctor_info(c); if (!sh_built[c]) continue; DBG("  %s built:", ci->name); for (int jj = 0; jj < ci->k; jj++) fprintf(stderr, " %d", sh_fld[c][jj].k); fprintf(stderr, "\n"); }
+        if (dbg > 1) for (int64_t c = 1; c <= sh_nctor; c++) { const LinCtor *ci = lin_ctor_info(c); if (!sh_built[c]) continue; DBG("  %s built:", ci->name); for (int jj = 0; jj < ci->k; jj++) { fprintf(stderr, " "); sh_print(sh_fld[c][jj]); } fprintf(stderr, "\n"); }
       }
     int numeric = safe && (result_numeric(entry) || rshape.k == 1 || rshape.k == 3);   /* (a field read the shapes prove a number) */
     int rbool = rshape.k == 3 || (rshape.k != 1 && entry->kind == 3);
@@ -4961,6 +4980,9 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         /* a structure result stays in the arena until the driver has built it into the net (lin_fn_release) */
         put(&b, "  if (pthread_create(&t, &at, lin_run, 0)) { LIN_NO_THREAD; } else pthread_join(t, 0);%s return lin_res; }\n",
             numeric ? " lin_free_all();" : "");
+        /* (the same entry on the caller's stack, which must be as large as lin_run's: the driver's own, see BIG STACK) */
+        put(&b, "int64_t lin_fn_entry_here(const int64_t *a, int threads) { lin_threads_ = threads; lin_args = a;%s lin_fn_aborted = 0;%s lin_run(0);%s return lin_res; }\n",
+            kt_on ? kts : "", data ? (rc_mt ? " lin_mt = threads > 1;" : " lin_mt = 0;") : "", numeric ? " lin_free_all();" : "");
         put(&b, "void lin_fn_release(void) { lin_free_all(); }\n");
         {                                              /* the shapes the parallel code and the entry met, then every prototype */
           Buf db = nbuf(256);
@@ -4978,7 +5000,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         r = compile_src(b.s, nnum, numeric ? (rbool ? 3 : 1) : 5, rshape);
         if (r) r->strict = funs[0].strict;
       } else if (ok && aports) {                       /* numbers only, with expression arguments: the plain entry */
-        put(&b, "%slong lin_fn_entry(const int64_t *a, int threads) { (void)threads;%s\n", pre.s, kt_on ? kts : "");
+        put(&b, "%sint64_t lin_fn_entry(const int64_t *a, int threads) { (void)threads;%s\n", pre.s, kt_on ? kts : "");
         for (int i = 0; i < nnum; i++) put(&b, "  int64_t p%d = a[%d];\n", i, i);
         put(&b, "  return %s; }\n", eb.s);
         DBG("compiling (%d functions, entry with expression arguments):\n%s\n", nfun, b.s + strlen(LIN_I64_SRC));
@@ -5084,6 +5106,49 @@ static int fn_claim(const Net *n, Port p1, Port p2) {
    reads a constructor reads these -- and a block the result reaches more than once is built ONCE and shared by a
    fan with a label of its own, as the program's own sharing would be: the net gets the DAG, not a tree. */
 typedef struct { int64_t ptr; int refs; int used; Port *outs; } RBlk;
+/* BIG STACK.  Data is deep, so what walks it -- reading data in, building a result back, a data unit's own entry --
+   runs on a stack of its own, a gigabyte reserved and mostly never touched.  Made a new thread per call, that was
+   most of a loop turn (measured: thread creation and the unmapping after it, ~60 us of a ~170 us turn).  So the
+   driver keeps ONE such stack, reserved once, and runs the walk there by switching to it: the same stack, no
+   thread.  (A walk already on it -- or a build without ucontext -- takes a thread, as before.) */
+#if !defined(LIN_STATIC) && !defined(__EMSCRIPTEN__)
+#include <ucontext.h>
+#include <sys/mman.h>
+static ucontext_t big_ctx, big_back; static char *big_stack; static size_t big_size; static int big_in;
+static void (*big_job)(void *); static void *big_arg;
+static void big_tramp(void) { big_job(big_arg); }
+static int big_call(void (*f)(void *), void *u) {
+  if (big_in) return 0;
+  if (!big_stack) {
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE); big_size = ((size_t)1 << 30) + pg;   /* (lin_run's own size, and a guard page) */
+    void *m = mmap(NULL, big_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+    if (m == MAP_FAILED) return 0;
+    mprotect(m, pg, PROT_NONE);
+    big_stack = m;
+  }
+  if (getcontext(&big_ctx)) return 0;
+  big_ctx.uc_stack.ss_sp = big_stack; big_ctx.uc_stack.ss_size = big_size; big_ctx.uc_link = &big_back;
+  makecontext(&big_ctx, big_tramp, 0);
+  big_job = f; big_arg = u; big_in = 1;
+  int bad = swapcontext(&big_back, &big_ctx);
+  big_in = 0;
+  return !bad;
+}
+#else
+static int big_call(void (*f)(void *), void *u) { (void)f; (void)u; return 0; }
+#endif
+/* f(u) on a large stack: the driver's own, else a thread's; 0 when neither could be had */
+static int on_big_stack(void *(*f)(void *), void *u) {
+#ifdef __EMSCRIPTEN__
+  f(u); return 1;                                   /* (a page: one thread, its stack the build's own -- web/build.sh) */
+#endif
+  if (big_call((void (*)(void *))(void (*)(void))f, u)) return 1;
+  pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, (size_t)1 << 30);
+  pthread_t t; int ok = !pthread_create(&t, &at, f, u);
+  if (ok) pthread_join(t, NULL);
+  pthread_attr_destroy(&at);
+  return ok;
+}
 typedef struct { Net *n; const Compiled *c; RBlk *tab; int64_t cap, cnt; int64_t budget; int bad; uint64_t lbl; } Reif;
 static RBlk *rb_get(Reif *R, int64_t ptr, int make) {
   if (make && (R->cnt + 1) * 2 > R->cap) {
@@ -5267,10 +5332,7 @@ static Port result_port(Net *n, const Compiled *c, int64_t r) {
   Port v = NONE;
   if (!R.bad) {
     RfArg a = { &R, r, NONE };
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, (size_t)1 << 30);
-    pthread_t t;
-    if (!pthread_create(&t, &at, rf_thread, &a)) { pthread_join(t, NULL); v = a.out; }
-    pthread_attr_destroy(&at);
+    if (on_big_stack(rf_thread, &a)) v = a.out;
   }
   lbl = R.lbl;
   for (int64_t i = 0; i < R.cap; i++) free(R.tab[i].outs);
@@ -5357,6 +5419,14 @@ static Shape td_shape(const char *d, Shape dflt) {   /* what a descriptor says t
     const char *ta[1]; Shape es = { 0, NULL, NULL };
     if (td_args(d, ta, 1) == 1) { Shape ed = (dflt.k == 5 && dflt.dt == VEC_DT && dflt.a && dflt.a->n) ? dflt.a->s[0] : es; es = td_shape(ta[0], ed); }
     return es.k ? sh_mk(VEC_DT, 1, &es) : dflt;
+  }
+  if (*d == 'L') {                                  /* a list: of what its element's descriptor says */
+    cells_init();
+    if (cells_dt) {
+      if (dflt.k == 5 && dflt.dt == cells_dt && dflt.a) return dflt;
+      Shape es = td_shape(d + 1, (Shape){ 0, NULL, NULL });
+      return sh_mk(cells_dt, 1, &es);
+    }
   }
   if (*d == 'D') {
     const char *dt = td_dt(d);
@@ -5495,10 +5565,7 @@ static void *ms_thread(void *u) {
 }
 static int64_t marshal(Marsh *M, Port p, Shape s) {   /* (on a large stack: data is deep) */
   MsArg a = { M, p, s, 0 };
-  pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, (size_t)1 << 30);
-  pthread_t t;
-  if (pthread_create(&t, &at, ms_thread, &a)) M->bad = 1; else pthread_join(t, NULL);
-  pthread_attr_destroy(&at);
+  if (!on_big_stack(ms_thread, &a)) M->bad = 1;
   return a.w;
 }
 /* Is this argument a DATA value already -- a list or a constructor -- rather than a number or a function? */
@@ -5984,6 +6051,221 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
     lin_fold_bump(); folded++; (*changed)++; n->steps++;
   }
   return folded;
+}
+
+/* A LOOP'S STEP, COMPILED (the io runner's: std/drivers/readback.c).  `io_loop s step` runs `step s` every turn,
+   and the step is the same function every turn: it is compiled ONCE, as a unit taking the state (a number, or data
+   passed in) and returning the effect it ends with -- an effect is a datatype's value (std/io.lin), so the unit
+   builds it as it builds any structure.  A turn is then: read the state in, run, build the effect back -- not the
+   step's whole body reduced on the net (measured: a counter at ~240 us a turn on the net).
+
+   The step is a closed function `\s. body`, not a recursive call, so a unit's function is built for the compile around
+   it -- `\self.\s. ...`, the self binder named by nothing (fun_params skips it) -- and taken away after.  Whatever the
+   compile reads but the turn's state -- inputs met inside the step (a vector it closes over), the entry's constant
+   table -- is the step's own and the same every turn: kept with the unit, read in again each turn.
+
+   A TURN THAT WAITS -- a game's frame, `io_wait (ccall "linden_frame" cmds) (\keys. next)` -- ends in a continuation,
+   a closure over the state, which no unit can return.  So that step is compiled as the turn's PARTS, each a unit of
+   the state applying the step's effect to handlers built for it: which effect it is (a number); the call's argument
+   list and its name; and, given the call's answer too, the effect the continuation returns.  A turn is then those
+   units around the call itself, made here (lin_scalar_ops_run, as the runner would), and the net sees only the next
+   effect.  A call nobody here can make -- or an effect that is not a wait -- is the runner's, as before. */
+typedef struct { Compiled *c; int64_t *kt; int nkt; Port *inp; int ninp; } StepPart;
+typedef struct { int an, wait; StepPart whole, code, args, name, cont; } FnStep;
+typedef struct { Entry f; const int64_t *a; int th; int64_t r; } StepCall;
+static void step_call(void *u) { StepCall *k = u; k->r = k->f(k->a, k->th); }
+static int arg_kind(Net *n, Port a) {
+  int64_t d;
+  if (numeral_shape(n, a) && net_read_i64(n, a, &d)) return 1;
+  if (data_value(n, a) && !list_end(n, a)) return 2;
+  return 0;
+}
+/* (the wrappers' pieces: plain nodes, linked without queueing -- nothing reduces them, the compile only reads them) */
+static Port sw_lam(Net *n, Port *binder) { Port l = net_alloc(n, LAM, scope_nil()); if (binder) *binder = (Port){l.node, 1}; else net_link(n, (Port){l.node, 1}, net_alloc(n, ERA, scope_nil()), 0); return l; }
+static Port sw_app(Net *n, Port f, Port a) { Port p = net_alloc(n, APP, scope_nil()); net_link(n, (Port){p.node, 0}, f, 0); net_link(n, (Port){p.node, 2}, a, 0); return (Port){p.node, 1}; }
+/* `\f1..fk. body(fields)`: body is given the fields' binder ports (k of them) and returns the body's port */
+typedef Port (*SwBody)(Net *n, Port *f, int k, void *u);
+static Port sw_fields(Net *n, int k, SwBody body, void *u) {
+  Port lam[3], f[3];
+  for (int j = 0; j < k; j++) lam[j] = sw_lam(n, &f[j]);
+  for (int j = 0; j + 1 < k; j++) net_link(n, (Port){lam[j].node, 2}, (Port){lam[j + 1].node, 0}, 0);
+  Port b = body(n, f, k, u);
+  net_link(n, (Port){lam[k - 1].node, 2}, b, 0);
+  return (Port){lam[0].node, 0};
+}
+static void sw_drop(Net *n, Port *f, int k) { for (int j = 0; j < k; j++) net_link(n, f[j], net_alloc(n, ERA, scope_nil()), 0); }
+static Port sw_num(Net *n, Port *f, int k, void *u) { sw_drop(n, f, k); return net_alloc_scott(n, (int64_t)(intptr_t)u); }
+/* the eff_done value, `\d0..d5. ((\_c (d0 0)) ID)`: the continuation unit's answer where the effect is not a wait */
+static int64_t io_ctor(int i) { for (int64_t k = 1; lin_ctor_info(k); k++) { const LinCtor *c = lin_ctor_info(k); if (!strcmp(c->dt, "_Io") && c->i == i && c->m == 6) return k; } return 0; }
+static Port sw_done(Net *n, Port *f, int k, void *u) {
+  (void)u; sw_drop(n, f, k);
+  Port d[6], dl[6];
+  for (int j = 0; j < 6; j++) dl[j] = sw_lam(n, j == 0 ? &d[0] : NULL);
+  for (int j = 0; j + 1 < 6; j++) net_link(n, (Port){dl[j].node, 2}, (Port){dl[j + 1].node, 0}, 0);
+  Port m = sw_lam(n, NULL);
+  net_link(n, (Port){m.node, 2}, sw_app(n, d[0], net_alloc_scott(n, 0)), 0);
+  net_link(n, (Port){dl[5].node, 2}, sw_app(n, (Port){m.node, 0}, net_alloc_scott(n, io_ctor(0))), 0);
+  return (Port){dl[0].node, 0};
+}
+/* the wait's own handler, for each part: its source applied to a projection of `\name.\args.` (the call's shape,
+   `\_ffi.\_ret.((_ffi name) args)`), or its continuation applied to the answer */
+typedef struct { int part; Port x; } SwWait;
+static Port sw_wait(Net *n, Port *f, int k, void *u) {
+  (void)k; SwWait *w = u;
+  if (w->part == 3) { net_link(n, f[0], net_alloc(n, ERA, scope_nil()), 0); return sw_app(n, f[1], w->x); }
+  net_link(n, f[1], net_alloc(n, ERA, scope_nil()), 0);
+  Port nm, as; Port l1 = sw_lam(n, &nm), l2 = sw_lam(n, &as);
+  net_link(n, (Port){l1.node, 2}, (Port){l2.node, 0}, 0);
+  if (w->part == 1) { net_link(n, nm, net_alloc(n, ERA, scope_nil()), 0); net_link(n, (Port){l2.node, 2}, as, 0); }
+  else { net_link(n, as, net_alloc(n, ERA, scope_nil()), 0); net_link(n, (Port){l2.node, 2}, nm, 0); }
+  return sw_app(n, sw_app(n, f[0], (Port){l1.node, 0}), net_alloc_scott(n, 0));
+}
+enum { SP_WHOLE = -1, SP_CODE = 0, SP_ARGS = 1, SP_NAME = 2, SP_CONT = 3 };
+static int step_part(Net *n, int holder, Port arg, int an, int part, StepPart *out, int want_kind) {
+  Port step = W(n, (Port){holder, 0});
+  Port G = sw_lam(n, NULL), wv, xv = {-1, 0};
+  Port Lw = sw_lam(n, &wv), Lx = part == SP_CONT ? sw_lam(n, &xv) : (Port){-1, 0};
+  net_link(n, (Port){G.node, 2}, (Port){Lw.node, 0}, 0);
+  if (Lx.node >= 0) net_link(n, (Port){Lw.node, 2}, (Port){Lx.node, 0}, 0);
+  Port inner = Lx.node >= 0 ? (Port){Lx.node, 2} : (Port){Lw.node, 2};
+  Port As = net_alloc(n, APP, scope_nil());
+  net_link(n, (Port){As.node, 0}, step, 0);               /* (the step, moved here for the compile) */
+  net_link(n, (Port){As.node, 2}, wv, 0);
+  Port body = (Port){As.node, 1};
+  if (part != SP_WHOLE) {
+    static const int npay[6] = { 1, 2, 3, 2, 2, 1 };    /* (std/io.lin's fields, as readback counts them) */
+    for (int i = 0; i < 6; i++) {
+      Port h;
+      if (i == 3 && part != SP_CODE) { SwWait w = { part, xv }; h = sw_fields(n, 2, sw_wait, &w); }
+      else if (part == SP_CODE) h = sw_fields(n, npay[i], sw_num, (void *)(intptr_t)i);
+      else if (part == SP_CONT) h = sw_fields(n, npay[i], sw_done, NULL);
+      else h = sw_fields(n, npay[i], sw_num, (void *)0);   /* (not a wait: the code part says so first) */
+      body = sw_app(n, body, h);
+    }
+  }
+  net_link(n, inner, body, 0);
+  int rm = root_mode; root_mode = 0; cx_n = 0;
+  Port ap[2] = { arg, arg }; int ann[2] = { an, 1 }, car = part == SP_CONT ? 2 : 1;
+  failed = 0; fuel = 1000000;                           /* (the arity reads a returned constructor's marker: an evaluation) */
+  Compiled *c = fun_arity(G.node) == car ? compile_pref(n, G.node, ap, ann, car) : NULL;
+  root_mode = rm;
+  net_link(n, (Port){holder, 0}, W(n, (Port){As.node, 0}), 0);   /* (the step back on its holder) */
+  n->wire[As.node * 3] = NONE;                          /* (the wrapper is garbage now: the sweep takes it) */
+  if (!c || ann[0] != an || (want_kind == 5 ? c->kind != 5 || c->res.k != 5 : c->kind == 5 && c->res.k != 1)) { DBG("step: part %d declined (%s, the state read as %d, kind %d, result %d)\n", part, c ? "compiled" : "no unit", ann[0], c ? c->kind : -1, c ? c->res.k : -1); if (c && c->res.k == 5) DBG("step: (its result: %s)\n", c->res.dt ? c->res.dt : "?"); return 0; }
+  memset(out, 0, sizeof *out); out->c = c;
+  out->nkt = kt_n; if (kt_n) { out->kt = malloc(sizeof *out->kt * (size_t)kt_n); memcpy(out->kt, kt_val, sizeof *out->kt * (size_t)kt_n); }
+  out->ninp = n_inp; if (n_inp) { out->inp = malloc(sizeof *out->inp * (size_t)n_inp); memcpy(out->inp, inp_port, sizeof *out->inp * (size_t)n_inp); }
+  return 1;
+}
+void *lin_fn_step_compile(Net *n, int holder, Port arg) {
+  N = n;
+  if (fn_off < 0) fn_off = getenv("LIN_FN_OFF") != NULL;
+  if (fn_off || getenv("LIN_STEP_OFF")) return NULL;
+  if (!is(n, W(n, (Port){holder, 0}), LAM, 0)) return NULL;
+  int an = arg_kind(n, arg);
+  if (!an) { DBG("step: the state is neither a number nor data\n"); return NULL; }
+  FnStep *u = calloc(1, sizeof *u); u->an = an;
+  DBG("step: compiling the loop's step (the state %s)\n", an == 1 ? "a number" : "data");
+  if (step_part(n, holder, arg, an, SP_WHOLE, &u->whole, 5)) { DBG("step: compiled\n"); return u; }
+  if (!getenv("LIN_STEP_WAIT_OFF") && io_ctor(0)) {
+    DBG("step: as a turn that waits\n");
+    if (step_part(n, holder, arg, an, SP_CODE, &u->code, 1) && step_part(n, holder, arg, an, SP_ARGS, &u->args, 5) &&
+        step_part(n, holder, arg, an, SP_NAME, &u->name, 5) && step_part(n, holder, arg, an, SP_CONT, &u->cont, 5)) {
+      u->wait = 1; DBG("step: compiled as its parts\n"); return u;
+    }
+  }
+  DBG("step: declined\n");
+  free(u);
+  return NULL;
+}
+/* one part's call: 1 and its word at *r, or 0 (the state could not be read in, or the guard fired) */
+static int part_run(Net *n, StepPart *p, int an, Port arg, int nx, int64_t x, int64_t *r, Marsh *M) {
+  Compiled *c = p->c;
+  int64_t *xa = malloc(sizeof *xa * (size_t)(3 + p->ninp + p->nkt)); int nn = 0, pi = 0;
+  memset(M, 0, sizeof *M); M->n = n; M->c = c; M->steps0 = n->steps;
+  if (an == 1) { net_read_i64(n, arg, &xa[nn++]); pi++; }
+  else if (!c->npsh || c->psh[0].k == 0) { xa[nn++] = 0; pi++; }
+  else { xa[nn++] = marshal(M, arg, c->psh[0]); pi++; }
+  if (nx) { xa[nn++] = x; pi++; }
+  for (int i = 0; i < p->ninp && !M->bad; i++, pi++) {
+    if (pi >= c->npsh) { M->bad = 1; break; }
+    xa[nn++] = marshal(M, p->inp[i], c->psh[pi]);
+  }
+  if (M->bad) { ms_free(M); free(xa); DBG("step: the state could not be read in (%d inputs, %d shapes, state shape %d)\n", p->ninp, c->npsh, c->npsh ? c->psh[0].k : -1); return 0; }
+  for (int i = 0; i < p->nkt; i++) xa[nn++] = p->kt[i];
+  extern int lin_threads;
+  int th = lin_threads > 0 ? lin_threads : (int)sysconf(_SC_NPROCESSORS_ONLN);
+  if (dbg > 2) DBG("step: a part's unit %016" PRIx64 " (entry %p, here %p, %d words in)\n", c->h, (void *)(intptr_t)c->fn, (void *)(intptr_t)c->here, nn);
+  StepCall sc = { c->here, xa, th, 0 };
+  if (c->here && big_call(step_call, &sc)) *r = sc.r; else *r = c->fn(xa, th);
+  free(xa);
+  if (c->aborted && *c->aborted) { ms_free(M); DBG("step: the guard fired\n"); return 0; }
+  return 1;
+}
+/* a list-of-words result, as words (malloc'd); its arena released */
+static int64_t *part_words(StepPart *p, int64_t r, int64_t *len) {
+  Compiled *c = p->c; Shape s = c->res;
+  cells_init();
+  int64_t cap = 64, k = 0, *v = NULL;
+  if (s.k == 5 && cells_dt && s.dt == cells_dt && cell_cons && cell_nil) {
+    /* (the list's layout read once, not per cell: a frame's picture is tens of thousands of them) */
+    int box = 0, untag = dt_boxed(cells_dt, &box) == 1;
+    v = malloc(sizeof *v * (size_t)cap);
+    for (int64_t w = r;;) {
+      const int64_t *f;
+      if (w & 1) { if ((w >> 1) != cell_nil->i) { free(v); v = NULL; } break; }
+      if (!w) { free(v); v = NULL; break; }
+      const int64_t *blk = (const int64_t *)w;
+      if (untag) { if (box != cell_cons->i) { free(v); v = NULL; break; } f = blk; }
+      else { if (blk[0] != cell_cons->i) { free(v); v = NULL; break; } f = blk + 1; }
+      if (k == cap) v = realloc(v, sizeof *v * (size_t)(cap *= 2));
+      v[k++] = f[0]; w = f[1];
+    }
+  }
+  if (c->release) c->release();
+  *len = k;
+  return v;
+}
+/* one turn: 1 and the effect built at *val, or 0 -- the net runs this turn (the state changed kind, a guard fired,
+   a wait this driver cannot make) */
+int lin_fn_step_run(Net *n, void *h, Port arg, Port *val) {
+  FnStep *u = h; Marsh M;
+  N = n;
+  if (arg_kind(n, arg) != u->an) return 0;
+  int64_t r;
+  if (!u->wait) {
+    if (!part_run(n, &u->whole, u->an, arg, 0, 0, &r, &M)) return 0;
+    Port v = result_port(n, u->whole.c, r);
+    ms_free(&M);
+    if (v.node < 0) return 0;
+    *val = v; return 1;
+  }
+  if (!part_run(n, &u->code, u->an, arg, 0, 0, &r, &M)) return 0;
+  if (u->code.c->kind == 5 && u->code.c->release) u->code.c->release();
+  ms_free(&M);
+  if (r != 3) return 0;                                 /* (not a wait this turn: the runner's) */
+  int64_t na, nl;
+  if (!part_run(n, &u->args, u->an, arg, 0, 0, &r, &M)) return 0;
+  int64_t *av = part_words(&u->args, r, &na); ms_free(&M);
+  if (!av) return 0;
+  if (!part_run(n, &u->name, u->an, arg, 0, 0, &r, &M)) { free(av); return 0; }
+  int64_t *nv = part_words(&u->name, r, &nl); ms_free(&M);
+  if (!nv) { free(av); return 0; }
+  char *nm = malloc((size_t)nl + 1); int okn = nl > 0;
+  for (int64_t i = 0; i < nl; i++) { if (nv[i] <= 0 || nv[i] > 255) okn = 0; nm[i] = (char)nv[i]; }
+  nm[nl] = 0; free(nv);
+  int64_t ans = 0; int ak = 0;
+  int made = okn && lin_scalar_ops_run(nm, (int)na, av, &ans, &ak) && (ak == 1 || ak == 4);
+  if (!made) DBG("step: the wait's call `%s` is not one this driver makes\n", nm);
+  free(nm); free(av);
+  if (!made) return 0;
+  /* the call is made: the turn is the continuation's from here (a guard firing now would make the call twice) */
+  if (!part_run(n, &u->cont, u->an, arg, 1, ans, &r, &M)) { fprintf(stderr, "lin: a loop turn's continuation could not run compiled after its call was made\n"); return 0; }
+  Port v = result_port(n, u->cont.c, r);
+  ms_free(&M);
+  if (v.node < 0) return 0;
+  *val = v;
+  return 1;
 }
 
 /* THE WHOLE EXPRESSION, BEFORE ANYTHING ELSE TOUCHES IT.  A call's context is a chain, and a chain ends at a

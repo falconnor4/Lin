@@ -56,7 +56,7 @@ A driver that is not part of the standard library can be loaded by path with
 | `readback` | `std/drivers/readback.c` | Turns a reduced net into a printed value according to its type, runs I/O effects, and dispatches FFI calls |
 | `native` | `std/drivers/native.c` | Compiles a tree of arithmetic operations to one C expression |
 | `simd` | `std/drivers/simd.c` | Evaluates arithmetic in batches |
-| `gpu` | `std/drivers/gpu.c` | Fires rewrite rules on a GPU through Vulkan compute; falls back to the CPU when no device is available |
+| `gpu` | `std/drivers/gpu.c` | Runs compiled loops as Vulkan compute kernels; with `LIN_GPU_DEVICE=1`, also reduces beta and annihilation redexes on the device (`LIN_GPU_SELFTEST=1` checks each op against the host). Falls back to the CPU when no device is available |
 | `text` | `std/drivers/text.c` | Constant-time indexing into strings, for text-heavy programs |
 
 The integer and float semantics shared by every driver, and by the code the

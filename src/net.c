@@ -662,6 +662,7 @@ static void retire(Net *n, int a, int b) {
   if (in_parallel) { ib_push(&t_fr[my_tid], a); ib_push(&t_fr[my_tid], b); return; }
   node_free(n, a); node_free(n, b);
 }
+void net_retire_pair(Net *n, int a, int b) { retire(n, a, b); }   /* (a device driver's rules: std/drivers/gpu.c) */
 
 void net_link(Net *n, Port a, Port b, int enqueue) {
   if (a.node < 0 || b.node < 0) return;

@@ -1,0 +1,13 @@
+; A name declared again after its value was precompiled: `second` and `list3` use `nil`, which the prelude
+; declares; then a library module that declares the list datatype is loaded (std/drivers/simd.lin loads
+; driver.lin -> ffi.lin -> list.lin) and `nil` is declared once more.  Definitions expanded before it may hold
+; a reference standing for the old `nil`'s precompiled value: they must be expanded again, not compiled from a
+; reference the new declaration cannot answer (a crash in the term compiler: src/main.c, process_def).
+(second (list3 10 20 30))
+; expect => 20
+(load "std/drivers/simd.lin")
+; expect => 1
+(third (list3 10 20 30))
+; expect => 30
+(first (cons 7 (cons 2 nil)))
+; expect => 7

@@ -416,22 +416,47 @@ static int64_t reduce_term(Term *t, Net *net, int optimize, int depth, int64_t l
   return steps;
 }
 
-/* Non-recursive define: evaluate once and cache the reduced net so each reference clones it.  A
-   recursive def is a Y-knot and is spliced textually: its net IS a cycle, so baking a copy would
-   only duplicate the knot. */
+/* A CONSTANT IS EVALUATED ONCE.  A definition is expanded into each place it is referenced, so a constant -- a
+   definition whose body is not a function: a table, a number, a list -- is computed again by every copy of the
+   code that references it.  That is invisible in code run once, and it is the whole cost in code that is COPIED
+   to be run again: a loop's step is copied every turn (std/drivers/readback.c), and measured, a 256-entry table
+   the step read was rebuilt every turn -- 1.7M nodes -- until the loop's state could not be forced in time and the
+   loop stopped.  So a constant is evaluated the first time something references it, as data (net_force_data, the
+   drivers folding as at run time), and every reference splices its VALUE (compile.c, ct_splice).  Only a value
+   with no work left in it is kept: one the budget did not finish (an endless stream), or one that is a function
+   or holds one with unreduced code, stays an expression, expanded as before.  LIN_PRECOMPILE=0 turns this off;
+   LIN_PRECOMPILE=1 bakes every non-recursive definition, functions included (its own reduction, which does not
+   fold: an open body's operands are free variables).  A recursive definition is a Y-knot, expanded textually: its
+   net IS a cycle, and baking a copy would only duplicate the knot. */
 static void def_precompile(Def *d) {
-  /* A build-time decision, not a rule -- OFF unless asked for: eager reduce_term per define costs more than the splice saves. */
-  if (!getenv("LIN_PRECOMPILE") || strcmp(getenv("LIN_PRECOMPILE"), "1")) return;
-  if (d->comp_tried) return;
+  const char *pc = getenv("LIN_PRECOMPILE");
+  int every = pc && !strcmp(pc, "1");
+  if ((pc && !strcmp(pc, "0")) || d->comp_tried || d->rec) return;
+  if (!every) {                                                      /* (a function -- by its TYPE: its net can look like data -- is code) */
+    Type *ty = d->sch.t;
+    while (ty && ty->kind == TLINK) ty = ty->a;
+    if (!d->term || d->term->type == TLAM || !ty || ty->kind == TARROW || ty->kind == TVR) return;
+  }
   d->comp_tried = 1;
-  if (d->rec) return;
   char err[512]; Net src; net_init(&src, 1 << 14);
-  int64_t full = reduce_term(d->term, &src, 0, DEPTH_PRECOMPILE, STEP_LIMIT, NULL, err, sizeof err);
-  /* `act` is what net_reduce could NOT fire because nothing demanded it, so a non-empty list means the body
-     still has unreduced work.  Under needed order that is the normal case (and `(fact 5)` bakes no value at
-     all until something asks for it), so caching would store the term, not a value -- and it would ALSO hide
-     the body from the e-graph pass, which is measured on the expanded term (`test/aot_equiv.py`). */
-  if (full < 0 || full >= STEP_LIMIT || src.atop > 0) { net_free(&src); return; }
+  if (every) {
+    /* `act` is what net_reduce could NOT fire because nothing demanded it, so a non-empty list means the body
+       still has unreduced work.  Under needed order that is the normal case (and `(fact 5)` bakes no value at
+       all until something asks for it), so caching would store the term, not a value -- and it would ALSO hide
+       the body from the e-graph pass, which is measured on the expanded term (`test/aot_equiv.py`). */
+    int64_t full = reduce_term(d->term, &src, 0, DEPTH_PRECOMPILE, STEP_LIMIT, NULL, err, sizeof err);
+    if (full < 0 || full >= STEP_LIMIT || src.atop > 0) { net_free(&src); return; }
+  } else {
+    int64_t budget = (int64_t)1 << 23;
+    if (reduce_term(d->term, &src, 0, DEPTH_RUN, budget, NULL, err, sizeof err) < 0) {
+      if (getenv("LIN_PRECOMPILE_DEBUG")) fprintf(stderr, "precompile: %s: not compiled: %s\n", d->name, err);
+      net_free(&src); return; }
+    /* (what pairs are left are the constructors' markers, which forcing steps over: a value, not work) */
+    int data = net_force_data(&src, (Port){0, 0}, budget);
+    if (getenv("LIN_PRECOMPILE_DEBUG")) fprintf(stderr, "precompile: %s: %lld steps, %lld nodes -> %s\n", d->name, (long long)src.steps,
+      (long long)((int64_t)src.nn - src.nfree), data ? "a value" : "an expression");
+    if (!data) { net_free(&src); return; }
+  }
   d->compiled = net_copy(&src); net_free(&src);
 }
 
@@ -601,7 +626,7 @@ void lin_form_register(LinFormRecall r, LinFormCommit c) { form_recall = r; form
 static int form_count, form_bad, form_nest, form_skip;   /* expressions seen; one was not cacheable; inside a load; results already printed */
 static int term_impure(const Term *t) {              /* an effect or a foreign call: its answer is not the source's alone */
   for (; t; t = t->r) {
-    if (t->type == TLAM && t->name && (!strcmp(t->name, "_ffi") || !strcmp(t->name, "_eff"))) return 1;
+    if (t->type == TLAM && t->name && (!strcmp(t->name, "_ffi") || !strncmp(t->name, "_eff", 4))) return 1;   /* (an effect: std/io.lin) */
     if (term_impure(t->l)) return 1;
   }
   return 0;
@@ -797,6 +822,17 @@ static void process_def(Term *t) {
   } else {
     d->name = t->name;
   }
+  /* A NAME DECLARED AGAIN (the latest declaration wins: a library module loaded after a program, or one that
+     declares the same datatype as another).  The definitions' cached expansions may hold a VALUE MARKER for it
+     (expand_def: a reference standing for the precompiled value of the definition of that name) -- read again,
+     the name now finds this new definition, which has no value yet, and the marker has no body to fall back on.
+     So the caches are dropped and rebuilt against the definitions as they now are; what was already compiled
+     into a net keeps the definition it was compiled with. */
+  if (!dsn && lookup_raw(d->name))                 /* (never under an expansion: its own cache entries are in use) */
+    for (int i = 0; i < ndefs - 1; i++) {
+      term_free(defs[i].expanded); defs[i].expanded = NULL;
+      term_free(defs[i].expanded_sh); defs[i].expanded_sh = NULL;
+    }
   def_index((int)(d - defs));
   d->sch = sch; d->typed = (t->type == TDEFX); d->rec = rec; d->raw = NULL;
   /* A self-referential body becomes the standard fixpoint `Y (\name. body)`.  The binder carries
@@ -1502,8 +1538,30 @@ static void builtin_list(void) {
   lin_list_cons_id = lin_ctor_lookup("list.cons"); lin_list_nil_id = lin_ctor_lookup("list.nil");
 }
 
+/* The native cache (compiled units, kernels, a program's forms) where the drivers look for it: LIN_NATIVE_CACHE,
+   else XDG_CACHE_HOME or HOME's .cache.  When that one cannot be made -- a build sandbox's HOME is
+   /homeless-shelter, unwritable -- every compile would fail and every program fall to the net, which is right
+   but can be minutes where it was milliseconds (test/seq.lin, measured).  Then the cache is the temporary
+   directory's instead, said once through LIN_NATIVE_CACHE so every driver agrees. */
+static void native_cache_check(void) {
+  const char *env = getenv("LIN_NATIVE_CACHE"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+  if (env && env[0]) return;
+  const char *dir = xdg && xdg[0] ? lin_internf("%s/lin/native", xdg) : home && home[0] ? lin_internf("%s/.cache/lin/native", home) : NULL;
+  if (dir) {
+    size_t L = strlen(dir) + 1; char p[L]; memcpy(p, dir, L);
+    for (char *c = p + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(p, 0700); *c = '/'; }
+    mkdir(p, 0700);
+    if (!access(dir, W_OK)) return;
+  }
+  const char *tmp = getenv("TMPDIR");
+  const char *fb = lin_internf("%s/lin-native-%u", tmp && tmp[0] ? tmp : "/tmp", (unsigned)getuid());
+  mkdir(fb, 0700);
+  setenv("LIN_NATIVE_CACHE", fb, 1);
+}
+
 int main(int argc, char **argv) {
   bump_stack();
+  native_cache_check();
   lin_domains_init();
   builtin_list();
   /* No driver is loaded by default: the core runs pure Lin, and a program asks for an accelerator

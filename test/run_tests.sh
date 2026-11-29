@@ -45,9 +45,23 @@ for f in test/levels.lin test/basics.lin test/booleans.lin test/combinators.lin 
 done
 
 printf "[Tier 2: Foreign Function Interface & System Drivers]\n"
-for f in test/float_share.lin test/ffi.lin test/ffi_advanced.lin test/ffi_systems.lin test/driver_gpu.lin test/gpu_dispatch.lin test/unison.lin test/simd_fold.lin; do
+for f in test/float_share.lin test/ffi.lin test/ffi_advanced.lin test/ffi_systems.lin test/driver_gpu.lin test/gpu_dispatch.lin test/unison.lin test/simd_fold.lin test/redeclare_value.lin; do
   run_test "$f"
 done
+
+# Tier 2.05: the same GPU programs with the net reducer ON THE DEVICE (std/drivers/gpu.c, THE NET REDUCER), whenever
+# a Vulkan device is there -- a CPU one (Mesa's lavapipe) counts, so a machine with no GPU still runs them.  The
+# answers must be the CPU engine's, and LIN_GPU_SELFTEST must find every op the device computed equal to the host's.
+if LIN_GPU_DEVICE=1 LIN_GPU_DEBUG=1 "$LIN_BIN" test/gpu_dispatch.lin 2>&1 >/dev/null | grep -q "net reducer runs on"; then
+  for f in test/driver_gpu.lin test/gpu_dispatch.lin test/unison.lin; do
+    LIN_GPU_DEVICE=1 run_test "$f"
+    if LIN_GPU_DEVICE=1 LIN_GPU_SELFTEST=1 "$LIN_BIN" "$f" 2>&1 >/dev/null | grep -q "GPU selftest\] MISMATCH"; then
+      fail=$((fail+1)); echo "FAIL $f: the device's ops differ from the host's (LIN_GPU_SELFTEST)"
+    fi
+  done
+else
+  echo "SKIP the device net reducer: no Vulkan device, or no glslangValidator to compile its shader"
+fi
 
 # Operands that only exist at RUN time (via getenv), so the folds they feed cannot be resolved at
 # compile time.  N is what the program reads; it is fixed so the assertions can state values.
@@ -173,11 +187,21 @@ else
 fi
 rm -f "$L3_LOG"
 
+# Tier 2.797: a game's frame compiled whole -- a turn that waits, its parts compiled once and run around the
+# frame's call -- draws what the net draws (test/linden_turn.sh).
+LT_LOG=$(mktemp)
+if bash test/linden_turn.sh "$LIN_BIN" >"$LT_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/linden_turn.sh ($(tail -1 "$LT_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_turn.sh"; cat "$LT_LOG"
+fi
+rm -f "$LT_LOG"
+
 # Tier 2.795: effects that loop, their state read into compiled units each turn (test/io_loop.sh).
 # ----------------------------------------------------------------------------
 IL_LOG=$(mktemp)
 if bash test/io_loop.sh "$LIN_BIN" >"$IL_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 14)); echo "PASS test/io_loop.sh ($(tail -1 "$IL_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 16)); echo "PASS test/io_loop.sh ($(tail -1 "$IL_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/io_loop.sh"; cat "$IL_LOG"
 fi

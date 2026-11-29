@@ -4,5 +4,11 @@
 ; probes for a usable device at load time; if none is available it stays a
 ; no-op and the base CPU engine transparently performs the reduction, so this
 ; file is safe to load on any host.
+;
+; Two things run on the device.  A loop fn compiles to a kernel (THE GPU MAP) runs there whenever a
+; Vulkan device is present.  The net reducer -- beta and annihilation, a wave at a time -- is opt-in,
+; LIN_GPU_DEVICE=1, since each wave is a round trip to the device; LIN_GPU_SELFTEST=1 checks every
+; op the device computes against the host's.  A CPU Vulkan device (Mesa's lavapipe) runs both, so
+; a machine with no GPU can still test them.
 (load "driver.lin")
 (set_driver "gpu")

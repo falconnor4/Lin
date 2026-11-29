@@ -401,54 +401,53 @@ enum { EFF_DONE = 0, EFF_PRINT, EFF_WRITE, EFF_WAIT, EFF_LOOP, EFF_NEXT, EFF_N }
    effect apart from the language's own data: `\k.((k a) b)` is a PAIR and `\c.\n.((c h) t)` is a LIST
    CELL, so an effect with fewer payloads than two would make every such VALUE read as a finished
    effect -- measured: `(pair true false)` printed nothing, swallowed as `io_done`. */
-static const int eff_pay[EFF_N] = { 2, 2, 3, 2, 2, 2 };
+static const int eff_pay[EFF_N] = { 1, 2, 3, 2, 2, 1 };
 
-/* dig the effect at `p`: 1 when `p` is one, with its code and its payload ports in APPLICATION
-   order (pay[0] is applied first).  The OBSERVED port is forced -- an effect is only there once the
-   reduction reached it -- and the body below it is then READ, never demanded: forcing a payload or a
-   continuation here would evaluate work nothing asked for, and on a recursive net that is what
-   unrolls the knot the reducer deliberately left alone (the code is a literal numeral, so reading it
-   costs nothing). */
-static int eff_dig(Net *n, Port p, int *code, Port pay[3], int *npay) {
-  Port l = net_dup_hop(n, net_force_val(n, p));
-  if (l.node < 0 || l.node >= n->nn || n->dead[l.node] || n->tag[l.node] != LAM) return 0;
-  Port cur = net_dhop(n, wire((Port){l.node, 2}));
-  Port tmp[3]; int np = 0;
-  for (int step = 0; step < 8; step++) {
-    if (cur.node < 0 || cur.node >= n->nn || n->dead[cur.node] || cur.port != 1 ||
-        n->tag[cur.node] != APP) return 0;
-    Port fn = net_dup_hop(n, wire((Port){cur.node, 0}));
-    /* the tag's own binder: the code is here.  Across a fan the walk may stand in ANOTHER copy of the
-       effect than `l` (a recursive function's), so the test is "a binder", and eff_open -- which reduces
-       rather than walks -- is what then reads the right copy and checks it. */
-    if (fn.port == 1 && n->tag[fn.node] == LAM) {
-      int64_t c = net_read_int(n, wire((Port){cur.node, 2}), LIN_ENC_NUM);
-      if (c < 0 || c >= EFF_N || np != eff_pay[c]) return 0;
-      for (int i = 0; i < np; i++) pay[i] = tmp[np - 1 - i];
-      if (npay) *npay = np;
-      if (code) *code = (int)c;
-      return 1;
-    }
-    if (np >= 3) return 0;
-    tmp[np++] = wire((Port){cur.node, 2});
-    cur = net_dhop(n, wire((Port){cur.node, 0}));
+/* WHICH EFFECT A VALUE IS.  An effect is a value of std/io.lin's datatype `_Io`, so it is six dispatch
+   binders over its constructor's MARKER, `((\_c (d_i f1..fk)) ID)` -- the ID names the constructor, and the
+   constructor is the code (they are declared in the codes' order).  A marker the reduction already fired
+   leaves `(d_i f1..fk)`, and the head binder's place says the same thing.  The walk READS the body below the
+   forced top, never demands it: forcing a payload here would evaluate work nothing asked for.  `hop` says
+   whether the walk crosses fans (the effect's own copy is then checked when eff_open takes it apart). */
+static int eff_code(Net *n, Port l, int hop) {
+  if (!live(l) || n->tag[l.node] != LAM || l.port != 0) return -1;
+  int bind[EFF_N];
+  Port cur = l, body = (Port){-1, 0};
+  for (int i = 0; i < EFF_N; i++) {
+    if (!live(cur) || n->tag[cur.node] != LAM || cur.port != 0) return -1;
+    bind[i] = cur.node;
+    body = wire((Port){cur.node, 2});
+    if (hop) body = net_dhop(n, body);
+    cur = body;
   }
-  return 0;
+  if (!live(body) || n->tag[body.node] != APP || body.port != 1) return -1;
+  Port fl = wire((Port){body.node, 0});
+  if (hop) fl = net_dhop(n, fl);
+  if (live(fl) && n->tag[fl.node] == LAM && fl.port == 0 && live(wire((Port){fl.node, 1})) &&
+      n->tag[wire((Port){fl.node, 1}).node] == ERA) {
+    const LinCtor *ci = lin_ctor_info(net_read_int(n, wire((Port){body.node, 2}), LIN_ENC_NUM));
+    if (!ci || strcmp(ci->dt, "_Io") || ci->m != EFF_N || ci->i < 0 || ci->i >= EFF_N || ci->k != eff_pay[ci->i]) return -1;
+    return ci->i;
+  }
+  int nargs = 0; Port hd = body;                    /* (the marker fired: the head binder says it) */
+  while (live(hd) && n->tag[hd.node] == APP && hd.port == 1) { nargs++; hd = wire((Port){hd.node, 0}); if (hop) hd = net_dhop(n, hd); }
+  if (!live(hd) || n->tag[hd.node] != LAM || hd.port != 1) return -1;
+  for (int i = 0; i < EFF_N; i++) if (bind[i] == hd.node) return nargs == eff_pay[i] ? i : -1;
+  return -1;
+}
+static int eff_dig(Net *n, Port p, int *code, Port pay[3], int *npay) {
+  (void)pay;
+  int c = eff_code(n, net_dup_hop(n, net_force_val(n, p)), 1);
+  if (c < 0) return 0;
+  *code = c; *npay = eff_pay[c];
+  return 1;
 }
 
 /* A non-forcing "is this an effect?" test, for the continuation check below: the shape only. */
 static int eff_shape(Net *n, Port p) {
   for (int step = 0; step < n->nn && p.node >= 0 && p.node < n->nn && !n->dead[p.node] && n->tag[p.node] == DUP; step++)
     p = p.port == 0 ? wire((Port){p.node, 1}) : wire((Port){p.node, 0});
-  if (!live(p) || n->tag[p.node] != LAM) return 0;
-  Port cur = wire((Port){p.node, 2});
-  for (int step = 0; step < 8; step++) {
-    if (!live(cur) || cur.port != 1 || n->tag[cur.node] != APP) return 0;
-    Port fn = wire((Port){cur.node, 0});
-    if (fn.node == p.node && fn.port == 1) return n->tag[wire((Port){cur.node, 2}).node] != ERA;
-    cur = wire((Port){cur.node, 0});
-  }
-  return 0;
+  return eff_code(n, p, 0) >= 0;
 }
 
 /* The string encoding, built here because readback is who needs one (an input line, a command's
@@ -529,35 +528,60 @@ static Port eff_pay_now(Net *n, int i) { (void)n; return wire((Port){eh.h[i + 1]
 static int eff_open(Net *n, int64_t step_limit, int *code, Port pay[3], int *npay) {
   if (eh.n != n) { eh.n = n; for (int i = 0; i < 5; i++) eh.h[i] = net_alloc(n, ROOT, scope_nil()).node; }
   Scope sc = scope_nil();
-  Port lc = net_alloc(n, LAM, sc), la = net_alloc(n, LAM, sc), lb = net_alloc(n, LAM, sc), ld = net_alloc(n, LAM, sc);
-  Port lam[4] = { lc, la, lb, ld };
-  for (int i = 0; i < 4; i++) {
-    net_link(n, (Port){lam[i].node, 1}, (Port){eh.h[i], 0}, 0);
-    net_link(n, (Port){lam[i].node, 2}, i < 3 ? (Port){lam[i + 1].node, 0} : (Port){eh.h[4], 0}, 0);
+  int c = *code, k = eff_pay[c];
+  /* the effect is applied to six handlers: its own constructor's takes the fields onto the holders and
+     answers the sentinel; the others are erasers, as the constructor erases them */
+  Port val = wire((Port){0, 0}), head = (Port){-1, 0}, fnp = (Port){-1, 0};
+  for (int i = 0; i < EFF_N; i++) {
+    Port hnd;
+    if (i == c) {
+      Port lam[3];
+      for (int j = 0; j < k; j++) lam[j] = net_alloc(n, LAM, sc);
+      for (int j = 0; j < k; j++) {
+        net_link(n, (Port){lam[j].node, 1}, (Port){eh.h[j + 1], 0}, 0);
+        net_link(n, (Port){lam[j].node, 2}, j + 1 < k ? (Port){lam[j + 1].node, 0} : (Port){eh.h[4], 0}, 0);
+      }
+      hnd = (Port){lam[0].node, 0};
+    } else hnd = net_alloc(n, ERA, sc);
+    Port app = net_alloc(n, APP, sc);
+    net_link(n, (Port){app.node, 2}, hnd, 0);
+    if (i == 0) head = app; else net_link(n, (Port){app.node, 0}, fnp, 0);
+    fnp = (Port){app.node, 1};
   }
-  Port app = net_alloc(n, APP, sc), val = wire((Port){0, 0});
-  net_link(n, (Port){app.node, 2}, (Port){lc.node, 0}, 0);
-  net_link(n, (Port){0, 0}, (Port){app.node, 1}, 0);
-  net_link(n, (Port){app.node, 0}, val, 1);
+  net_link(n, (Port){0, 0}, fnp, 0);
+  net_link(n, (Port){head.node, 0}, val, 1);        /* (the head application is the redex) */
   net_reduce(n, step_limit);
   Port r = wire((Port){0, 0});
-  int np;
-  if (r.node == ld.node && r.port == 0 && !n->dead[ld.node]) {   /* two payloads: the last lambda is left over */
-    np = 2;
-    for (int k = 0; k < 3; k++) n->wire[ld.node * 3 + k] = (Port){-1, 0};   /* (cut from the holders, then reclaimed) */
-    net_drop(n, ld.node);
-  } else if (r.node == eh.h[4]) np = 3;
-  else return 0;
-  int64_t c = net_read_int(n, wire((Port){eh.h[0], 0}), LIN_ENC_NUM);
-  eff_erase(n, wire((Port){eh.h[0], 0}));
-  if (c < 0 || c >= EFF_N || eff_pay[c] != np) return 0;
-  for (int i = 0; i < np; i++) pay[i] = wire((Port){eh.h[i + 1], 0});
-  *code = (int)c; *npay = np;
+  if (r.node != eh.h[4]) return 0;
+  for (int i = 0; i < k; i++) pay[i] = wire((Port){eh.h[i + 1], 0});
+  *npay = k;
   return 1;
 }
 
 static int64_t swept_at;                          /* the live size after the loop's last sweep: it sweeps when that doubles */
 static int *loops, nloops, cloops;                /* the holders of the running loops' steps, innermost last */
+static void **loop_unit; static char *loop_tried;   /* ... and each one's compiled step (fn: lin_fn_step_compile), once tried */
+/* THE STEP, COMPILED.  The fn driver compiles a loop's step once, as a unit from the state to the effect the turn
+   ends with (std/drivers/fn.c, A LOOP'S STEP, COMPILED); a turn is then a call, and the net is not reduced at all.
+   A step it does not compile -- or a turn it hands back -- is the copy below, as before. */
+typedef void *(*StepCompile)(Net *, int, Port);
+typedef int (*StepRun)(Net *, void *, Port, Port *);
+#ifdef LIN_STATIC
+extern void *lin_fn_step_compile(Net *, int, Port); extern int lin_fn_step_run(Net *, void *, Port, Port *);
+static StepCompile step_compile(void) { return lin_fn_step_compile; }
+static StepRun step_run(void) { return lin_fn_step_run; }
+#else
+static StepCompile step_compile(void) {
+  static int tried; static StepCompile f;
+  if (!tried) { tried = 1; f = (StepCompile)dlsym(RTLD_DEFAULT, "lin_fn_step_compile"); if (!f && lin_driver_load("fn")) f = (StepCompile)dlsym(RTLD_DEFAULT, "lin_fn_step_compile"); }
+  return f;
+}
+static StepRun step_run(void) {
+  static int tried; static StepRun f;
+  if (!tried) { tried = 1; f = (StepRun)dlsym(RTLD_DEFAULT, "lin_fn_step_run"); }
+  return f;
+}
+#endif
 
 /* A TURN IS A FRESH INSTANCE OF THE STEP.  The turn is made the way a compiled call instantiates a function:
    the step's net is copied, node for node, and the copy is applied to the state.  That is what a duplication of
@@ -570,7 +594,10 @@ static int *loops, nloops, cloops;                /* the holders of the running 
    step's SHARES (a fan entered at an auxiliary port) and treats each by what the share leads to.  A share of
    something the step USES (a definition, a value) gives the copy a share of its own, a fresh fan; a share the
    step FEEDS (the argument or body of an application or abstraction still waiting) gets an eraser on the copy:
-   the step's own contribution is there already, and a copy adds nothing to it.  Returns the copy's root port,
+   the step's own contribution is there already, and a copy adds nothing to it.  A wire to a node already gone
+   (left by a rewrite that discarded what it led to) is neither: the copy's end gets an eraser, and it no longer
+   costs the turn its closed copy (measured: one such wire made every turn of a loop share its step's
+   constants through fans, and the fans tangled the state with the step).  Returns the copy's root port,
    or {-1} when the step is gone. */
 static int *cp_map, *cp_list; static size_t cp_cap;
 static int node_arity(const Net *n, int i) { int t = n->tag[i]; return t == ERA || t == ROOT ? 1 : 3; }
@@ -592,7 +619,8 @@ static Port copy_closed(Net *n, int holder) {
       for (int p = 0; p < node_arity(n, i); p++) {
         Port w = n->wire[i * 3 + p];
         if (w.node == holder) continue;                       /* (the holder: what the copy hangs from) */
-        if (w.node < 0 || w.node >= n->nn || n->dead[w.node] || n->tag[w.node] == ROOT) { closed = 0; break; }
+        if (w.node < 0 || w.node >= n->nn || n->dead[w.node]) continue;   /* (a wire to nothing: the copy's gets an eraser) */
+        if (n->tag[w.node] == ROOT) { closed = 0; break; }
         if (edges && n->tag[w.node] == DUP && w.port != 0) continue;   /* (a share: below) */
         if (cp_map[w.node] == -1) { cp_map[w.node] = -2; cp_list[m++] = w.node; }
       }
@@ -606,6 +634,7 @@ static Port copy_closed(Net *n, int holder) {
       for (int p = 0; p < node_arity(n, i); p++) {
         Port w = n->wire[i * 3 + p];
         if (w.node == holder) continue;
+        if (w.node < 0 || w.node >= n->nn || n->dead[w.node]) { net_link(n, (Port){cp_map[i], p}, net_alloc(n, ERA, scope_nil()), 1); continue; }
         if (cp_map[w.node] == -1) {                           /* a share the copy did not take in */
           Port x = w;
           for (int k2 = 0; k2 < n->nn && x.node >= 0 && x.node < n->nn && !n->dead[x.node] && n->tag[x.node] == DUP && x.port != 0; k2++)
@@ -630,72 +659,24 @@ static Port copy_closed(Net *n, int holder) {
     for (size_t i = old; i < cp_cap; i++) cp_map[i] = -1; }
   return res;
 }
-/* A LOOP'S STATE IS FORCED TO DATA.  Under needed order a part of the state that no turn looks at is never
-   evaluated, so it grows by one suspended step per turn -- measured, a list of 40 numbers advanced each turn and
-   never read kept 186 nodes per turn, without end.  A loop's state is what the program carries on with, so
-   before the next turn it is evaluated as data: a value is forced, and if it is a constructor -- a chain of
-   abstractions whose body applies one of the chain's own variables (the Scott encoding every datatype, list,
-   number and boolean has) -- so is each field.  Anything else (a function) is left as it is: entering it could
-   unfold a recursion forever.  Each node is visited once, so shared data is forced once. */
-static Port *df_stk; static size_t df_cap; static unsigned *df_seen; static size_t df_seen_cap; static unsigned df_gen;
-static void force_data(Net *n, Port use) {   /* use: the consumer's end of the state's wire */
-  size_t sp = 0;
-  if (++df_gen == 0) { memset(df_seen, 0, df_seen_cap * sizeof *df_seen); df_gen = 1; }
-#define DF_PUSH(x) do { if (sp == df_cap) df_stk = realloc(df_stk, sizeof *df_stk * (df_cap = df_cap ? df_cap * 2 : 64)); \
-                        df_stk[sp++] = (x); } while (0)
-  /* the stack holds CONSUMER ends (a port whose wire leads to the term): forcing re-aims wires, and these stay */
-  DF_PUSH(use);
-  while (sp) {
-    Port at = df_stk[--sp];
-    if (at.node < 0 || at.node >= n->nn || n->dead[at.node]) continue;
-    Port v = net_force_val(n, wire(at));
-    if (v.node < 0 || v.node >= n->nn || n->dead[v.node] || n->tag[v.node] != LAM || v.port != 0) continue;
-    if (df_seen_cap < (size_t)n->nn) {
-      size_t o = df_seen_cap; df_seen_cap = (size_t)n->nn * 2;
-      df_seen = realloc(df_seen, df_seen_cap * sizeof *df_seen); memset(df_seen + o, 0, (df_seen_cap - o) * sizeof *df_seen);
-    }
-    if (df_seen[v.node] == df_gen) continue;
-    df_seen[v.node] = df_gen;
-    /* the chain of binders: each body forced in turn, while it is another abstraction */
-    int lam = v.node, nchain = 0, chain_top = lam;
-    Port body;
-    for (;;) {
-      nchain++;
-      /* a constructor's MARKER, `((\_c (d_i f1..fk)) ID)`, is how a value says which constructor it is (the fn
-         driver reads it to take data in; printing, to name it): forcing the body would fire it, so it is stepped
-         over, to the application inside */
-      { Port m = wire((Port){lam, 2});
-        if (m.node >= 0 && !n->dead[m.node] && n->tag[m.node] == APP && m.port == 1) {
-          Port fl = wire((Port){m.node, 0});
-          if (fl.node >= 0 && n->tag[fl.node] == LAM && fl.port == 0) {
-            Port bd = wire((Port){fl.node, 1});
-            if (bd.node >= 0 && n->tag[bd.node] == ERA) { body = net_force_val(n, wire((Port){fl.node, 2})); break; }
-          }
-        }
-      }
-      body = net_force_val(n, wire((Port){lam, 2}));
-      if (body.node < 0 || body.node >= n->nn || n->dead[body.node] || n->tag[body.node] != LAM || body.port != 0) break;
-      lam = body.node;
-      if (df_seen[lam] == df_gen) break;
-      df_seen[lam] = df_gen;
-    }
-    /* the body: a spine of applications whose head is one of the chain's variables, or that variable alone */
-    Port hd = body; int nargs = 0;
-    while (hd.node >= 0 && hd.node < n->nn && !n->dead[hd.node] && n->tag[hd.node] == APP && hd.port == 1) { nargs++; hd = wire((Port){hd.node, 0}); }
-    int is_ctor = 0;
-    if (hd.node >= 0 && hd.node < n->nn && !n->dead[hd.node] && n->tag[hd.node] == LAM && hd.port == 1) {
-      for (int x = chain_top, k = 0; k < nchain; k++) {
-        if (x == hd.node) { is_ctor = 1; break; }
-        Port b = wire((Port){x, 2});
-        if (b.node < 0 || n->tag[b.node] != LAM || b.port != 0) break;
-        x = b.node;
-      }
-    }
-    if (!is_ctor) continue;
-    for (Port a = body; nargs-- > 0; a = wire((Port){a.node, 0})) DF_PUSH(((Port){a.node, 2}));   /* (each field) */
-  }
-#undef DF_PUSH
+/* A LOOP'S STATE IS FORCED TO DATA (net_force_data, src/io.c).  Under needed order a part of the state that no turn
+   looks at is never evaluated, so it grows by one suspended step per turn -- measured, a list of 40 numbers advanced
+   each turn and never read kept 186 nodes per turn, without end.  A loop's state is what the program carries on
+   with, so before the next turn it is evaluated as data -- a pure foreign call in it included (a float the program
+   parsed from a literal, `(float "8.5")`): its number, not the call, is what the turn reads (lin.h, lin_data_fold). */
+static int data_fold(Net *n, Port use) {
+  Port p = net_dhop(n, wire(use)), a1, argp;
+  if (!live(p) || !net_ffi_header(n, (Port){p.node, 0}, &a1, &argp) || !live(a1) || a1.port != 1 || n->tag[a1.node] != APP) return 0;
+  const char *fn;
+  if (net_read_string_arena(n, wire((Port){a1.node, 2}), LIN_ENC_NUM, &fn) <= 0 || !ffi_row_pure(fn) || !strcmp(fn, "lin_streq")) return 0;
+  Val fv = run_ffi(n, p);
+  if (fv.kind != 1 && fv.kind != 4) return 0;             /* (a number, or a float's bits: both numerals) */
+  Port old = wire(use);
+  net_link(n, use, net_alloc_scott(n, fv.iv), 1);
+  eff_erase(n, old);
+  return 1;
 }
+static void force_data(Net *n, Port use) { lin_data_fold = data_fold; net_force_data(n, use, 0); }
 static int64_t run_io_body(Net *n, int64_t step_limit) {
   N = n;
   int did_io = 0;
@@ -750,13 +731,14 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
     if (code == EFF_LOOP || code == EFF_NEXT) {
       Port s_p = eff_pay_now(n, 0);
       if (code == EFF_LOOP) {
-        if (nloops == cloops) loops = realloc(loops, sizeof *loops * (size_t)(cloops = cloops ? cloops * 2 : 4));
+        if (nloops == cloops) { cloops = cloops ? cloops * 2 : 4; loops = realloc(loops, sizeof *loops * (size_t)cloops);
+          loop_unit = realloc(loop_unit, sizeof *loop_unit * (size_t)cloops); loop_tried = realloc(loop_tried, (size_t)cloops); }
+        loop_unit[nloops] = NULL; loop_tried[nloops] = 0;
         Port h = net_alloc(n, ROOT, scope_nil());
         net_link(n, (Port){h.node, 0}, eff_pay_now(n, 1), 0);
         loops[nloops++] = h.node;
         lin_io_looping = 1;
       } else {
-        eff_erase(n, eff_pay_now(n, 1));
         if (nloops == 0) { eff_erase(n, s_p); break; }   /* (`io_next` outside any loop: nothing to continue) */
       }
       force_data(n, (Port){eh.h[1], 0});                  /* (the state, as data: see above) */
@@ -764,6 +746,19 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
         int64_t live = (int64_t)n->nn - n->nfree;
         if (live > 2 * swept_at) { int pins = n->pins; n->pins = 0; net_sweep(n); n->pins = pins; swept_at = (int64_t)n->nn - n->nfree; }
       }
+      {                                                    /* the compiled step, when there is one */
+        int li = nloops - 1;
+        if (!loop_tried[li]) { loop_tried[li] = 1; StepCompile sc = step_compile(); if (sc) loop_unit[li] = sc(n, loops[li], eff_pay_now(n, 0)); }
+        Port ev; StepRun sr = step_run();
+        if (loop_unit[li] && sr && sr(n, loop_unit[li], eff_pay_now(n, 0), &ev)) {
+          eff_erase(n, eff_pay_now(n, 0));                /* (read in: the turn's state is consumed) */
+          net_link(n, (Port){0, 0}, ev, 1);
+          io_reduce(n, step_limit); did_io = 1;           /* (unpinned: what the turn discarded is reclaimed) */
+          if (lin_io_yield) { lin_io_yield = 0; return LIN_IO_SUSPENDED; }   /* (a turn that waited: its call may hand the host its turn) */
+          continue;
+        }
+      }
+      net_reify_data(n, (Port){eh.h[1], 0});              /* (... and as data of its own: net_reify_data, src/io.c) */
       s_p = eff_pay_now(n, 0);
       int h = loops[nloops - 1];
       Port app = net_alloc(n, APP, scope_nil());

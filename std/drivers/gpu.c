@@ -1,19 +1,21 @@
 /* ============================================================================
  * Lin GPU wavefront driver (Vulkan compute, Shape B)
  * ============================================================================
- * Reduces the fixed-allocation interaction rules on-device:
- *   beta (LAM x APP), annihilate (DUP x DUP, inline scopes), erase (ERA x *).
- * Uses mapped HOST_VISIBLE|HOST_COHERENT buffers shared with the host net
- * (strategy a) so the kernel rewrites wire[]/dead[] in place and the host
- * reads exactly what the GPU produced.  The allocating commute rule and
- * heap-backed scope gauges are delegated to lin_reduce_wave_parallel.
+ * Reduces the two fixed-allocation rules on-device: beta (LAM x APP) and
+ * annihilation (DUP x DUP with equal gauges).  Both are, in the core, ONE
+ * computation (src/net.c pair_boundary): union the pair's six ports along the
+ * wires inside the pair and the rule's correspondence, then join each class's
+ * two outside ends, or cut a lone one loose.  The device computes that, for a
+ * wave of disjoint redexes at once, from each pair's local shape (one word); the
+ * host then performs the joins with the core's own net_link / net_sever and
+ * retires the pair, so allocation, erasure and the active list are the core's,
+ * never a copy of them.  Commutation (allocating) stays on the base engine.
  *
  * Robustness: every loader entry point NULL-checked, every VkResult checked;
  * on any failure gpu_ready=0 so the base CPU engine takes over transparently.
  * ========================================================================== */
 #include "../../src/lin.h"
 #include "../runtime/pattern.h"     /* the structural recognisers: what a foldable head IS */
-#include "selftest.h"          /* canonical per-wave bit-exact differential (std-wide) */
 #include <vulkan/vulkan.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +24,7 @@
 
 #define WIRE(n, p) ((n)->wire[(p).node * 3 + (p).port])
 
-static int gpu_ready = 0, pipe_ready = 0, gpu_load_done = 0;
+static int gpu_ready = 0, pipe_ready = 0, pipe_tried = 0, gpu_load_done = 0;
 static VkInstance vk_instance; static VkPhysicalDevice vk_phys;
 static VkDevice vk_dev; static VkQueue vk_queue; static uint32_t vk_qfam;
 static void *vk_lib; static int vk_have64; static uint32_t vk_maxgx, vk_maxgy; static char vk_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -49,11 +51,7 @@ static void gpu_warn(const char *why) {
 }
 
 static struct Buf { VkBuffer b; VkDeviceMemory m; VkDeviceSize sz; void *map; }
-  g_tags, g_wires, g_deads, g_scopes, g_redex;
-
-static VkPipelineLayout vk_playout; static VkPipeline vk_pipe;
-static VkDescriptorSetLayout vk_dsl; static VkDescriptorPool vk_dp; static VkDescriptorSet vk_ds;
-static VkCommandPool vk_cp; static VkCommandBuffer vk_cb;
+  r_in, r_out;   /* the reducer's buffers: a word per redex in, six op words out */
 
 #define LOAD(fn) p_##fn = (PFN_##fn)dlsym(vk_lib, #fn)
 static PFN_vkGetPhysicalDeviceMemoryProperties p_vkPMemProps;
@@ -115,97 +113,7 @@ static int buf_alloc(struct Buf *g, VkDeviceSize sz) {
   return p_vkMapMemory(vk_dev, g->m, 0, sz, 0, &g->map) == VK_SUCCESS;
 }
 
-/* Read reduce.spv from <LIN_STD_DIR>/drivers/reduce.spv (or cwd fallback). */
-static size_t load_spv(const uint32_t **out) {
-  static uint32_t *words; static size_t nw;
-  if (words) { if (out) *out = words; return nw; }
-  const char *dir = getenv("LIN_STD_DIR");
-  char path[4096];
-  snprintf(path, sizeof path, "%s/drivers/reduce.spv", dir ? dir : "std");
-  FILE *f = fopen(path, "rb"); if (!f) f = fopen("reduce.spv", "rb");
-  if (!f) return 0;
-  fseek(f, 0, SEEK_END); int64_t sz = ftell(f); fseek(f, 0, SEEK_SET);
-  nw = (size_t)sz / 4; words = malloc(sz + 16);
-  if (fread(words, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return 0; }
-  fclose(f);
-  if (out) *out = words;
-  return nw;
-}
 
-/* Build the compute pipeline: 5 SSBO descriptor bindings + push constant. */
-static void build_pipeline(void) {
-  const VkDescriptorSetLayoutBinding binds[5] = {
-    {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-    {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-    {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-    {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-  };
-  VkDescriptorSetLayoutCreateInfo dli = {0};
-  dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  dli.bindingCount = 5; dli.pBindings = binds;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] dsl\n");
-  if (p_vkCreateDescriptorSetLayout(vk_dev, &dli, NULL, &vk_dsl) != VK_SUCCESS) goto fail;
-
-  VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) };
-  VkPipelineLayoutCreateInfo pli = {0};
-  pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-  pli.setLayoutCount = 1; pli.pSetLayouts = &vk_dsl;
-  pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] playout\n");
-  if (p_vkCreatePipelineLayout(vk_dev, &pli, NULL, &vk_playout) != VK_SUCCESS) goto fail;
-
-  const uint32_t *spv; size_t nw = load_spv(&spv);
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] spv nw=%zu\n", nw);
-  if (!nw) goto fail;
-  VkShaderModuleCreateInfo smi = {0};
-  smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  smi.codeSize = (size_t)nw * 4; smi.pCode = spv;
-  VkShaderModule smod;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] shader\n");
-  if (p_vkCreateShaderModule(vk_dev, &smi, NULL, &smod) != VK_SUCCESS) goto fail;
-
-  VkPipelineShaderStageCreateInfo st = {0};
-  st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-  st.stage = VK_SHADER_STAGE_COMPUTE_BIT; st.module = smod; st.pName = "main";
-  VkComputePipelineCreateInfo cpi = {0};
-  cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-  cpi.stage = st; cpi.layout = vk_playout;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] pipeline\n");
-  if (p_vkCreateComputePipelines(vk_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &vk_pipe) != VK_SUCCESS) goto fail;
-
-  VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 };
-  VkDescriptorPoolCreateInfo dpi = {0};
-  dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-  dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &dps;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] dpool\n");
-  if (p_vkCreateDescriptorPool(vk_dev, &dpi, NULL, &vk_dp) != VK_SUCCESS) goto fail;
-
-  VkDescriptorSetAllocateInfo dai = {0};
-  dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-  dai.descriptorPool = vk_dp; dai.descriptorSetCount = 1; dai.pSetLayouts = &vk_dsl;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] dset\n");
-  if (p_vkAllocateDescriptorSets(vk_dev, &dai, &vk_ds) != VK_SUCCESS) goto fail;
-
-  VkCommandPoolCreateInfo cpi2 = {0};
-  cpi2.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-  cpi2.queueFamilyIndex = vk_qfam;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] cmdpool\n");
-  if (p_vkCreateCommandPool(vk_dev, &cpi2, NULL, &vk_cp) != VK_SUCCESS) goto fail;
-
-  VkCommandBufferAllocateInfo cai = {0};
-  cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  cai.commandPool = vk_cp; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cai.commandBufferCount = 1;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] cmdbuf\n");
-  if (p_vkAllocateCommandBuffers(vk_dev, &cai, &vk_cb) != VK_SUCCESS) goto fail;
-
-  pipe_ready = 1;
-  if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] compute pipeline ready\n");
-  return;
-fail:
-  pipe_ready = 0;
-}
 
 __attribute__((constructor))
 static void vk_init(void) {
@@ -255,8 +163,8 @@ static void vk_init(void) {
       if (p_vkGetPhysicalDeviceProperties) { VkPhysicalDeviceProperties pr; p_vkGetPhysicalDeviceProperties(vk_phys, &pr); vk_maxgx = pr.limits.maxComputeWorkGroupCount[0]; vk_maxgy = pr.limits.maxComputeWorkGroupCount[1]; snprintf(vk_name, sizeof vk_name, "%s", pr.deviceName); }
       if (p_vkCreateDevice(vk_phys, &di, NULL, &vk_dev) != VK_SUCCESS || !vk_dev) break;
       p_vkGetDeviceQueue(vk_dev, j, 0, &vk_queue);
-      if (getenv("LIN_GPU_DEVICE")) gpu_ready = 1;
-      else { gpu_ready = 0; gpu_warn("discrete compute accelerator required"); }
+      if (getenv("LIN_GPU_DEVICE")) gpu_ready = 1;      /* opt in: a wave costs a round trip to the device */
+      else { gpu_ready = 0; gpu_warn("the net reducer is opt-in: set LIN_GPU_DEVICE=1"); }
       free(q); free(devs);
       goto device_ok;
     }
@@ -277,265 +185,8 @@ device_ok:
 
   LOAD(vkDestroyBuffer); LOAD(vkFreeMemory); LOAD(vkCmdPipelineBarrier); LOAD(vkCreateFence); LOAD(vkWaitForFences); LOAD(vkResetFences);
   vk_devok = 1;
-  if (!gpu_ready) return;                /* (the net reducer was not asked for: kernels only, see KERNELS) */
-  /* build the compute pipeline now that all device entry points are loaded */
-  build_pipeline();
-  /* A device was found, but if the compute pipeline (descriptors/shader) could
-     not be built we must NOT dispatch on-device: fall back to the CPU engine
-     loudly rather than dereference a half-built pipeline (was a segfault). */
-  if (!pipe_ready) gpu_warn("Vulkan compute pipeline/shader failed to build");
-}
-
-/* Allocate/refresh device buffers sized to the current net. */
-static int ensure_buffers(Net *n, int nred) {
-  size_t nn = (size_t)n->nn, nredmax = (size_t)nred * 8;
-  if (g_tags.sz   < nn*4)     { if (!buf_alloc(&g_tags,   nn*4))     return 0; }
-  if (g_wires.sz  < nn*12)    { if (!buf_alloc(&g_wires,  nn*12))    return 0; }
-  if (g_deads.sz  < nn*4)     { if (!buf_alloc(&g_deads,  nn*4))     return 0; }
-  if (g_scopes.sz < nn*8)     { if (!buf_alloc(&g_scopes, nn*8))     return 0; }
-  if (g_redex.sz  < nredmax)  { if (!buf_alloc(&g_redex,  nredmax))  return 0; }
-  return 1;
-}
-
-/* per-sector usage bitmap: at most one on-GPU redex per 64-node sector */
-static unsigned char *gpu_sector_used;
-static int gpu_sector_cap;
-
-/* Bit-exact differential check (LIN_GPU_SELFTEST=1): reduce the SAME fixed
-   redexes on a host clone of the net and compare wire[]/dead[] against what
-   the GPU just wrote into its mapped buffers.  Delegates to the canonical,
-   std-wide harness in selftest.h so every device driver shares one oracle. */
-static unsigned char *self_deads; static Port *self_wires; static int self_alloc = 0;
-
-static void gpu_selftest(Net *n, int nred) {
-  if (!getenv("LIN_GPU_SELFTEST")) return;
-
-  /* decode the packed GPU-committed buffers into the plain wire[]/dead[] layout
-     the shared harness expects (same decode the authoritative commit below uses) */
-  if (self_alloc < n->nn) {
-    self_alloc = n->nn + 64;
-    free(self_deads); free(self_wires);
-    self_deads = malloc((size_t)self_alloc);
-    self_wires = malloc(sizeof(Port) * (size_t)self_alloc * 3);
-    if (!self_deads || !self_wires) { free(self_deads); free(self_wires); self_deads=NULL; self_wires=NULL; self_alloc=0; return; }
-  }
-  uint32_t *gw = (uint32_t *)g_wires.map, *gd = (uint32_t *)g_deads.map;
-  for (int i = 0; i < n->nn; i++) {
-    self_deads[i] = (unsigned char)gd[i];
-    for (int p = 0; p < 3; p++) {
-      uint32_t w32 = gw[i*3+p];
-      self_wires[i*3+p] = (w32 == 0x3fffffffu) ? (Port){-1,0}
-                        : (Port){ (int)(w32 & 0x3fffffff), (int)(w32 >> 30) };
-    }
-  }
-
-  /* reconstruct the redex Pair list (same encoding the GPU consumed) */
-  Port *fp = malloc(sizeof(Port) * (size_t)nred * 2);
-  if (!fp) return;
-  for (int i = 0; i < nred; i++) {
-    uint32_t a = ((uint32_t*)g_redex.map)[i*2], b = ((uint32_t*)g_redex.map)[i*2+1];
-    fp[i*2]   = (Port){ (int)(a & 0x3fffffff), (int)(a >> 30) };
-    fp[i*2+1] = (Port){ (int)(b & 0x3fffffff), (int)(b >> 30) };
-  }
-  int bad = lin_selftest_replay(n, fp, nred, self_wires, self_deads, "GPU", "LIN_GPU_SELFTEST");
-  free(fp);
-
-  if (bad && getenv("LIN_GPU_SELFTEST_DUMP")) {
-    for (int i = 0; i < nred; i++) {
-      uint32_t a = ((uint32_t*)g_redex.map)[i*2], b = ((uint32_t*)g_redex.map)[i*2+1];
-      fprintf(stderr, "  redex %d: n%d.%d(tag%d) x n%d.%d(tag%d)\n", i,
-              (int)(a & 0x3fffffff), (int)(a >> 30), n->tag[a & 0x3fffffff],
-              (int)(b & 0x3fffffff), (int)(b >> 30), n->tag[b & 0x3fffffff]);
-    }
-  }
-}
-
-/* A HEAD THE HOST FOLDS: an `_op` head or an `_ffi` closure.  A net carries no label, so the SHAPE
-   is the whole of what says which head this is -- the same pair of tests the fold drivers make,
-   because this driver has to agree with them about which redexes are theirs.  PURE: `claim` runs
-   before any slice exists and must not touch the net. */
-static int gpu_foldable_head(const Net *n, int node) {
-  LinMatch m;
-  if (node < 0 || node >= n->nn || n->dead[node] || n->tag[node] != LAM) return 0;
-  if (lin_pat_match((Net *)n, (Port){node, 0}, lin_pat_enc_ffi, LIN_PAT_BUDGET_FOR(n), &m)) return 1;
-  return lin_pat_op_head(n, (Port){node, 0}, NULL);
-}
-
-/* claim: a fixed-allocation redex (beta, inline-scope annihilate).  Commute /
-   heap-scope annihilate / `_ffi` closures are NOT claimed (SIMD claims `_ffi`
-   at higher priority; commute is the base engine's). */
-static int gpu_claim(const Net *n, Port p1, Port p2) {
-  /* A usable device AND a built compute pipeline are both required to handle a
-     redex; with either absent we are a pure no-op and the base engine owns the
-     wave.  Checking pipe_ready here (not just gpu_ready) prevents claiming a
-     redex the driver then cannot dispatch because the shader/pipeline failed. */
-  if (!gpu_ready || !pipe_ready) { if (!gpu_load_done) { gpu_load_done = 1; gpu_warn(vk_why ? vk_why : "the device could not be set up"); } return 0; }
-  if (p1.node < 0 || p2.node < 0 || n->dead[p1.node] || n->dead[p2.node]) return 0;
-  /* principal-port validity (mirrors lin_reduce_wave_parallel) */
-  if (p1.port || p2.port) return 0;
-  if (WIRE(n,p1).node != p2.node || WIRE(n,p1).port != p2.port) return 0;
-  if (WIRE(n,p2).node != p1.node || WIRE(n,p2).port != p1.port) return 0;
-  int t1 = n->tag[p1.node], t2 = n->tag[p2.node];
-  if (t1 > t2) { int t = t1; t1 = t2; t2 = t; Port p = p1; p1 = p2; p2 = p; }
-  if (t1 == LAM && t2 == APP) {
-    /* The GPU kernel's beta (std/drivers/reduce.comp) ONLY rewires wires — it
-       does not fold.  So a LAM x APP redex whose head OR whose applied argument
-       is a foldable saturated `_op`/`_ffi` closure must NOT be claimed: the fold
-       PRE-EMPTOR (std/drivers/arith.so, priority 5 — ahead of every strategy)
-       folds those, including the β-argument edge, into a concrete value, and
-       claiming such a redex on-device would beta-reduce instead, leaving a
-       different net than the host — the per-wave differential mismatch observed
-       under gpu.  Hand them to the pre-emptor. */
-    if (gpu_foldable_head(n, p1.node)) return 0;       /* head is a foldable closure */
-    /* argument `aa` = APP port 2; a foldable closure argument is eagerly folded
-       inside the host's beta (fold_arg), which the kernel cannot replicate */
-    Port aa = WIRE(n, ((Port){p2.node, 2}));
-    if (aa.node >= 0 && aa.node < n->nn && !n->dead[aa.node]) {
-      if (n->tag[aa.node] == LAM) {
-        if (gpu_foldable_head(n, aa.node)) return 0;
-      } else if (n->tag[aa.node] == APP) {
-        Port h = WIRE(n, ((Port){aa.node, 0}));
-        if (h.node >= 0 && h.node < n->nn && !n->dead[h.node] && n->tag[h.node] == LAM)
-          if (gpu_foldable_head(n, h.node)) return 0;
-      }
-    }
-    return 1;                                                 /* beta */
-  }
-  /* DUP x DUP: the kernel only annihilates.  With EQUAL gauges that is exactly
-     what the base engine does; with differing gauges the base engine *commutes*
-     the two fans (Lafont's delta-delta rule), which the kernel does not
-     implement, so those redexes must be left to the base engine. */
-  if (t1 == DUP && t2 == DUP)
-    return scope_eq(n, n->scope[p1.node], n->scope[p2.node]);
-  return 0;                                              /* commute / erase */
-}
-
-/* reduce: dispatch the (already-claimed) fixed-rule slice on-device, commit,
-   and fall back to net_interact for the sector-non-disjoint subset.  The core
-   has already routed commute redexes to the base engine. */
-static int gpu_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *changed) {
-  /* Require a built pipeline: if gpu_ready but pipe_ready is 0 (device found but
-     the compute shader/pipeline failed to build, e.g. no reduce.spv), dispatching
-     would dereference NULL device objects and segfault.  Fall back to the CPU
-     engine instead — gpu_claim already returned 0 in this state, so the base
-     engine owns this wave. */
-  if (!gpu_ready || !pipe_ready || nred <= 0 || n->steps >= limit) return 0;
-
-  /* reset the per-sector usage bitmap for this wave */
-  int nsec = (n->nn + 63) >> 6;
-  if (nsec > gpu_sector_cap) { gpu_sector_used = realloc(gpu_sector_used, (size_t)nsec); gpu_sector_cap = nsec; }
-  memset(gpu_sector_used, 0, (size_t)nsec);
-
-  if (!ensure_buffers(n, nred)) {
-    /* no buffers: host-fallback every fixed redex via net_interact */
-    for (int i = 0; i < nred; i++) { if (net_interact(n, redexes[i*2], redexes[i*2+1])) (*changed)++; n->steps++; }
-    return nred;
-  }
-
-  /* sector-disjoint filter: on-GPU subset vs the rest.  Crucially, the net is
-     NOT mutated while collecting the GPU slice: a fallback redex's net_interact
-     rewires nodes, and if it shared nodes with a to-dispatch redex the GPU would
-     fold a redex whose wire structure no longer matched the claim-time validity
-     (and the differential replay) — the per-wave mismatch.  Collect the
-     fallback redexes here and re-queue them AFTER the GPU dispatch+commit, so
-     the main pipeline resolves them. */
-  uint32_t *g = (uint32_t *)g_redex.map;
-  int ng = 0;
-  Port *fb = NULL; int nfb = 0, fbcap = 0;
-  for (int i = 0; i < nred; i++) {
-    Port p1 = redexes[i*2], p2 = redexes[i*2+1];
-    int u = p1.node, v = p2.node, su = u >> 6, ok = (su == (v >> 6));
-    if (ok) {
-      int c[4] = { WIRE(n, ((Port){u,1})).node, WIRE(n, ((Port){u,2})).node,
-                   WIRE(n, ((Port){v,1})).node, WIRE(n, ((Port){v,2})).node };
-      for (int k = 0; k < 4; k++) if (c[k] >= 0 && (c[k] >> 6) != su) { ok = 0; break; }
-    }
-    if (ok && gpu_sector_used[su]) ok = 0;
-    if (ok) {
-      gpu_sector_used[su] = 1;
-      g[ng*2]   = ((uint32_t)(p1.node & 0x3fffffff)) | (p1.port << 30);
-      g[ng*2+1] = ((uint32_t)(p2.node & 0x3fffffff)) | (p2.port << 30);
-      ng++;
-    } else {
-      if (nfb + 2 > fbcap) { fbcap = fbcap ? fbcap * 2 : 128; Port *t = realloc(fb, (size_t)fbcap * sizeof(Port)); if (!t) { free(fb); fb = NULL; nfb = 0; goto gpu_done; } fb = t; }
-      fb[nfb++] = p1; fb[nfb++] = p2;
-    }
-  }
-
-  if (ng > 0) {
-    /* upload net arrays into the mapped coherent buffers */
-    uint32_t *tags = (uint32_t *)g_tags.map, *deads = (uint32_t *)g_deads.map;
-    uint32_t *wires = (uint32_t *)g_wires.map;
-    uint64_t *scopes = (uint64_t *)g_scopes.map;
-    for (int i = 0; i < n->nn; i++) {
-      tags[i] = n->tag[i]; deads[i] = n->dead[i]; scopes[i] = (uint64_t)n->scope[i];
-      for (int p = 0; p < 3; p++) {
-        Port w = n->wire[i*3+p];
-        wires[i*3+p] = w.node < 0 ? 0x3fffffffu : ((uint32_t)(w.node & 0x3fffffff) | (w.port << 30));
-      }
-    }
-    VkDescriptorBufferInfo dbi[5];
-    VkBuffer bufs[5] = { g_tags.b, g_wires.b, g_deads.b, g_scopes.b, g_redex.b };
-    for (int i = 0; i < 5; i++) { dbi[i].buffer = bufs[i]; dbi[i].offset = 0; dbi[i].range = VK_WHOLE_SIZE; }
-    VkWriteDescriptorSet wds[5]; memset(wds, 0, sizeof(wds));
-    for (int i = 0; i < 5; i++) {
-      wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      wds[i].dstSet = vk_ds; wds[i].dstBinding = i; wds[i].descriptorCount = 1;
-      wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[i].pBufferInfo = &dbi[i];
-    }
-    p_vkUpdateDescriptorSets(vk_dev, 5, wds, 0, NULL);
-
-    VkCommandBufferBeginInfo bi = {0}; bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    p_vkBeginCommandBuffer(vk_cb, &bi);
-    p_vkCmdBindPipeline(vk_cb, VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipe);
-    p_vkCmdBindDescriptorSets(vk_cb, VK_PIPELINE_BIND_POINT_COMPUTE, vk_playout, 0, 1, &vk_ds, 0, NULL);
-    uint32_t nrc = (uint32_t)ng;
-    p_vkCmdPushConstants(vk_cb, vk_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(nrc), &nrc);
-    p_vkCmdDispatch(vk_cb, (ng + 63) / 64, 1, 1);
-    p_vkEndCommandBuffer(vk_cb);
-    VkSubmitInfo si = {0}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1; si.pCommandBuffers = &vk_cb;
-    p_vkQueueSubmit(vk_queue, 1, &si, VK_NULL_HANDLE);
-    p_vkQueueWaitIdle(vk_queue);
-
-    if (getenv("LIN_GPU_DEBUG"))
-      fprintf(stderr, "[gpu] dispatched %d redexes on device\n", ng);
-    gpu_selftest(n, ng);
-
-    /* authoritative commit: GPU rewrites become the host net's ground truth */
-    uint32_t *gw = (uint32_t *)g_wires.map, *gd = (uint32_t *)g_deads.map;
-    for (int i = 0; i < n->nn; i++) {
-      n->dead[i] = (unsigned char)gd[i];
-      for (int p = 0; p < 3; p++) {
-        uint32_t w32 = gw[i*3+p];
-        n->wire[i*3+p] = (w32 == 0x3fffffffu) ? (Port){-1,0}
-                       : (Port){ (int)(w32 & 0x3fffffff), (int)(w32 >> 30) };
-      }
-    }
-    *changed += ng;
-    n->steps += ng;
-  }
-
-gpu_done:
-  /* Host-fallback the sector-conflicted redexes on the (GPU-committed) net.
-     There is no parked-redex set to drain any more: the core holds no deferral
-     state, and the fold pre-emptor (std/drivers/arith.so) claims a closure ONLY
-     when its operands are already concrete, so a `_op`/`_ffi` closure with a
-     still-computing operand is never claimed and the core simply β-reduces its
-     pure-Lin body.  Nothing can be stranded here. */
-  for (int i = 0; i + 1 < nfb; i += 2) {
-    if (!n->dead[fb[i].node] && !n->dead[fb[i+1].node] && net_interact(n, fb[i], fb[i+1])) (*changed)++;
-    n->steps++;
-  }
-  free(fb);
-
-  /* Rebuild the active list from the committed net (mirrors net_reduce's gc
-     tail): enqueue every principal port directed at a higher-indexed node. */
-  for (int i = 1; i < n->nn; i++)
-    if (!n->dead[i] && n->wire[i*3].port == 0 && n->wire[i*3].node > i && n->wire[i*3].node >= 0)
-      lin_enqueue(n, (Port){i, 0}, n->wire[i*3]);
-
-  return nred;
+  /* The reducer's pipeline is built when it is first asked to reduce (gpu_claim): its shader is compiled by
+     glslangValidator, which a program that only runs kernels, or none, should not wait for at load. */
 }
 
 /* ============================================================================
@@ -623,6 +274,7 @@ static uint32_t *k_spirv(const char *src, uint64_t key, size_t *nbytes) {   /* t
     pid_t pid = fork();
     if (pid == 0) {
       if (!k_dbg()) { int nul = open("/dev/null", O_WRONLY); if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); } }
+      else dup2(2, 1);                                  /* (its chatter is a diagnostic: never the program's output) */
       execlp(gl, gl, "-V", "--target-env", "vulkan1.1", "-o", tmp, comp, (char *)NULL); _exit(127);
     }
     int stt = 0; if (pid < 0 || waitpid(pid, &stt, 0) < 0 || !WIFEXITED(stt) || WEXITSTATUS(stt)) {
@@ -704,6 +356,286 @@ done:
   pthread_mutex_unlock(&k_mu);
   return ok;
 }
+
+/* ============================================================================
+ * THE NET REDUCER: a wave of beta / annihilation redexes, their boundaries computed on the device.
+ * ============================================================================
+ * A redex is handed to the device as ONE word, its pair's local shape: for each of the six ports
+ * (n1.0..2, n2.0..2 as 0..5) three bits saying where its wire goes -- 0..5, another port of the pair;
+ * 6, outside it; 7, nowhere (an unused binder) -- and bit 18 the rule (0 beta: n1.1~n2.2, n1.2~n2.1;
+ * 1 annihilation: n1.1~n2.1, n1.2~n2.2).  The kernel runs pair_boundary's union-find on it and answers,
+ * in the order the core visits the classes, up to six ops: SEVER j (a class with one outside end, at
+ * port j) or LINK j j' (a class with two).  The host performs them with net_sever / net_link on the
+ * live net -- exactly the calls net_interact makes -- and retires the pair.  The redexes a wave sends
+ * share no node, and none is wired to another's pair, so no op of one can touch a port another reads. */
+#define R_SEVER 1u
+#define R_LINK  2u
+static const char r_src[] =
+  "#version 450\n"
+  "layout(local_size_x = 64) in;\n"
+  "layout(std430, binding = 0) readonly buffer In { uint inw[]; };\n"
+  "layout(std430, binding = 1) writeonly buffer Out { uint outw[]; };\n"
+  "layout(push_constant) uniform PC { uint count; uint stride; } pc;\n"
+  "uint u[6];\n"
+  "uint pfind(uint x) { while (u[x] != x) { u[x] = u[u[x]]; x = u[x]; } return x; }\n"
+  "void punion(uint a, uint b) { a = pfind(a); b = pfind(b); if (a != b) u[b] = a; }\n"
+  "void main() {\n"
+  "  uint r = gl_GlobalInvocationID.y * pc.stride + gl_GlobalInvocationID.x;\n"
+  "  if (r >= pc.count) return;\n"
+  "  uint w = inw[r];\n"
+  "  for (uint i = 0u; i < 6u; i++) u[i] = i;\n"
+  "  for (uint i = 0u; i < 6u; i++) { uint t = (w >> (3u * i)) & 7u; if (t < 6u) punion(i, t); }\n"
+  "  if (((w >> (6u * 3u)) & 1u) == 0u) { punion(1u, 5u); punion(2u, 4u); } else { punion(1u, 4u); punion(2u, 5u); }\n"
+  "  uint k = 0u;\n"
+  "  for (uint i = 0u; i < 6u; i++) {\n"
+  "    if (pfind(i) != i) continue;\n"
+  "    uint e0 = 0u, e1 = 0u, ne = 0u;\n"
+  "    for (uint j = 0u; j < 6u; j++) {\n"
+  "      if (pfind(j) != i || ((w >> (3u * j)) & 7u) != 6u) continue;\n"
+  "      if (ne == 0u) e0 = j; else if (ne == 1u) e1 = j;\n"
+  "      ne++;\n"
+  "    }\n"
+  "    if (ne == 1u) outw[r * 6u + k++] = (1u << 8) | (e0 << 4);\n"
+  "    else if (ne == 2u) outw[r * 6u + k++] = (2u << 8) | (e0 << 4) | e1;\n"
+  "  }\n"
+  "  for (; k < 6u; k++) outw[r * 6u + k] = 0u;\n"
+  "}\n";
+
+/* The same computation on the host: what LIN_GPU_SELFTEST compares the device's answer with. */
+static int r_find(int *u, int x) { while (u[x] != x) { u[x] = u[u[x]]; x = u[x]; } return x; }
+static void r_union(int *u, int a, int b) { a = r_find(u, a); b = r_find(u, b); if (a != b) u[b] = a; }
+static void r_ops(uint32_t w, uint32_t *out) {
+  int u[6], k = 0;
+  for (int i = 0; i < 6; i++) u[i] = i;
+  for (int i = 0; i < 6; i++) { uint32_t t = (w >> (3 * i)) & 7u; if (t < 6) r_union(u, i, (int)t); }
+  if (!((w >> (6 * 3)) & 1u)) { r_union(u, 1, 5); r_union(u, 2, 4); } else { r_union(u, 1, 4); r_union(u, 2, 5); }
+  for (int i = 0; i < 6; i++) {
+    if (r_find(u, i) != i) continue;
+    uint32_t e0 = 0, e1 = 0, ne = 0;
+    for (int j = 0; j < 6; j++) {
+      if (r_find(u, j) != i || ((w >> (3 * j)) & 7u) != 6u) continue;
+      if (ne == 0) e0 = (uint32_t)j; else if (ne == 1) e1 = (uint32_t)j;
+      ne++;
+    }
+    if (ne == 1) out[k++] = (R_SEVER << 8) | (e0 << 4);
+    else if (ne == 2) out[k++] = (R_LINK << 8) | (e0 << 4) | e1;
+  }
+  for (; k < 6; k++) out[k] = 0;
+}
+
+static VkDescriptorSetLayout r_dsl; static VkPipelineLayout r_pl; static VkPipeline r_pipe;
+static VkDescriptorPool r_dp; static VkDescriptorSet r_ds; static VkCommandPool r_cp; static VkCommandBuffer r_cb; static VkFence r_fence;
+
+static uint64_t r_hash(const char *s) { uint64_t h = 1469598103934665603ull; for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull; return h; }
+
+/* Build the reducer's pipeline, once.  Any failure leaves pipe_ready 0 and says why: the base engine reduces. */
+static void build_pipeline(void) {
+  pipe_tried = 1;
+  if (!vk_devok) return;
+  const char *why = "Vulkan compute pipeline could not be built";
+  VkDescriptorSetLayoutBinding binds[2];
+  for (int i = 0; i < 2; i++) binds[i] = (VkDescriptorSetLayoutBinding){ (uint32_t)i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+  VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = binds };
+  if (p_vkCreateDescriptorSetLayout(vk_dev, &dli, NULL, &r_dsl) != VK_SUCCESS) goto fail;
+  VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(uint32_t) };
+  VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &r_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+  if (p_vkCreatePipelineLayout(vk_dev, &pli, NULL, &r_pl) != VK_SUCCESS) goto fail;
+  size_t nb = 0; uint32_t *code = k_spirv(r_src, r_hash(r_src), &nb);
+  if (!code) { why = "the reducer's shader could not be compiled (is glslangValidator on PATH?)"; goto fail; }
+  VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = code };
+  VkShaderModule sm; VkResult res = p_vkCreateShaderModule(vk_dev, &smi, NULL, &sm); free(code);
+  if (res != VK_SUCCESS) goto fail;
+  VkComputePipelineCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = r_pl,
+    .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" } };
+  if (p_vkCreateComputePipelines(vk_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &r_pipe) != VK_SUCCESS) goto fail;
+  VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
+  VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps };
+  if (p_vkCreateDescriptorPool(vk_dev, &dpi, NULL, &r_dp) != VK_SUCCESS) goto fail;
+  VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = r_dp, .descriptorSetCount = 1, .pSetLayouts = &r_dsl };
+  if (p_vkAllocateDescriptorSets(vk_dev, &dai, &r_ds) != VK_SUCCESS) goto fail;
+  VkCommandPoolCreateInfo cpo = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = vk_qfam };
+  if (p_vkCreateCommandPool(vk_dev, &cpo, NULL, &r_cp) != VK_SUCCESS) goto fail;
+  VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = r_cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+  if (p_vkAllocateCommandBuffers(vk_dev, &cai, &r_cb) != VK_SUCCESS) goto fail;
+  VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+  if (!p_vkCreateFence || p_vkCreateFence(vk_dev, &fi, NULL, &r_fence) != VK_SUCCESS) goto fail;
+  pipe_ready = 1;
+  if (k_dbg()) fprintf(stderr, "[gpu] net reducer runs on %s\n", vk_name);
+  return;
+fail:
+  pipe_ready = 0;
+  gpu_warn(why);
+}
+
+/* Run the kernel on ng words in r_in; the ops land in r_out.  0 if the device could not. */
+static int r_dispatch(uint32_t ng) {
+  VkDescriptorBufferInfo dbi[2] = { { r_in.b, 0, VK_WHOLE_SIZE }, { r_out.b, 0, VK_WHOLE_SIZE } };
+  VkWriteDescriptorSet wds[2];
+  for (int i = 0; i < 2; i++) wds[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = r_ds, .dstBinding = (uint32_t)i,
+    .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[i] };
+  p_vkUpdateDescriptorSets(vk_dev, 2, wds, 0, NULL);
+  uint32_t groups = (ng + 63) / 64, gx = groups < vk_maxgx ? groups : vk_maxgx, gy = (groups + gx - 1) / gx;
+  if (gy > vk_maxgy) return 0;
+  uint32_t pc[2] = { ng, gx * 64 };
+  VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+  if (p_vkBeginCommandBuffer(r_cb, &bi) != VK_SUCCESS) return 0;
+  p_vkCmdBindPipeline(r_cb, VK_PIPELINE_BIND_POINT_COMPUTE, r_pipe);
+  p_vkCmdBindDescriptorSets(r_cb, VK_PIPELINE_BIND_POINT_COMPUTE, r_pl, 0, 1, &r_ds, 0, NULL);
+  p_vkCmdPushConstants(r_cb, r_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+  p_vkCmdDispatch(r_cb, gx, gy, 1);
+  VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+  p_vkCmdPipelineBarrier(r_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+  if (p_vkEndCommandBuffer(r_cb) != VK_SUCCESS) return 0;
+  VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &r_cb };
+  p_vkResetFences(vk_dev, 1, &r_fence);
+  if (p_vkQueueSubmit(vk_queue, 1, &si, r_fence) != VK_SUCCESS) return 0;
+  return p_vkWaitForFences(vk_dev, 1, &r_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+}
+
+/* A HEAD THE HOST FOLDS: an `_op` head or an `_ffi` closure.  A net carries no label, so the SHAPE
+   is the whole of what says which head this is -- the same pair of tests the fold drivers make,
+   because this driver has to agree with them about which redexes are theirs.  PURE: `claim` runs
+   before any slice exists and must not touch the net. */
+static int gpu_foldable_head(const Net *n, int node) {
+  LinMatch m;
+  if (node < 0 || node >= n->nn || n->dead[node] || n->tag[node] != LAM) return 0;
+  if (lin_pat_match((Net *)n, (Port){node, 0}, lin_pat_enc_ffi, LIN_PAT_BUDGET_FOR(n), &m)) return 1;
+  return lin_pat_op_head(n, (Port){node, 0}, NULL);
+}
+
+/* claim: a fixed-allocation redex (beta, inline-scope annihilate).  Commute /
+   heap-scope annihilate / `_ffi` closures are NOT claimed (SIMD claims `_ffi`
+   at higher priority; commute is the base engine's). */
+static int gpu_claim(const Net *n, Port p1, Port p2) {
+  /* A usable device AND a built compute pipeline are both required to handle a
+     redex; with either absent we are a pure no-op and the base engine owns the
+     wave.  Checking pipe_ready here (not just gpu_ready) prevents claiming a
+     redex the driver then cannot dispatch because the shader/pipeline failed. */
+  if (gpu_ready && !pipe_tried) build_pipeline();
+  if (!gpu_ready || !pipe_ready) { if (!gpu_load_done) { gpu_load_done = 1; gpu_warn(vk_why ? vk_why : "the device could not be set up"); } return 0; }
+  if (p1.node < 0 || p2.node < 0 || n->dead[p1.node] || n->dead[p2.node]) return 0;
+  /* principal-port validity (mirrors lin_reduce_wave_parallel) */
+  if (p1.port || p2.port) return 0;
+  if (WIRE(n,p1).node != p2.node || WIRE(n,p1).port != p2.port) return 0;
+  if (WIRE(n,p2).node != p1.node || WIRE(n,p2).port != p1.port) return 0;
+  int t1 = n->tag[p1.node], t2 = n->tag[p2.node];
+  if (t1 > t2) { int t = t1; t1 = t2; t2 = t; Port p = p1; p1 = p2; p2 = p; }
+  if (t1 == LAM && t2 == APP) {
+    /* The device's beta (THE NET REDUCER, above) ONLY rewires wires — it
+       does not fold.  So a LAM x APP redex whose head OR whose applied argument
+       is a foldable saturated `_op`/`_ffi` closure must NOT be claimed: the fold
+       PRE-EMPTOR (std/drivers/arith.so, priority 5 — ahead of every strategy)
+       folds those, including the β-argument edge, into a concrete value, and
+       claiming such a redex on-device would beta-reduce instead, leaving a
+       different net than the host — the per-wave differential mismatch observed
+       under gpu.  Hand them to the pre-emptor. */
+    if (gpu_foldable_head(n, p1.node)) return 0;       /* head is a foldable closure */
+    /* argument `aa` = APP port 2; a foldable closure argument is eagerly folded
+       inside the host's beta (fold_arg), which the kernel cannot replicate */
+    Port aa = WIRE(n, ((Port){p2.node, 2}));
+    if (aa.node >= 0 && aa.node < n->nn && !n->dead[aa.node]) {
+      if (n->tag[aa.node] == LAM) {
+        if (gpu_foldable_head(n, aa.node)) return 0;
+      } else if (n->tag[aa.node] == APP) {
+        Port h = WIRE(n, ((Port){aa.node, 0}));
+        if (h.node >= 0 && h.node < n->nn && !n->dead[h.node] && n->tag[h.node] == LAM)
+          if (gpu_foldable_head(n, h.node)) return 0;
+      }
+    }
+    return 1;                                                 /* beta */
+  }
+  /* DUP x DUP: the kernel only annihilates.  With EQUAL gauges that is exactly
+     what the base engine does; with differing gauges the base engine *commutes*
+     the two fans (Lafont's delta-delta rule), which the kernel does not
+     implement, so those redexes must be left to the base engine. */
+  if (t1 == DUP && t2 == DUP)
+    return scope_eq(n, n->scope[p1.node], n->scope[p2.node]);
+  return 0;                                              /* commute / erase */
+}
+
+/* The pair a redex names, as the core orders it (the lower tag first), and its rule: 0 beta, 1 annihilation,
+   -1 not one the device reduces now (a node gone, the principals no longer facing, a commutation). */
+static int r_rule(const Net *n, Port *p1, Port *p2) {
+  if (p1->node <= 0 || p2->node <= 0 || p1->node >= n->nn || p2->node >= n->nn || p1->node == p2->node) return -1;
+  if (n->dead[p1->node] || n->dead[p2->node] || p1->port || p2->port) return -1;
+  if (WIRE(n, *p1).node != p2->node || WIRE(n, *p1).port != 0 || WIRE(n, *p2).node != p1->node || WIRE(n, *p2).port != 0) return -1;
+  if (n->tag[p1->node] > n->tag[p2->node]) { Port t = *p1; *p1 = *p2; *p2 = t; }
+  int t1 = n->tag[p1->node], t2 = n->tag[p2->node];
+  if (t1 == LAM && t2 == APP) return 0;
+  if (t1 == DUP && t2 == DUP && scope_eq(n, n->scope[p1->node], n->scope[p2->node])) return 1;
+  return -1;
+}
+
+/* per-node marks for this wave: a node in a sent pair (r_pair), or next to one (r_near) */
+static unsigned *r_pair, *r_near, r_wave; static int r_cap;
+static Port *r_sent; static int r_sentcap;
+
+static int gpu_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *changed) {
+  if (!gpu_ready || !pipe_ready || nred <= 0 || n->steps >= limit) return 0;
+  if (r_cap < n->nn) {
+    int c = n->nn * 2;
+    unsigned *a = realloc(r_pair, sizeof *a * (size_t)c), *b = realloc(r_near, sizeof *b * (size_t)c);
+    if (!a || !b) { r_pair = a; r_near = b; r_cap = 0; return 0; }
+    r_pair = a; r_near = b;
+    memset(r_pair + r_cap, 0, sizeof *a * (size_t)(c - r_cap)); memset(r_near + r_cap, 0, sizeof *b * (size_t)(c - r_cap));
+    r_cap = c;
+  }
+  if (++r_wave == 0) { memset(r_pair, 0, sizeof *r_pair * (size_t)r_cap); memset(r_near, 0, sizeof *r_near * (size_t)r_cap); r_wave = 1; }
+  if (!buf_need(&r_in, (VkDeviceSize)nred * 4) || !buf_need(&r_out, (VkDeviceSize)nred * 24)) return 0;
+  if (r_sentcap < nred * 2) { Port *t = realloc(r_sent, sizeof *t * (size_t)nred * 2); if (!t) return 0; r_sent = t; r_sentcap = nred * 2; }
+  uint32_t *in = r_in.map; uint32_t ng = 0;
+  Port *fb = NULL; int nfb = 0;
+  for (int i = 0; i < nred; i++) {
+    Port p1 = redexes[i*2], p2 = redexes[i*2+1];
+    int rule = r_rule(n, &p1, &p2), a = p1.node, b = p2.node, ok = rule >= 0;
+    if (ok && (r_pair[a] == r_wave || r_pair[b] == r_wave || r_near[a] == r_wave || r_near[b] == r_wave)) ok = 0;
+    uint32_t w = (uint32_t)(rule > 0) << (6 * 3);   /* (the bit after the six ports' fields) */
+    for (int j = 0; ok && j < 6; j++) {
+      Port e = n->wire[(j < 3 ? a : b) * 3 + j % 3];
+      uint32_t t = e.node < 0 ? 7u : e.node == a ? (uint32_t)e.port : e.node == b ? 3u + (uint32_t)e.port : 6u;
+      if (t == 6u && r_pair[e.node] == r_wave) ok = 0;      /* wired to a pair this wave sends */
+      w |= t << (3 * j);
+    }
+    if (!ok) {   /* the base engine's, after the wave (it reads the net as the wave leaves it) */
+      if (!fb) fb = malloc(sizeof *fb * (size_t)nred * 2);
+      if (fb) { fb[nfb++] = redexes[i*2]; fb[nfb++] = redexes[i*2+1]; }
+      continue;
+    }
+    r_pair[a] = r_pair[b] = r_wave;
+    for (int j = 0; j < 6; j++) { Port e = n->wire[(j < 3 ? a : b) * 3 + j % 3]; if (e.node >= 0 && e.node != a && e.node != b) r_near[e.node] = r_wave; }
+    r_sent[ng * 2] = p1; r_sent[ng * 2 + 1] = p2; in[ng++] = w;
+  }
+  if (ng && !r_dispatch(ng)) {          /* the device failed this wave: the host computes the same ops */
+    if (k_dbg()) fprintf(stderr, "[gpu] dispatch failed: %u redexes on the host\n", ng);
+    for (uint32_t r = 0; r < ng; r++) r_ops(in[r], (uint32_t *)r_out.map + r * 6);
+  }
+  const uint32_t *out = r_out.map;
+  int self = getenv("LIN_GPU_SELFTEST") != NULL; long bad = 0;
+  for (uint32_t r = 0; r < ng; r++) {
+    const uint32_t *op = out + r * 6; uint32_t want[6];
+    if (self) { r_ops(in[r], want); if (memcmp(want, op, sizeof want)) { bad++; op = want; } }
+    int a = r_sent[r * 2].node, b = r_sent[r * 2 + 1].node;
+    for (int k = 0; k < 6 && op[k]; k++) {
+      int j = (op[k] >> 4) & 15, jj = op[k] & 15;
+      Port e0 = n->wire[(j < 3 ? a : b) * 3 + j % 3];
+      if ((op[k] >> 8) == R_SEVER) net_sever(n, e0);
+      else net_link(n, e0, n->wire[(jj < 3 ? a : b) * 3 + jj % 3], 1);
+    }
+    net_retire_pair(n, a, b);
+    n->steps++; (*changed)++;
+  }
+  if (self && ng) fprintf(stderr, "[GPU selftest] %s (%u redexes, %ld differed from the host)\n", bad ? "MISMATCH" : "OK", ng, bad);
+  if (k_dbg() && ng) fprintf(stderr, "[gpu] %u redexes on the device, %d on the host\n", ng, nfb / 2);
+  for (int i = 0; i + 1 < nfb; i += 2) {
+    Port p1 = fb[i], p2 = fb[i+1];
+    if (n->steps >= limit) { lin_enqueue(n, p1, p2); continue; }    /* (still the core's to reduce) */
+    if (p1.node > 0 && p2.node > 0 && p1.node < n->nn && p2.node < n->nn && !n->dead[p1.node] && !n->dead[p2.node]
+        && WIRE(n, p1).node == p2.node && WIRE(n, p1).port == p2.port && net_interact(n, p1, p2)) { (*changed)++; n->steps++; }
+  }
+  free(fb);
+  return nred;
+}
+
 
 LinDriver lin_gpu_driver = {
   .magic = LIN_DRIVER_MAGIC, .abi = LIN_DRIVER_ABI, .net_size = (uint32_t)sizeof(Net),

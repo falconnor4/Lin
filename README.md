@@ -81,6 +81,7 @@ Lin builds with any C99 compiler and `libffi`. With [Nix](https://nixos.org/):
 nix build              # build ./result/bin/lin
 nix flake check        # run the full test suite
 nix develop            # a shell with the toolchain
+nix run .#linden -- three   # a Linden game (wisps, leaves, three)
 ```
 
 Without Nix:
@@ -90,6 +91,10 @@ make all               # build ./lin and the drivers in std/drivers/
 make test              # build, then run the full suite against the working tree
 ```
 
+The gpu driver builds when the Vulkan headers are found (`libvulkan-dev`, or `VULKAN_CFLAGS`). With no
+GPU, Mesa's CPU Vulkan device (`mesa-vulkan-drivers`, plus `glslang-tools` for the shader compiler)
+runs everything the GPU would, so the GPU tests still run on the device path.
+
 Run a program, evaluate an expression, or start the REPL:
 
 ```bash
@@ -97,6 +102,23 @@ Run a program, evaluate an expression, or start the REPL:
 ./lin -e '(mul 6 7)'
 ./lin
 ```
+
+## Games and the browser
+
+Linden (`examples/linden/`) is a small game engine whose games are Lin programs: a game is a pure
+`draw` and `update` over a world value, and each frame -- drawing, input, the next world -- is compiled
+to native code once and run every frame (`std/drivers/fn.c`, A LOOP'S STEP).  Headless, on four CPU
+threads: `leaves.lin` ~0.2 ms a frame, `three.lin` (a 3D scene, its renderer Lin) ~4 ms, `wisps.lin`
+(a first-person shooter, its ray caster Lin) ~6 ms.
+
+```bash
+make linden && ./lin examples/linden/wisps.lin
+```
+
+`web/build.sh` builds the engine for the browser, the games' compiled units included
+(`web/linden.html` plays them, `web/index.html` is a playground).  `.github/workflows/pages.yml`
+publishes both to GitHub Pages from `main` (Settings -> Pages -> Source: GitHub Actions).  See
+`examples/linden/README.md`.
 
 ## Documentation
 
