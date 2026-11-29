@@ -565,6 +565,119 @@ static Term *expand_def_body(Def *d, int meaning, int *owned) {
     return *slot;
   }
 }
+/* A BRANCH TAKES WHAT IT SHARES WITH ANOTHER AS ITS OWN ARGUMENT.  A variable used in two arms of a `match` is
+   shared by a fan -- and only one arm is ever taken, so one side of that fan is always erased.  A fan with one copy
+   erased WAITS (net.c, THE ERASURE RULES: collapsing it is unsound in the gauge), so every evaluation leaves one
+   behind on the variable's value.  In a loop that is one per call, all with the same label (the same sharing
+   point), and a value built across the calls -- an accumulator -- is read back through every one of them: reading
+   an accumulated list was quadratic (measured, the net alone: reversing 800 cells, 28M interactions and 73 s;
+   with the accumulator passed instead, 0.6M and 0.6 s).  So the variable is passed to the arms instead of shared:
+
+       (match l (cons h t) A) (nil B)  ->  ((match l (cons h t) \x.A) (nil \x.B)) x      x after each arm's fields
+
+   which is the same term up to beta, with x used once.  Only binders of the form itself are lifted, never a
+   protocol binder (`_op`, `_k`, ...: their shapes are what the fold drivers read) nor a shared meaning (" m:"). */
+typedef struct { const char **v; int n, cap; } LbNames;
+static LbNames lb_scope, lb_inner;
+/* (a fixpoint's own binder -- the `f` of `(Y \f. ..)` -- stays where it is: it is the knot, which nothing gains from
+   passing, and a recursive function handed itself through a branch's parameter is not reduced (measured: a trie
+   update two levels deep left its inner call unevaluated).  It is pushed as LB_KNOT, which shadows and is never lifted.) */
+static const char LB_KNOT[] = "";
+static void lb_push(LbNames *L, const char *s) {
+  if (L->n == L->cap) L->v = realloc(L->v, sizeof *L->v * (size_t)(L->cap = L->cap ? L->cap * 2 : 64));
+  L->v[L->n++] = s;
+}
+static int lb_has(const LbNames *L, const char *s) {
+  for (int i = L->n - 1; i >= 0; i--) if (L->v[i] == s || !strcmp(L->v[i], s)) return 1;
+  return 0;
+}
+static int lb_lifts(const char *s) {               /* the innermost binder of s in scope is one to lift */
+  for (int i = lb_scope.n - 1; i >= 0; i--) {
+    if (lb_scope.v[i] == LB_KNOT) { if (!strcmp(lb_scope.v[i - 1], s)) return 0; i--; continue; }
+    if (lb_scope.v[i] == s || !strcmp(lb_scope.v[i], s)) return 1;
+  }
+  return 0;
+}
+static void lb_add(LbNames *L, const char *s) { if (!lb_has(L, s)) lb_push(L, s); }
+static int lb_liftable(const char *s) { return s && s[0] && !shrink_protocol(s) && strncmp(s, " m:", 3); }
+static int lb_binds(const Term *t) { return (t->type == TLAM || t->type == TLET) && t->name && t->name[0]; }
+static void lb_free(const Term *t, LbNames *out) {   /* the enclosing binders t uses */
+  for (; t; t = t->r) {
+    if (t->type == TVAR) { if (lb_liftable(t->name) && !lb_has(&lb_inner, t->name) && lb_lifts(t->name)) lb_add(out, t->name); return; }
+    if (t->type == TLAM && lb_binds(t)) { lb_push(&lb_inner, t->name); lb_free(t->l, out); lb_inner.n--; continue; }
+    if (t->type == TLET && lb_binds(t)) { lb_free(t->l, out); lb_push(&lb_inner, t->name); lb_free(t->r, out); lb_inner.n--; return; }
+    lb_free(t->l, out);
+  }
+}
+/* the names used in two or more of the branches, and each branch given them as parameters */
+/* (`fields`: the names the arms' own fields bind -- a parameter put after them must not be one, or the field it is
+   named like would be shadowed in that arm's body) */
+static Term *lb_lift(Term *t, Term ***slot, Term **scan, int nb, const LbNames *fields) {
+  LbNames *fv = calloc((size_t)nb, sizeof *fv), both = {0};
+  for (int i = 0; i < nb; i++) lb_free(scan[i], &fv[i]);
+  for (int i = 0; i < nb; i++)
+    for (int j = 0; j < fv[i].n; j++) {
+      int uses = 0;
+      for (int k = 0; k < nb; k++) uses += lb_has(&fv[k], fv[i].v[j]);
+      if (uses > 1 && !(fields && lb_has(fields, fv[i].v[j]))) lb_add(&both, fv[i].v[j]);
+    }
+  for (int j = both.n - 1; j >= 0; j--)
+    for (int i = 0; i < nb; i++) *slot[i] = term_new(TLAM, both.v[j], *slot[i], NULL);
+  for (int j = 0; j < both.n; j++) t = term_new(TAPP, "", t, term_new(TVAR, both.v[j], NULL, NULL));
+  for (int i = 0; i < nb; i++) free(fv[i].v);
+  free(fv); free(both.v);
+  return t;
+}
+static int lb_if;
+static void lb_walk(Term **tp) {
+  for (;;) {
+    Term *t = *tp;
+    if (!t) return;
+    if (t->type == TAPP && t->l && t->l->type == TLAM && t->l->name && !strcmp(t->l->name, "_fix_h") && t->r && t->r->type == TLAM && lb_binds(t->r)) {
+      lb_walk(&t->l);                                /* (Y \f. body): f is the knot (see LB_KNOT) */
+      Term *f = t->r; lb_push(&lb_scope, f->name); lb_push(&lb_scope, LB_KNOT); lb_walk(&f->l); lb_scope.n -= 2; tp = &f->r; continue;
+    }
+    if (t->type == TLAM && lb_binds(t)) { lb_push(&lb_scope, t->name); lb_walk(&t->l); lb_scope.n--; tp = &t->r; continue; }
+    if (t->type == TLET && lb_binds(t)) { lb_walk(&t->l); lb_push(&lb_scope, t->name); lb_walk(&t->r); lb_scope.n--; return; }
+    /* (an `if`'s branches, made functions, are left for now: a recursive function whose `if` picks one of two
+       lambdas, called through a function `smap` shares, never finishes on the net -- written by hand too, with or
+       without the rewrite, so the fault is the core's.  LIN_LIFT_IF=1 lifts them as well.) */
+    if (lb_if && t->type == TAPP && t->name && !strcmp(t->name, "if") && t->l && t->l->type == TAPP) {
+      Term **slot[2] = { &t->l->r, &t->r }, *scan[2] = { t->l->r, t->r };
+      *tp = lb_lift(t, slot, scan, 2, NULL);
+      lb_walk(&t->l->l); lb_walk(&t->l->r); lb_walk(&t->r);
+      return;
+    }
+    if (t->type == TAPP && t->name && !strncmp(t->name, "match:", 6)) {
+      /* the chain (match:Cm-1 .. (match:C0 scrutinee arm0) .. arm_m-1), each arm ((\_m \f1..\fk. body) id) */
+      /* (as many links as the datatype has constructors, the outermost the last one's: the scrutinee may be a
+         match itself, whose links would otherwise be taken for more arms of this one) */
+      const LinCtor *last_ci = t->r && t->r->type == TAPP && t->r->r && t->r->r->type == TNUM ? lin_ctor_info(strtoll(t->r->r->name, NULL, 10)) : NULL;
+      int na = 0, want = last_ci ? last_ci->m : 0;
+      for (Term *c = t; na < want && c && c->type == TAPP && c->name && !strncmp(c->name, "match:", 6); c = c->l) na++;
+      if (!want || na != want) { lb_walk(&t->l); tp = &t->r; continue; }   /* (not the shape the pattern compiler makes) */
+      Term ***slot = malloc(sizeof *slot * (size_t)na), **scan = malloc(sizeof *scan * (size_t)na), *c = t; int ok = 1;
+      LbNames fields = {0};
+      for (int i = 0; i < na; i++, c = c->l) {
+        Term *arm = c->r; const LinCtor *ci = NULL;
+        if (arm && arm->type == TAPP && arm->l && arm->l->type == TLAM && arm->l->name && !strcmp(arm->l->name, "_m") &&
+            arm->r && arm->r->type == TNUM) ci = lin_ctor_info(strtoll(arm->r->name, NULL, 10));
+        Term **s = ci ? &arm->l->l : NULL;
+        for (int f = 0; s && f < ci->k; f++) { s = *s && (*s)->type == TLAM && lb_binds(*s) ? s : NULL; if (s) { lb_add(&fields, (*s)->name); s = &(*s)->l; } }
+        if (!s) { ok = 0; break; }
+        slot[i] = s; scan[i] = arm;
+      }
+      if (ok) *tp = lb_lift(t, slot, scan, na, &fields);
+      free(slot); free(scan); free(fields.v);
+      Term *last = t; for (int i = 0; i < na; i++) { lb_walk(&last->r); if (i < na - 1) last = last->l; }
+      tp = &last->l;                                 /* the scrutinee */
+      continue;
+    }
+    lb_walk(&t->l);
+    tp = &t->r;
+  }
+}
+
 Term *expand_defs(Term *t) {
   /* one set of shared meanings per top-level form (see in_meaning); a nested call keeps its own */
   MeaningDef *sgm = gm; int sn = ngm, sc = cgm, son = gm_on;
@@ -575,6 +688,7 @@ Term *expand_defs(Term *t) {
   free(gm);
   gm = sgm; ngm = sn; cgm = sc; gm_on = son;
   if (!getenv("LIN_NO_SHRINK")) { occ_walk(res); res = shrink(res); }  /* (see shrink, occ_walk) */
+  if (!getenv("LIN_NO_LIFT")) { lb_if = getenv("LIN_LIFT_IF") != NULL; lb_walk(&res); lb_scope.n = lb_inner.n = 0; }   /* (see A BRANCH TAKES ...) */
   return res;
 }
 

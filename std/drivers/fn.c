@@ -173,13 +173,13 @@ typedef struct Expr { int op; int64_t k; struct Expr *a, *b, *c; struct Expr **a
       the datatype's (E_MATCH, E_SPEC); untag: the datatype's blocks carry no tag (box: its one boxed constructor).
       (MEMORY) drops: what E_DROP / E_AFTER release; bind: an E_LET's name, a name's E_LET; mspec[0]: the fields an
       E_SPEC loads; tok: a constructor built in reuse token tok-1 when it is there */
-enum { V_CLO, V_SYM, V_C1, V_COND, V_SELF, V_FIX, V_MCONS, V_MCONS1, V_MCELL, V_MNIL, V_MATCH };   /* V_FIX: a recursive function met, its arguments being collected */   /* V_MATCH: data applied to branches */
+enum { V_CLO, V_SYM, V_C1, V_COND, V_SELF, V_FIX, V_MCONS, V_MCONS1, V_MCELL, V_MNIL, V_MATCH, V_MFULL };   /* V_MFULL: every branch in, the match waiting for arguments its branches take (a match whose branches are functions) */   /* V_FIX: a recursive function met, its arguments being collected */   /* V_MATCH: data applied to branches */
 struct Lz;
 typedef struct ShArgs ShArgs;
 typedef struct { unsigned char k; const char *dt; const ShArgs *a; } Shape;     /* (see SHAPES below) */   /* a: the datatype's parameters' shapes (interned), NULL: not known */
 struct ShArgs { int n; Shape s[]; };
 typedef struct Env { int lam; struct Lz *t; struct Env *next; } Env;
-typedef struct V { int k; int lam; Env *env; Expr *e; struct Lz *a, *b; struct Lz **args; int nargs; Expr *x; int cells; } V;   /* cells: a match on the cell encoding */   /* x: to_expr's answer */
+typedef struct V { int k; int lam; Env *env; Expr *e; struct Lz *a, *b; struct Lz **args; int nargs; Expr *x; int cells; struct Lz **ex; int nex; const LinCtor *ci; } V;   /* ex: V_MFULL's arguments so far */   /* cells: a match on the cell encoding */   /* x: to_expr's answer */
 typedef struct Lz { int state; Port p; Env *env; struct Lz *f, *x; V *v; int busy; int port; } Lz;   /* 0 port, 1 application, 2 value */   /* port: it was a port (p, env), forced or not */
 
 /* One compile attempt's memory: everything is freed together, so it is carved from chunks rather than asked of
@@ -481,6 +481,8 @@ static V *cells_add(V *m, Lz *x) {
           : k0 == k1 ? k0 : (k0 == 5 || k1 == 5 ? 5 : 1);
   V *res = mkv(V_SYM); res->e = hc(r); return res;
 }
+static V *match_full(Expr *se, const LinCtor *ci, Lz **arms, Lz **ex, int nex, int wait);
+static V *match_value(Expr *se, const LinCtor *ci, Lz **arms, Lz **ex, int nex);
 static V *match_add(V *m, Lz *x) {
   /* (a branch is net structure: a port, perhaps forced already -- one arm of a conditional applies it to its
      constructor's fields before the other arm takes it apart) */
@@ -498,8 +500,29 @@ static V *match_add(V *m, Lz *x) {
   v->args[m->nargs] = lzp(body, e);
   v->lam = ci->m;
   if (v->nargs < ci->m) return v;
-  /* every constructor has its branch: the match's value */
-  Expr *r = mke(E_MATCH, 1); r->a = m->e; r->nargs = ci->m; r->args = A(sizeof(Expr *) * (size_t)ci->m);
+  return match_full(m->e, ci, v->args, NULL, 0, 1);
+}
+/* EVERY CONSTRUCTOR HAS ITS BRANCH: the match's value -- unless the branches are functions still to be applied.
+   A variable two branches share is passed to them as an argument (src/main.c, A BRANCH TAKES WHAT IT SHARES), so
+   `(match l (cons h t) A) (nil B)` arrives as `((match l (cons h t) \x.A) (nil \x.B)) x`: the branches are functions
+   when the match is complete, and their values only exist once x is applied.  So when the branches cannot be
+   read yet (`wait`), the match waits: applied, each branch takes the argument after its fields (the way a
+   conditional applied pushes the argument into both arms).  A match whose branches CAN be read is what it was. */
+static V *match_full(Expr *se, const LinCtor *ci, Lz **arms, Lz **ex, int nex, int wait) {
+  int sf = failed, snf = nfun; int64_t sfu = fuel;
+  if (wait) fail_quiet++;
+  V *res = match_value(se, ci, arms, ex, nex);
+  if (wait) {
+    fail_quiet--;
+    if (!failed) return res;
+    failed = sf; fuel = sfu; fun_rollback(snf);
+    V *d = mkv(V_MFULL); d->e = se; d->ci = ci; d->args = arms; d->nargs = ci->m; d->ex = ex; d->nex = nex;
+    return d;
+  }
+  return res;
+}
+static V *match_value(Expr *se, const LinCtor *ci, Lz **arms, Lz **ex, int nex) {
+  Expr *r = mke(E_MATCH, 1); r->a = se; r->nargs = ci->m; r->args = A(sizeof(Expr *) * (size_t)ci->m);
   int box = 0, untag = dt_boxed(ci->dt, &box) == 1;
   r->untag = untag; r->box = box; r->ci = ci;
   int kind = -1;
@@ -507,8 +530,9 @@ static V *match_add(V *m, Lz *x) {
     const LinCtor *c2 = NULL;
     for (int64_t k = 1; (c2 = lin_ctor_info(k)); k++) if (c2->dt == ci->dt && c2->i == i) break;
     if (!c2) { fail("a constructor missing from the registry"); return NULL; }
-    V *b = force(v->args[i]);
-    for (int j = 0; b && j < c2->k; j++) { V *fv = mkv(V_SYM); fv->e = field_expr(m->e, j, untag, c2); b = apply(b, ready(fv)); }
+    V *b = force(arms[i]);
+    for (int j = 0; b && j < c2->k; j++) { V *fv = mkv(V_SYM); fv->e = field_expr(se, j, untag, c2); b = apply(b, ready(fv)); }
+    for (int j = 0; b && j < nex; j++) b = apply(b, ex[j]);
     if (!(r->args[i] = to_expr(b))) return NULL;
     if (r->args[i]->op == E_CALL) continue;          /* (a recursive call has the kind the other branches say) */
     if (neutral_branch(r->args[i])) { if (kind < 0 && i == ci->m - 1) kind = r->args[i]->kind; continue; }
@@ -586,6 +610,12 @@ static V *apply(V *f, Lz *x) {
     V *v = mkv(V_C1); v->e = f->e; v->a = x; return v;
   }
   case V_MATCH: return match_add(f, x);
+  case V_MFULL: {                                   /* (see EVERY CONSTRUCTOR HAS ITS BRANCH) */
+    Lz **ex = A(sizeof(Lz *) * (size_t)(f->nex + 1));
+    if (f->nex) memcpy(ex, f->ex, sizeof(Lz *) * (size_t)f->nex);
+    ex[f->nex] = x;
+    return match_full(f->e, f->ci, f->args, ex, f->nex + 1, 1);
+  }
   case V_C1:                                        /* a known condition is the branch it picks */
     if (f->e->op == E_CONST) return force(f->e->k ? f->a : x);
     { V *v = mkv(V_COND); v->e = f->e; v->a = f->a; v->b = x; return v; }
@@ -832,6 +862,7 @@ static Expr *to_expr_v(V *v) {
     fail("a closure where a number belongs"); return NULL;
   }
   if (v->k == V_MATCH) { fail("a match with branches missing"); return NULL; }
+  if (v->k == V_MFULL) return to_expr(match_full(v->e, v->ci, v->args, v->ex, v->nex, 0));   /* (read now: its own failure, as it was) */
   if (dbg > 1) DBG("[no number: V kind %d]\n", v->k);
   fail("a value with no number"); return NULL;
 }
@@ -4122,6 +4153,10 @@ static const char *DATA_RT =
   /* (the guard's stack: what a task asked for -- or, where there are no threads and a task runs on the caller's
      stack (WebAssembly), that stack's own end) */
   "#ifdef __EMSCRIPTEN__\n#include <emscripten/stack.h>\n#define LIN_STACK_LO(ss) ((char *)emscripten_stack_get_end() + 65536)\n#define LIN_NO_THREAD lin_run(0)\n"
+  /* (a page with threads: a thread's stack is carved from the module's own memory, so a task's is held to the
+     8 MB every pool thread has -- web/build.sh -- and the guard above reads where it really ends: a task too
+     deep for it gives up, and the net computes) */
+  "#ifdef __EMSCRIPTEN_PTHREADS__\nstatic int lin_stacksize(pthread_attr_t *a, size_t s) { return pthread_attr_setstacksize(a, s > ((size_t)8 << 20) ? ((size_t)8 << 20) : s); }\n#define pthread_attr_setstacksize lin_stacksize\n#endif\n"
   "#else\n#define LIN_STACK_LO(ss) ((char *)__builtin_frame_address(0) - (ss) + ((size_t)1 << 24))\n#define LIN_NO_THREAD lin_fn_aborted = 1; return 0\n#endif\n"
   "#define LIN_TASK_START(ss) pthread_once(&lin_tonce, lin_tkinit); pthread_setspecific(lin_tkey, (void *)1); if (setjmp(lin_jb)) { lin_fn_aborted = 1; return 0; } lin_stack_lo = LIN_STACK_LO(ss)\n"
   "#define LIN_JOINED (lin_fn_aborted ? (longjmp(lin_jb, 1), 0) : 0)\n"
@@ -4978,7 +5013,8 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         put(&b, "int64_t lin_fn_entry(const int64_t *a, int threads) { lin_threads_ = threads; lin_args = a;%s lin_fn_aborted = 0;%s\n", kt_on ? kts : "", data ? (rc_mt ? " lin_mt = threads > 1;" : " lin_mt = 0;") : "");
         put(&b, "  pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, (size_t)1 << 30);\n");
         /* a structure result stays in the arena until the driver has built it into the net (lin_fn_release) */
-        put(&b, "  if (pthread_create(&t, &at, lin_run, 0)) { LIN_NO_THREAD; } else pthread_join(t, 0);%s return lin_res; }\n",
+        /* (a page runs it where it is called, on the module's own deep stack: a thread there is only as deep as the pool's) */
+        put(&b, "#ifdef __EMSCRIPTEN__\n  (void)t; (void)at; lin_run(0);\n#else\n  if (pthread_create(&t, &at, lin_run, 0)) { LIN_NO_THREAD; } else pthread_join(t, 0);\n#endif\n %s return lin_res; }\n",
             numeric ? " lin_free_all();" : "");
         /* (the same entry on the caller's stack, which must be as large as lin_run's: the driver's own, see BIG STACK) */
         put(&b, "int64_t lin_fn_entry_here(const int64_t *a, int threads) { lin_threads_ = threads; lin_args = a;%s lin_fn_aborted = 0;%s lin_run(0);%s return lin_res; }\n",
