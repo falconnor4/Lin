@@ -19,6 +19,9 @@ page.
 to catch falling leaves. `examples/linden/three.lin` is a 3D scene: a tree of
 Gaussian splats on a checkered ground, rendered per pixel by a shader written in
 Lin that runs on the GPU (see [3D, and the GPU](#3d-and-the-gpu)).
+`examples/linden/garden.lin` uses sprites (pixel art and a PNG) and sound, and
+[docs/linden-tutorial.md](../../docs/linden-tutorial.md) builds it up from an empty
+file: start there for your first game.
 
 ## Files
 
@@ -27,6 +30,8 @@ Lin that runs on the GPU (see [3D, and the GPU](#3d-and-the-gpu)).
 | `linden.lin` | The Lin side: `game`, `run`, the drawing commands, keys and mouse |
 | `linden.c` | The plugin: a rasteriser into a `0xRRGGBB` buffer, shown in a window, a PPM file or a canvas |
 | `leaves.lin` | The example game |
+| `garden.lin` | The tutorial game: sprites, a PNG, sound, lives and a score |
+| `assets/` | Images the games load (`hive.png`); the browser build packs them in |
 | `three.lin` | The 3D example: a camera, a sky, a ground and Gaussian splats, its shader in Lin |
 
 ## Running
@@ -60,6 +65,8 @@ LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/
 | `LINDEN_PPM=path` | Write the last frame (`%d` in the path writes every frame) |
 | `LINDEN_FPS=n` | The window's frame rate (default 60) |
 | `LINDEN_SCALE=n` | Window pixels per frame pixel |
+| `LINDEN_WAV=path` | Headless: write everything the game played as a WAV file |
+| `LINDEN_AUDIO=0` | In a window: play no sound (sound goes through ALSA, loaded when a game first plays one) |
 
 ## In the browser
 
@@ -74,8 +81,28 @@ nix shell nixpkgs#emscripten -c web/build.sh examples/linden/leaves.lin
 Then serve `web/` with any static file server and open `linden.html`. The build
 runs the game headless first to compile its functions ahead (WebAssembly cannot
 load native code at run time), links Linden in, and copies the game into
-`web/dist/games/`. The page runs one frame of the game per animation frame, with
-the keyboard, touch buttons and the mouse as input.
+`web/dist/games/`, with `examples/linden/assets/` packed in. The page runs one
+frame of the game per animation frame, with the keyboard, a gamepad, on-screen
+touch buttons (on touch screens) and the mouse as input. Sound starts with the
+Start button, since browsers only play it after a click.
+
+The build makes two engines: `lin.js`, on one thread, and `lin-mt.js`, which
+splits a compiled loop such as `three.lin`'s per-pixel shader across Web Workers.
+Threads need a page that is cross-origin isolated. A server that sends the
+`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers gives
+that. On a host that cannot, such as GitHub Pages, `web/coi.js` registers a
+service worker that adds them and reloads the page once. The page picks
+`lin-mt.js` when it is isolated and `lin.js` when it is not, and both draw the
+same pixels. In Chromium on a 4-core machine, `three.lin` takes 12 ms of Lin a
+frame on one thread and 5 to 6 ms on four.
+
+To run a game under Node, frame by frame, the way the page does:
+
+```bash
+LIN_WEB_MT=1 LINDEN_FRAMES=6 LINDEN_PPM=frame.ppm node web/run.mjs web/dist examples/linden/three.lin
+```
+
+`LIN_WEB_MT=1` picks the threaded engine, and `LINDEN_PPM` gets the last frame.
 
 ## A frame
 
@@ -98,7 +125,42 @@ ended by `nil`:
 | `(image x y w h pixels r)` | A `w` by `h` block of pixels: a vector of colours, row by row |
 
 Coordinates are integers and colours are `0xRRGGBB` numbers (`rgb r g b` builds
-one). A part of a scene is a function that takes the rest too, which keeps a
+one).
+
+## Sprites
+
+Sprites are pictures made once when a game starts and then drawn by number. Give
+`game_with` (or `run_with`) a list of them; they are numbered from 0 in that order:
+
+```scheme
+(define sprites (list2
+  (art "..e.e../.eeeee./..e6e../...8...")        ; 0: pixel art, rows split by /
+  (png "examples/linden/assets/hive.png")))      ; 1: a PNG file
+(game_with sprites draw update start)
+```
+
+In pixel art, `0`-`9` and `a`-`f` are the palette (black, white, dark grey, light
+grey, red, orange, yellow, light green, green, dark green, sky blue, blue, navy,
+purple, pink, brown) and `.` or a space is see-through. PNGs may be grey, RGB,
+RGBA or palette, 8 bits a channel or palette 1 to 8 bits, not interlaced; a pixel
+less than half opaque is see-through.
+
+| Command | Draws |
+|---------|-------|
+| `(sprite x y id r)` | Sprite `id` with its top left at `x y` |
+| `(sprite_at x y id flags s r)` | The same, `flip_x` and/or `flip_y` (added), `s` pixels per pixel |
+
+## Sound
+
+A sound is a command in the frame it starts in:
+
+| Command | Plays |
+|---------|-------|
+| `(sound wave f0 f1 ms vol r)` | `wave` (`square`, `triangle`, `saw`, `noise`) sliding from `f0` to `f1` Hz over `ms` milliseconds, `vol` percent loud |
+| `(coin r)`, `(jump r)`, `(hit r)`, `(boom r)` | Ready-made effects |
+
+Any number of sounds mix. In a window they play through ALSA, in the browser
+through Web Audio, and headless `LINDEN_WAV` records them. A part of a scene is a function that takes the rest too, which keeps a
 frame a chain of calls the compiler turns into code.
 
 ## Input

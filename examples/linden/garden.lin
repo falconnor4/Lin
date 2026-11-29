@@ -1,0 +1,125 @@
+; ==============================================================================
+; garden.lin -- the Linden tutorial game: a bee gathering flowers, wasps on patrol
+; ------------------------------------------------------------------------------
+; Fly with the arrows (or WASD); every flower is honey, every wasp sting costs a
+; life.  Enter starts again once the game is over.  docs/linden-tutorial.md builds
+; this file up a step at a time.
+;
+;   Run (from the repository root):  make linden && ./lin examples/linden/garden.lin
+;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=garden.ppm ./lin ...
+; ==============================================================================
+(load "std/std.lin")
+(load "linden.lin")
+
+(define W 160)
+(define H 120)
+(define TOP 12)                  ; the strip at the top that holds the score
+
+; --- sprites: numbered in the order `game_with` is given them -----------------------
+(define BEE 0)
+(define FLOWER 1)
+(define WASP 2)
+(define HIVE 3)
+(define sprites (list4
+  (art ".33...../3113..../.336c6c./66c6c6c0/66c6c6c./.6c6c6../..0.0...")
+  (art "..e.e../.eeeee./..e6e../.eeeee./..e8e../...8.../..88...")
+  (art ".1..1.../.11.11../05050504/50505054/.050505./..0..0..")
+  (png "examples/linden/assets/hive.png")))
+
+; --- the world ---------------------------------------------------------------------
+(datatype Flower (flower (x num) (y num)))
+(datatype Wasp (wasp (x num) (y num) (dx num)))
+; the bee (bx by, face: which way it looks), what is in the garden, the score, lives, how long the bee stays
+; safe after a sting (inv), the random seed, the frame count, and the sound this frame makes (sfx)
+(datatype World (world (bx num) (by num) (face num) (flowers list Flower) (wasps list Wasp)
+                       (score num) (lives num) (inv num) (seed num) (t num) (sfx num)))
+
+(define NONE 0)
+(define CHIME 1)
+(define STING 2)
+(define OVER 3)
+
+; a linear congruential generator: the world carries its seed, so the game is a function of its input
+(define rnd (\s (mod (add (mul s 1103515245) 12345) 2147483648)))
+(define place (\s (flower (add 4 (mod (shr s 8) (sub W 12))) (add (add TOP 2) (mod (shr s 16) (sub H (add TOP 10)))))))
+(define plant (\n (\s (if (eq n 0) nil (cons (place s) (plant (sub n 1) (rnd s)))))))
+
+(define start (\seed (world 76 60 0 (plant 5 seed)
+  (list3 (wasp 10 30 1) (wasp 130 64 -1) (wasp 60 96 2)) 0 3 0 (rnd seed) 0 NONE)))
+
+; --- one step of the world -------------------------------------------------------------
+(define abs (\v (if (lt v 0) (sub 0 v) v)))
+(define clamp (\lo (\hi (\v (if (lt v lo) lo (if (gt v hi) hi v))))))
+(define near (\ax (\ay (\bx (\by (and (lt (abs (sub ax bx)) 6) (lt (abs (sub ay by)) 6)))))))
+
+(define axis (\keys (\neg (\pos (sub (if (down keys pos) 2 0) (if (down keys neg) 2 0))))))
+(define facing (\keys (\face (if (down keys key_right) 0 (if (down keys key_left) flip_x face)))))
+
+(define picked (\x (\y (\fl (match fl
+  ((cons f rest) (match f ((flower fx fy) (add (if (near x y fx fy) 1 0) (picked x y rest)))))
+  (nil 0))))))
+(define left_standing (\x (\y (\fl (match fl
+  ((cons f rest) (match f ((flower fx fy) (if (near x y fx fy) (left_standing x y rest) (cons f (left_standing x y rest))))))
+  (nil nil))))))
+(define append (\a (\b (match a ((cons h rest) (cons h (append rest b))) (nil b)))))
+
+(define patrol (\ws (match ws
+  ((cons a rest) (match a ((wasp x y dx)
+    (let ((nx (add x dx)))
+      (cons (if (or (lt nx 0) (gt nx (sub W 8))) (wasp x y (sub 0 dx)) (wasp nx y dx)) (patrol rest))))))
+  (nil nil))))
+(define stung (\x (\y (\ws (match ws
+  ((cons a rest) (match a ((wasp wx wy dx) (or (near x y wx wy) (stung x y rest)))))
+  (nil false))))))
+
+(define step (\w (\keys (match w ((world bx by face fl ws score lives inv seed t sfx)
+  (if (eq lives 0)
+    (if (pressed keys key_start) (start seed) (world bx by face fl ws score lives inv seed t NONE))
+    (let ((nx (clamp 0 (sub W 8) (add bx (axis keys key_left key_right))))
+          (ny (clamp TOP (sub H 7) (add by (axis keys key_up key_down))))
+          (nw (patrol ws)))
+      (let ((got (picked nx ny fl))
+            (hurt (and (eq inv 0) (stung nx ny nw))))
+        (let ((nl (if hurt (sub lives 1) lives)))
+          (world nx ny (facing keys face)
+                 (append (left_standing nx ny fl) (plant got seed))
+                 nw (add score got) nl
+                 (if hurt 60 (if (gt inv 0) (sub inv 1) 0))
+                 (rnd seed) (add t 1)
+                 (if hurt (if (eq nl 0) OVER STING) (if (gt got 0) CHIME NONE))))))))))))
+
+; --- the picture: each part drawn onto the rest (r) --------------------------------------
+(define meadow 7914842)          ; #78c55a
+(define navy 1911386)            ; #1d2a5a
+(define gold 16111943)           ; #f5d547
+(define white 16777215)
+
+(define flowers_pic (\fl (\r (match fl
+  ((cons f rest) (match f ((flower x y) (sprite x y FLOWER (flowers_pic rest r)))))
+  (nil r)))))
+(define wasps_pic (\ws (\t (\r (match ws
+  ((cons a rest) (match a ((wasp x y dx)
+    (sprite_at x (add y (mod (shr t 3) 2)) WASP (if (lt dx 0) flip_x 0) 1 (wasps_pic rest t r)))))
+  (nil r))))))
+; (the bee blinks while it is safe after a sting)
+(define bee_pic (\x (\y (\face (\inv (\r (if (eq (mod (shr inv 2) 2) 1) r (sprite_at x y BEE face 1 r))))))))
+(define hearts (\n (\x (\r (if (eq n 0) r (disc x 6 2 15158332 (hearts (sub n 1) (add x 7) r)))))))
+(define hud (\score (\lives (\r (rect 0 0 W TOP navy (text 4 4 "HONEY" 1 gold (number 28 4 score 1 white (hearts lives (sub W 24) r))))))))
+(define over (\lives (\r (if (eq lives 0)
+  (rect 30 44 100 34 navy (text 46 50 "GAME OVER" 2 white (text 40 68 "ENTER: AGAIN" 1 gold r)))
+  r))))
+(define noise_of (\sfx (\r (if (eq sfx CHIME) (coin r) (if (eq sfx STING) (hit r) (if (eq sfx OVER) (boom r) r))))))
+
+(define scene (\w (match w ((world bx by face fl ws score lives inv seed t sfx)
+  (frame W H
+    (clear meadow
+    (sprite 140 100 HIVE
+    (flowers_pic fl
+    (wasps_pic ws t
+    (bee_pic bx by face inv
+    (hud score lives
+    (over lives
+    (noise_of sfx nil)))))))))))))
+
+; --- the game ----------------------------------------------------------------------
+(game_with sprites scene step (start 7))

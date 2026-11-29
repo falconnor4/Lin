@@ -109,7 +109,9 @@ Linden (`examples/linden/`) is a small game engine whose games are Lin programs:
 `draw` and `update` over a world value, and each frame -- drawing, input, the next world -- is compiled
 to native code once and run every frame (`std/drivers/fn.c`, A LOOP'S STEP).  Headless, on four CPU
 threads: `leaves.lin` ~0.2 ms a frame, `three.lin` (a 3D scene, its renderer Lin) ~4 ms, `wisps.lin`
-(a first-person shooter, its ray caster Lin) ~6 ms.
+(a first-person shooter, its ray caster Lin) ~6 ms.  Games have sprites (pixel art and PNGs), sound,
+and keyboard, gamepad and touch input; [docs/linden-tutorial.md](docs/linden-tutorial.md) writes a
+first game, `garden.lin`, a step at a time.
 
 ```bash
 make linden && ./lin examples/linden/wisps.lin

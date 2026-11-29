@@ -5,7 +5,15 @@
 #
 # LIN_EMCC_FLAGS adds flags to the final link (e.g. --profiling-funcs, for names in a stack trace).
 # Needs emcc (`nix shell nixpkgs#emscripten`) and, to compile programs' units ahead, the native ./lin
-# built from this tree (`make all`).  Writes <out-dir>/lin.js, lin.wasm and lin.data (the std).
+# built from this tree (`make all`).  Writes <out-dir>/lin.js, lin.wasm and lin.data (the std), and the same
+# engine with threads: lin-mt.js, lin-mt.wasm, lin-mt.data.
+#
+# THREADS.  A compiled unit splits its work across threads natively (fn.c, AUTOMATIC PARALLELISM).  In a page,
+# threads are Web Workers sharing the module's memory, and shared memory exists only in a page that is
+# cross-origin isolated (COOP/COEP headers: web/coi.js supplies them where the host does not).  So both are
+# built: the page loads lin-mt.js when it is isolated and lin.js when it is not.  The threads are made ahead
+# (a pool, one per core: a page cannot wait for a worker to start), and a task that finds the pool empty runs
+# where it is -- the unit's own fallback -- so the answer, and the picture, is the same either way.
 #
 # THE FUNCTION COMPILER, AHEAD.  Natively, std/drivers/fn compiles a program's hot recursive functions to C
 # and runs them, compiling as the program runs.  A page has no C compiler, so for each program named here the
@@ -43,7 +51,10 @@ if [ ${#PROGS[@]} -gt 0 ]; then
     [ -e "$c" ] || continue
     h=$(basename "$c" .c); h=${h#fn-}
     # (each unit names its entry, abort flag and release alike: renamed apart, one per unit)
-    emcc -O2 -std=gnu99 -w -c "$c" -o "$TMP/u-$h.o" -Dlin_fn_entry=lin_fn_entry_$h -Dlin_fn_entry_here=lin_fn_entry_here_$h -Dlin_fn_aborted=lin_fn_aborted_$h -Dlin_fn_release=lin_fn_release_$h
+    # (twice: an object built for shared memory links only into the threaded engine, and the other way round)
+    D="-Dlin_fn_entry=lin_fn_entry_$h -Dlin_fn_entry_here=lin_fn_entry_here_$h -Dlin_fn_aborted=lin_fn_aborted_$h -Dlin_fn_release=lin_fn_release_$h"
+    emcc -O2 -std=gnu99 -w -c "$c" -o "$TMP/u-$h.o" $D
+    emcc -O2 -std=gnu99 -w -pthread -c "$c" -o "$TMP/u-$h.mt.o" $D
     UOBJS+=("$TMP/u-$h.o")
     rel=0; grep -q 'lin_fn_release(void)' "$c" && rel="lin_fn_release_$h"
     echo "extern int64_t lin_fn_entry_$h(const int64_t *, int); extern int lin_fn_aborted_$h;" >> "$UNITS"
@@ -54,16 +65,25 @@ if [ ${#PROGS[@]} -gt 0 ]; then
   echo "web/build.sh: ${#UOBJS[@]} unit(s) compiled ahead"
 fi
 SRCS="src/*.c std/drivers/arith.c std/drivers/readback.c std/drivers/text.c std/drivers/simd.c std/drivers/fn.c examples/linden/linden.c web/plugins.c $UNITS"
-# One thread (a page has no shared memory without special headers); a deep stack (the reducer and the
-# parser recurse as deep as the program's data); memory that grows.
-emcc -O2 -std=gnu99 -DLIN_STATIC -w ${LIN_EMCC_FLAGS:-} $SRCS ${UOBJS[@]+"${UOBJS[@]}"} -o "$OUT/lin.js" \
-  -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createLin -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 \
-  -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=64MB \
-  -sEXPORTED_FUNCTIONS=_main,_lin_resume,_linden_fb,_linden_w,_linden_h,_linden_input \
-  -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV,HEAPU8 -sENVIRONMENT=web,node \
-  --preload-file std@/std --preload-file examples/linden/linden.lin@/examples/linden/linden.lin \
-  --exclude-file '*.so' --exclude-file '*.c' -lm
+# A deep stack (the reducer and the parser recurse as deep as the program's data); memory that grows.
+link() {   # link <name> [flags...]: the engine as <out>/<name>.js
+  local name=$1; shift
+  emcc -O2 -std=gnu99 -DLIN_STATIC -w ${LIN_EMCC_FLAGS:-} "$@" $SRCS -o "$OUT/$name.js" \
+    -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createLin -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 \
+    -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=64MB \
+    -sEXPORTED_FUNCTIONS=_main,_lin_resume,_linden_fb,_linden_w,_linden_h,_linden_input,_linden_audio,_linden_rate \
+    -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV,HEAPU8,wasmMemory \
+    --preload-file std@/std --preload-file examples/linden/linden.lin@/examples/linden/linden.lin \
+    --preload-file examples/linden/assets@/examples/linden/assets \
+    --exclude-file '*.so' --exclude-file '*.c' -lm
+}
+link lin -sENVIRONMENT=web,node ${UOBJS[@]+"${UOBJS[@]}"}
+MTOBJS=(); for o in ${UOBJS[@]+"${UOBJS[@]}"}; do MTOBJS+=("${o%.o}.mt.o"); done
+# (a thread's stack is carved from the module's memory: 8 MB each -- a unit asking for more gets that, and its
+# stack guard reads where the stack really ends, so a task too deep for it gives up to the net, never overflows)
+link lin-mt -pthread -sENVIRONMENT=web,worker,node -sPTHREAD_POOL_SIZE=navigator.hardwareConcurrency \
+  -sDEFAULT_PTHREAD_STACK_SIZE=8MB ${MTOBJS[@]+"${MTOBJS[@]}"}
 # The programs themselves, for a page to run (web/linden.html lists games.txt)
 mkdir -p "$OUT/games"; : > "$OUT/games.txt"
 for p in ${PROGS[@]+"${PROGS[@]}"}; do cp "$p" "$OUT/games/$(basename "$p")"; basename "$p" >> "$OUT/games.txt"; done
-echo "web/build.sh: wrote $OUT/lin.js, lin.wasm, lin.data"
+echo "web/build.sh: wrote $OUT/lin.js, lin.wasm, lin.data, and lin-mt.* (threads)"

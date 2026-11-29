@@ -35,6 +35,22 @@
 ;     (line x0 y0 x1 y1 c r) (disc x y rad c r) (tri x0 y0 x1 y1 x2 y2 c r)
 ;     (number x y n s c r) (text x y "str" s c r) (glyph x y ch s c r)   s: pixels per dot
 ;     (image x y w h pixels r)     w*h colours (a vector), row by row: a rendered view
+;     (sprite x y id r)            a sprite (below), at its own size
+;     (sprite_at x y id flags s r) mirrored (flags: flip_x, flip_y, or both added) and s pixels a pixel
+;     (sound wave f0 f1 ms vol r)  a sound starts: wave square/triangle/saw/noise, a tone sliding from f0
+;                                  to f1 Hz over ms milliseconds, vol percent.  coin, jump, hit, boom are ready.
+;
+; A SOUND is part of the frame it starts in, like the picture: a game plays one by putting it in the frame
+; where the thing happens (the world can remember that it did: `got`, `hit`).
+;
+; SPRITES are pictures Linden keeps, made once when the game starts and drawn by number:
+;
+;     (game_with (list2 (art "..1../.111./11111") (png "examples/linden/bee.png")) draw update start)
+;
+; numbers them 0, 1, ... in that order.  `art` is pixel art: a character a pixel, rows split by "/" or a
+; newline, "0"-"9" "a"-"f" the sixteen palette colours (0 black, 1 white, 2 dark grey, 3 light grey, 4 red,
+; 5 orange, 6 yellow, 7 light green, 8 green, 9 dark green, a sky, b blue, c navy, d purple, e pink, f brown),
+; "." or a space see-through.  `png` reads a PNG file (8-bit or palette); a pixel under half opaque is see-through.
 ;
 ; (That shape is what keeps a frame cheap: every command is a call the compiler
 ; turns into code (std/drivers/fn) -- measured, a hundred rectangles built this way
@@ -48,6 +64,7 @@
 ; the last frame:  (down keys key_left)  (pressed keys key_a).
 ;     key_left key_right key_up key_down   arrows (and WASD)
 ;     key_a (space, z)  key_b (x, shift)  key_start (enter)  key_quit (Escape, closing)
+; In the browser a gamepad and the touch buttons give the same keys.
 ; (mouse) and (ticks) are effects too: (io_wait (mouse) (\m ...)) with
 ; mouse_x/mouse_y/mouse_buttons, and (io_wait (ticks) (\ms ...)) for milliseconds.
 ;
@@ -89,6 +106,31 @@
 (define image (\x (\y (\w (\h (\pix (\r (cons 8 (cons x (cons y (cons w (cons h (linden.pixels pix (alen pix) r)))))))))))))
 (define pixels (\v (\i (\r (if (eq i 0) r (linden.pixels v (sub i 1) (cons (aget v (sub i 1)) r)))))))
 
+(define sprite (\x (\y (\id (\r (cons 9 (cons x (cons y (cons id (cons 0 (cons 1 r)))))))))))
+(define sprite_at (\x (\y (\id (\fl (\s (\r (cons 9 (cons x (cons y (cons id (cons fl (cons s r)))))))))))))
+(define flip_x 1)
+(define flip_y 2)
+
+; --- sound: each onto the rest of the frame (r) ------------------------------------
+(define sound (\wave (\f0 (\f1 (\ms (\vol (\r (cons 10 (cons wave (cons f0 (cons f1 (cons ms (cons vol r)))))))))))))
+(define square 0)
+(define triangle 1)
+(define saw 2)
+(define noise 3)
+(define coin (\r (linden.sound 0 988 1319 90 35 r)))
+(define jump (\r (linden.sound 0 330 660 120 30 r)))
+(define hit  (\r (linden.sound 2 440 110 180 40 r)))
+(define boom (\r (linden.sound 3 1200 200 400 45 r)))
+
+; --- sprites: made when the game starts, numbered in order ---------------------------
+; (all of them in one call: its arguments are a list built by a pure function, as a frame's are)
+(define art (\s (pair 0 s)))
+(define png (\path (pair 1 path)))
+(define sprite_args (\as (match as
+  ((cons a rest) (cons (fst a) (cons (snd a) (linden.sprite_args rest))))
+  (nil nil))))
+(define load_sprites (\as (\k (io_wait (ccall "linden_sprite" (linden.sprite_args as)) k))))
+
 ; --- colours ---------------------------------------------------------------------
 (define rgb (\r (\g (\b (add (mul r 65536) (add (mul g 256) b))))))
 
@@ -109,8 +151,11 @@
 
 ; --- the loop ------------------------------------------------------------------------
 (define run (\turn (\s (io_wait (load_lib linden.plugin) (\_ (io_loop s turn))))))
+(define run_with (\as (\turn (\s (io_wait (load_lib linden.plugin) (\_ (linden.load_sprites as (\_ (io_loop s turn)))))))))
 (define game (\draw (\update (\s (linden.run (\w (linden.play (draw w) (\keys
   (if (linden.down keys linden.key_quit) io_done (io_next (update w keys)))))) s)))))
+(define game_with (\as (\draw (\update (\s (linden.run_with as (\w (linden.play (draw w) (\keys
+  (if (linden.down keys linden.key_quit) io_done (io_next (update w keys)))))) s))))))
 
 (namespace _)
 (export linden)
