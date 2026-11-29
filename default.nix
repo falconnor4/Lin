@@ -2,8 +2,7 @@
 
 # The ONE build recipe for Lin.  flake.nix, shell.nix and `nix-build default.nix` all come through
 # here, and that is deliberate: the flake used to carry its own copy, and the two had drifted --
-# the flake built the Vulkan shader (reduce.spv is gitignored, so it must be regenerated) while this
-# file did not, and this file set NIX_CFLAGS_COMPILE while the flake did not.  Same source, two
+# the flake built a Vulkan shader while this file did not, and this file set NIX_CFLAGS_COMPILE while the flake did not.  Same source, two
 # different artifacts, depending on which entry point you used.  Anything that builds Lin goes
 # through this file; adding a build step in only one place is the bug this prevents.
 pkgs.stdenv.mkDerivation {
@@ -13,11 +12,12 @@ pkgs.stdenv.mkDerivation {
 
   # libffi is what makes an FFI call dynamic: the driver builds the call interface from the argument
   # kinds, so the ARITY is a runtime count and nothing enumerates it (std/drivers/readback.c).
-  buildInputs = [ pkgs.libffi ];
+  # X11 is what gives Linden (examples/linden) a window; without it the plugin builds headless.
+  buildInputs = [ pkgs.libffi ] ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.xorg.libX11;
   nativeBuildInputs = [ pkgs.makeWrapper pkgs.vulkan-headers pkgs.vulkan-loader pkgs.glslang ];
 
-  # Vulkan headers + loader so the gpu/simd driver plugins (std/drivers/*.so)
-  # compile against the real ABI rather than hand-rolled structs.
+  # Vulkan headers so the gpu driver (std/drivers/gpu.c) compiles against the real ABI; it opens the loader
+  # at run time, and compiles its shaders -- the net reducer's and every loop's -- with glslangValidator then.
   NIX_CFLAGS_COMPILE = "-I${pkgs.vulkan-headers}/include";
 
   # NOTE: this recipe is deliberately NOT delegated to the Makefile, which spells the same commands
@@ -29,15 +29,19 @@ pkgs.stdenv.mkDerivation {
   # binary that cannot start; a future attempt has to solve the closure question first.
   buildPhase = ''
     runHook preBuild
-    $CC -O2 -Wall -Wextra -std=c99 -fopenmp -rdynamic -o lin src/*.c -ldl -lm -lffi
+    $CC -O2 -Wall -Wextra -std=c99 -fopenmp -rdynamic -o lin src/*.c -ldl -lm -lpthread -lffi
     for d in std/drivers/*.c; do
       $CC -O2 -Wall -Wextra -std=c99 -fopenmp -fPIC -shared \
         -I${pkgs.vulkan-headers}/include \
-        -o "''${d%.c}.so" "$d" -ldl -lm -lffi -L${pkgs.vulkan-loader}/lib
+        -o "''${d%.c}.so" "$d" -ldl -lm -lpthread -lffi
     done
-    # reduce.spv is a build artifact and gitignored, so it must be regenerated here rather than
-    # staged; it is what the gpu driver dispatches to.
-    ${pkgs.glslang}/bin/glslangValidator -V std/drivers/reduce.comp -o std/drivers/reduce.spv
+    # Linden, the game engine: a window where X11 is, headless (PPM frames, scripted keys) where not --
+    # the Makefile's own probe, so the two builds decide alike.
+    if printf '#include <X11/Xlib.h>\nint main(void){return 0;}\n' | $CC -x c - -o /dev/null -lX11 2>/dev/null; then
+      $CC -O2 -Wall -Wextra -std=c99 -fPIC -shared -I src -o examples/linden/linden.so examples/linden/linden.c -lm -lX11
+    else
+      $CC -O2 -Wall -Wextra -std=c99 -fPIC -shared -I src -DLINDEN_NO_X11 -o examples/linden/linden.so examples/linden/linden.c -lm
+    fi
     runHook postBuild
   '';
 
@@ -46,6 +50,10 @@ pkgs.stdenv.mkDerivation {
     mkdir -p $out/bin $out/share/lin/std
     cp lin $out/bin/
     cp -r std/* $out/share/lin/std/
+    # The games load their plugin by a path relative to where they are run from (examples/linden/linden.so),
+    # so they are installed with it, and `lin-linden` runs one from there.
+    mkdir -p $out/share/lin/examples/linden
+    cp examples/linden/*.lin examples/linden/README.md examples/linden/linden.so $out/share/lin/examples/linden/
     # The function compiler (std/drivers/fn.c) emits C and compiles it at run time, so the C compiler is
     # part of the runtime closure; without one it declines and the net computes the same values, slower.
     # Likewise a loop it writes as a GPU kernel is compiled by glslangValidator and run through the Vulkan
@@ -56,6 +64,12 @@ pkgs.stdenv.mkDerivation {
       --prefix PATH : ${pkgs.stdenv.cc}/bin \
       --suffix PATH : ${pkgs.glslang}/bin \
       --suffix LD_LIBRARY_PATH : ${pkgs.vulkan-loader}/lib
+    # `lin-linden [wisps|leaves|three]`: a game, run from where its plugin path resolves.
+    cat > $out/bin/lin-linden <<EOF
+    #!${pkgs.runtimeShell}
+    cd $out/share/lin && exec $out/bin/lin "examples/linden/\''${1:-wisps}.lin"
+    EOF
+    chmod +x $out/bin/lin-linden
     runHook postInstall
   '';
 

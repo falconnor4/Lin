@@ -153,6 +153,7 @@ void net_link(Net *n, Port a, Port b, int enqueue);
    so the subgraph behind it is reclaimed by the erasure rules (a shared one, behind a DUP, survives for its
    other user -- the eraser only collapses the fan).  `p`'s own end is left unconnected. */
 void net_sever(Net *n, Port p);
+void net_retire_pair(Net *n, int a, int b);   /* the two nodes a rule consumed, retired as the core's rules retire them */
 /* Consume node `v`: free it and erase every live neighbour still wired to it.  What a driver uses to
    dispose of structure it rewrote; mark the nodes of a group dead FIRST and their mutual wires are skipped. */
 void net_drop(Net *n, int v);

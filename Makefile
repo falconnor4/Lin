@@ -17,10 +17,16 @@ lin: $(SRCS) src/lin.h
 
 # Accelerator drivers (e.g. SIMD native arithmetic) are optional loaded plugins,
 # compiled to std/drivers/*.so and dlopen'd at runtime by (set_driver "simd").
+# The gpu driver needs only the Vulkan HEADERS to build (it opens the loader at run time); without them it
+# is skipped, out loud, and (set_driver "gpu") falls back to the CPU engine.  VULKAN_CFLAGS points at them.
+VULKAN_CFLAGS ?= $(shell pkg-config --cflags vulkan 2>/dev/null)
 plugins: $(DRIVERS)
 	@for d in $(DRIVERS); do \
 	  n=$${d%.c}.so; \
-	  $(CC) -O2 -Wall -Wextra -std=c99 -fPIC -shared -o $$n $$d -ldl -lm -lpthread -lffi; \
+	  if [ "$$d" = std/drivers/gpu.c ] && ! echo '#include <vulkan/vulkan.h>' | $(CC) $(VULKAN_CFLAGS) -E -x c - >/dev/null 2>&1; then \
+	    echo "skipping $$n: no Vulkan headers (install libvulkan-dev or vulkan-headers, or set VULKAN_CFLAGS)"; continue; \
+	  fi; \
+	  $(CC) -O2 -Wall -Wextra -std=c99 -fPIC -shared $(VULKAN_CFLAGS) -o $$n $$d -ldl -lm -lpthread -lffi || exit 1; \
 	done
 
 # Build core + plugins (trusted working-tree path).

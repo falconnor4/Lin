@@ -49,6 +49,20 @@ for f in test/float_share.lin test/ffi.lin test/ffi_advanced.lin test/ffi_system
   run_test "$f"
 done
 
+# Tier 2.05: the same GPU programs with the net reducer ON THE DEVICE (std/drivers/gpu.c, THE NET REDUCER), whenever
+# a Vulkan device is there -- a CPU one (Mesa's lavapipe) counts, so a machine with no GPU still runs them.  The
+# answers must be the CPU engine's, and LIN_GPU_SELFTEST must find every op the device computed equal to the host's.
+if LIN_GPU_DEVICE=1 LIN_GPU_DEBUG=1 "$LIN_BIN" test/gpu_dispatch.lin 2>&1 >/dev/null | grep -q "net reducer runs on"; then
+  for f in test/driver_gpu.lin test/gpu_dispatch.lin test/unison.lin; do
+    LIN_GPU_DEVICE=1 run_test "$f"
+    if LIN_GPU_DEVICE=1 LIN_GPU_SELFTEST=1 "$LIN_BIN" "$f" 2>&1 >/dev/null | grep -q "GPU selftest\] MISMATCH"; then
+      fail=$((fail+1)); echo "FAIL $f: the device's ops differ from the host's (LIN_GPU_SELFTEST)"
+    fi
+  done
+else
+  echo "SKIP the device net reducer: no Vulkan device, or no glslangValidator to compile its shader"
+fi
+
 # Operands that only exist at RUN time (via getenv), so the folds they feed cannot be resolved at
 # compile time.  N is what the program reads; it is fixed so the assertions can state values.
 N=6 run_test test/runtime_ffi.lin
