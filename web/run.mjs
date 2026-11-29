@@ -21,6 +21,23 @@ lin.FS.writeFile('/' + rel, readFileSync(file));
 lin.FS.chdir('/');
 let code = 0;
 try { code = lin.callMain([...rest, rel]); } catch (e) { if (e && e.name === 'ExitStatus') code = e.status; else { process.stderr.write(String(e && e.stack || e) + '\n'); code = 1; } }
-const ppm = process.env.LINDEN_PPM;
-if (ppm && !ppm.includes('%')) { try { writeFileSync(ppm, lin.FS.readFile(ppm.startsWith('/') ? ppm : '/' + ppm)); } catch {} }
+// A Linden game in the browser build does not loop: it shows a frame and yields, and the page resumes it once per
+// animation frame (web/linden.html).  So here, as there: LINDEN_FRAMES=n resumes it n - 1 more times, timing each,
+// and LINDEN_PPM gets the last frame read from the framebuffer -- the pixels the page would draw.
+const frames = +(process.env.LINDEN_FRAMES || 0), ppm = process.env.LINDEN_PPM;
+if (frames > 0 && lin._linden_w && lin._linden_w()) {
+  let ms = 0, n = 0;
+  for (let f = 1; f < frames; f++) {
+    lin._linden_input(0, 0, 0, 0);
+    const t0 = performance.now(), alive = lin._lin_resume(); ms += performance.now() - t0; n++;
+    if (!alive) break;
+  }
+  if (n) process.stderr.write(`run.mjs: ${(ms / n).toFixed(1)} ms of Lin per frame over ${n} frames (${engine})\n`);
+  if (ppm) {
+    const w = lin._linden_w(), h = lin._linden_h(), px = new Uint32Array(lin.wasmMemory.buffer, lin._linden_fb(), w * h);
+    const out = Buffer.alloc(w * h * 3);
+    for (let i = 0; i < w * h; i++) { out[3 * i] = px[i] >> 16 & 255; out[3 * i + 1] = px[i] >> 8 & 255; out[3 * i + 2] = px[i] & 255; }
+    writeFileSync(ppm, Buffer.concat([Buffer.from(`P6\n${w} ${h}\n255\n`), out]));
+  }
+} else if (ppm && !ppm.includes('%')) { try { writeFileSync(ppm, lin.FS.readFile(ppm.startsWith('/') ? ppm : '/' + ppm)); } catch {} }
 process.exit(code || 0);

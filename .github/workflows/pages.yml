@@ -37,6 +37,11 @@ jobs:
         run: |
           printf '(add 1 2)\n' > /tmp/smoke.lin
           node web/run.mjs web/dist /tmp/smoke.lin | grep -q '=> 3'
+          LIN_WEB_MT=1 node web/run.mjs web/dist /tmp/smoke.lin | grep -q '=> 3'
+      - name: The threaded engine draws what the one-thread engine draws (node)
+        run: |
+          for mt in 0 1; do LIN_WEB_MT=$mt LINDEN_FRAMES=6 LINDEN_PPM=/tmp/three-$mt.ppm node web/run.mjs web/dist examples/linden/three.lin; done
+          cmp /tmp/three-0.ppm /tmp/three-1.ppm
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

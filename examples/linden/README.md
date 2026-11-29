@@ -86,6 +86,24 @@ frame of the game per animation frame, with the keyboard, a gamepad, on-screen
 touch buttons (on touch screens) and the mouse as input. Sound starts with the
 Start button, since browsers only play it after a click.
 
+The build makes two engines: `lin.js`, on one thread, and `lin-mt.js`, which
+splits a compiled loop such as `three.lin`'s per-pixel shader across Web Workers.
+Threads need a page that is cross-origin isolated. A server that sends the
+`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers gives
+that. On a host that cannot, such as GitHub Pages, `web/coi.js` registers a
+service worker that adds them and reloads the page once. The page picks
+`lin-mt.js` when it is isolated and `lin.js` when it is not, and both draw the
+same pixels. In Chromium on a 4-core machine, `three.lin` takes 12 ms of Lin a
+frame on one thread and 5 to 6 ms on four.
+
+To run a game under Node, frame by frame, the way the page does:
+
+```bash
+LIN_WEB_MT=1 LINDEN_FRAMES=6 LINDEN_PPM=frame.ppm node web/run.mjs web/dist examples/linden/three.lin
+```
+
+`LIN_WEB_MT=1` picks the threaded engine, and `LINDEN_PPM` gets the last frame.
+
 ## A frame
 
 A frame is a list of drawing commands, and every command takes the rest of the
