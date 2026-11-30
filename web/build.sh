@@ -86,4 +86,9 @@ link lin-mt -pthread -sENVIRONMENT=web,worker,node -sPTHREAD_POOL_SIZE=navigator
 # The programs themselves, for a page to run (web/linden.html lists games.txt)
 mkdir -p "$OUT/games"; : > "$OUT/games.txt"
 for p in ${PROGS[@]+"${PROGS[@]}"}; do cp "$p" "$OUT/games/$(basename "$p")"; basename "$p" >> "$OUT/games.txt"; done
+# THE BUILD'S VERSION, which the pages put on every URL of the engine.  A browser keeps each file of a deploy for a
+# while (GitHub Pages: ten minutes), so after a new deploy it could hold the old lin.js with the new lin.wasm -- whose
+# imports the old glue does not define (seen: "import object field 'invoke_ij' is not a Function").  The pages fetch
+# this file uncached and load ./dist/<file>?v=<version>, which no cache has seen with another build.
+cat "$OUT"/lin.js "$OUT"/lin.wasm "$OUT"/lin.data "$OUT"/lin-mt.js "$OUT"/lin-mt.wasm "$OUT"/games.txt | cksum | cut -d' ' -f1 > "$OUT/version.txt"
 echo "web/build.sh: wrote $OUT/lin.js, lin.wasm, lin.data, and lin-mt.* (threads)"

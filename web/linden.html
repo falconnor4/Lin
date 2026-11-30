@@ -53,7 +53,10 @@
 // Threads when the page is cross-origin isolated (coi.js arranges that on a host that sends no headers), else one:
 // the same engine, the same pictures (web/build.sh, THREADS).
 const MT = self.crossOriginIsolated === true && typeof SharedArrayBuffer !== 'undefined';
-const { default: createLin } = await import(MT ? './dist/lin-mt.js' : './dist/lin.js');
+// (the build's version on every engine URL: never one file of one deploy with another of the next -- web/build.sh)
+const V = await fetch('./dist/version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : '').then((t) => t.trim(), () => '');
+const at = (p) => './dist/' + p + (V ? '?v=' + V : '');
+const { default: createLin } = await import(at(MT ? 'lin-mt.js' : 'lin.js'));
 // (the module's memory, read where it is now: memory that grows is a new buffer, and with threads the old view
 // keeps the old length)
 const heap = () => lin.wasmMemory ? lin.wasmMemory.buffer : lin.HEAPU8.buffer;
@@ -101,7 +104,7 @@ const cv = $('screen'), cx = cv.getContext('2d');
 cv.addEventListener('pointermove', (e) => { const r = cv.getBoundingClientRect(); mouse[0] = (e.clientX - r.left) * cv.width / r.width | 0; mouse[1] = (e.clientY - r.top) * cv.height / r.height | 0; });
 cv.addEventListener('pointerdown', () => { mouse[2] = 1; }); cv.addEventListener('pointerup', () => { mouse[2] = 0; });
 
-const games = (await (await fetch('./dist/games.txt')).text()).split('\n').filter(Boolean);
+const games = (await (await fetch(at('games.txt'))).text()).split('\n').filter(Boolean);
 for (const g of games) $('game').add(new Option(g.replace(/\.lin$/, ''), g));
 if (!games.length) $('status').textContent = 'no game built: run web/build.sh examples/linden/leaves.lin';
 else { $('start').disabled = false; $('status').textContent = 'ready'; }
@@ -119,8 +122,8 @@ async function start() {
   cancelAnimationFrame(raf); $('err').textContent = '';
   try { if (!audio) audio = new AudioContext(); if (audio.state === 'suspended') audio.resume(); audioAt = 0; } catch { audio = null; } $('start').disabled = true; $('status').textContent = 'starting…';
   try {
-    const src = await (await fetch('./dist/games/' + $('game').value)).text();
-    lin = await createLin({ locateFile: (p) => './dist/' + p, print: () => {}, printErr: (s) => { $('err').textContent += s + '\n'; } });
+    const src = await (await fetch(at('games/' + $('game').value))).text();
+    lin = await createLin({ locateFile: at, mainScriptUrlOrBlob: at(MT ? 'lin-mt.js' : 'lin.js'), print: () => {}, printErr: (s) => { $('err').textContent += s + '\n'; } });
     try { lin.FS.mkdir('/examples'); } catch {} try { lin.FS.mkdir('/examples/linden'); } catch {}
     lin.FS.writeFile('/examples/linden/game.lin', src); lin.FS.chdir('/');
     try { lin.callMain(['examples/linden/game.lin']); } catch (e) { if (!(e && e.name === 'ExitStatus')) throw e; }

@@ -37,7 +37,10 @@
   <pre id="out" aria-live="polite"></pre>
 </main>
 <script type="module">
-import createLin from './dist/lin.js';
+// (the build's version on every engine URL: never one file of one deploy with another of the next -- web/build.sh)
+const V = await fetch('./dist/version.txt', { cache: 'no-store' }).then((r) => r.ok ? r.text() : '').then((t) => t.trim(), () => '');
+const at = (p) => './dist/' + p + (V ? '?v=' + V : '');
+const { default: createLin } = await import(at('lin.js'));
 const examples = {
   'Numbers and lists': '(load "std/std.lin")\n(add 1 2)\n(mul 3000000000 3)\n(ssum (srange 0 100))\n(fadd 1.5 2.25)\n',
   'Recursion': '(load "std/std.lin")\n(define fib (\\n (if (lt n 2) n (add (fib (sub n 1)) (fib (sub n 2))))))\n(fib 20)\n',
@@ -54,7 +57,7 @@ async function run() {
   const add = (s, cls) => { const span = document.createElement('span'); if (cls) span.className = cls; span.textContent = s + '\n'; $('out').append(span); };
   try {
     // a fresh module per run: a program starts from a clean engine
-    const lin = await createLin({ locateFile: (p) => './dist/' + p, print: (s) => add(s), printErr: (s) => add(s, 'err') });
+    const lin = await createLin({ locateFile: at, print: (s) => add(s), printErr: (s) => add(s, 'err') });
     lin.FS.writeFile('/main.lin', $('src').value);
     const t0 = performance.now();
     try { lin.callMain(['main.lin']); } catch (e) { if (!(e && e.name === 'ExitStatus')) add(String(e), 'err'); }
