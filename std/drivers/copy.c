@@ -10,8 +10,8 @@
    beta; the rest were copies.
 
    This driver claims the pair a fan makes with a lambda.  When the lambda heads a finished value, it builds the
-   rule's result at once: the original becomes copy 1, under the level the rule gives copy 1
-   (net_commute_scope), a fresh copy under copy 2's level goes to the fan's second port, and the fan is dropped.
+   rule's result at once: two new copies, each under the level the rule gives it (net_commute_scope), one on
+   each of the fan's other ports, and the fan and the value retired.
    Anything else -- an open value, a fan inside it, a redex inside it, or one past the walk bound below -- goes to
    the core's own rule, as if no driver were loaded.  So nothing changes but how many steps it takes: what is
    copied is a normal form, which holds no work for sharing to save.
@@ -100,25 +100,29 @@ static int copy_reduce(Net *n, Port *rx, int nred, int64_t limit, int *changed) 
       if (net_interact(n, p1, p2)) { (*changed)++; n->steps++; }
       continue;
     }
-    Scope sd = n->scope[dup], s1 = net_commute_scope(n, 1, sd), s2 = net_commute_scope(n, 2, sd);
-    /* nodes[] and copy_of[] are this driver's statics: net_alloc may recycle, never re-enter it */
-    int *vs = malloc((size_t)cnt * sizeof *vs);
+    Scope sd = n->scope[dup], s[3] = {0, net_commute_scope(n, 1, sd), net_commute_scope(n, 2, sd)};
+    /* nodes[] and copy_of[] are this driver's statics: net_alloc may recycle, never re-enter it.  Both copies are
+       new nodes and every original is retired, as the core's fans leave it: a demand root on an original (one
+       on the pair itself, say) then goes with it, where a reused node would carry it onto copy 1. */
+    int *vs = malloc((size_t)cnt * 2 * sizeof *vs), *cp = vs + cnt;
     memcpy(vs, nodes, (size_t)cnt * sizeof *vs);
-    for (int k = 0; k < cnt; k++) copy_of[vs[k]] = net_alloc(n, n->tag[vs[k]], s2).node;
-    grow(n->nn);
-    for (int k = 0; k < cnt; k++) {                           /* copy 2: the same wiring among the copies */
-      int v = vs[k];
-      for (int p = 0; p < nports(n->tag[v]); p++) {
-        if (v == lam && p == 0) continue;
-        Port w = n->wire[v * 3 + p];
-        if (w.node < v || (w.node == v && w.port < p)) continue;   /* each wire once */
-        net_link(n, (Port){copy_of[v], p}, (Port){copy_of[w.node], w.port}, 0);
+    for (int g = 1; g <= 2; g++) {
+      for (int k = 0; k < cnt; k++) cp[k] = net_alloc(n, n->tag[vs[k]], s[g]).node;
+      grow(n->nn);
+      for (int k = 0; k < cnt; k++) copy_of[vs[k]] = cp[k];
+      for (int k = 0; k < cnt; k++) {                         /* the same wiring among the copies */
+        int v = vs[k];
+        for (int p = 0; p < nports(n->tag[v]); p++) {
+          if (v == lam && p == 0) continue;
+          Port w = n->wire[v * 3 + p];
+          if (w.node < v || (w.node == v && w.port < p)) continue;   /* each wire once */
+          net_link(n, (Port){copy_of[v], p}, (Port){copy_of[w.node], w.port}, 0);
+        }
       }
-      n->scope[v] = s1;                                       /* copy 1: the value itself */
+      net_link(n, (Port){copy_of[lam], 0}, g == 1 ? t1 : t2, 1);
     }
-    net_link(n, (Port){lam, 0}, t1, 1);
-    net_link(n, (Port){copy_of[lam], 0}, t2, 1);
-    net_drop(n, dup);                                         /* its ports lead elsewhere now: it erases nothing */
+    net_retire_pair(n, lam, dup);
+    for (int k = 1; k < cnt; k++) net_retire_pair(n, vs[k], vs[k]);   /* (vs[0] is the lambda) */
     free(vs);
     copied++; done++; (*changed)++; n->steps++;
   }

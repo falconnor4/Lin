@@ -223,6 +223,10 @@ else
 fi
 rm -f "$LA_LOG"
 
+# Tier 2.7985: a finished value copied in one step -- counting down costs the same at any counter size (test/net_copy.sh).
+NC_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_copy.sh 2>&1)
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/net_copy.sh ($NC_OUT)"
+else fail=$((fail+1)); echo "FAIL test/net_copy.sh"; echo "$NC_OUT"; fi
 # Tier 2.799: an accumulator-built list read back in linear time on the net (test/net_accum.sh).
 NA_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_accum.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/net_accum.sh ($NA_OUT)"

@@ -1622,7 +1622,7 @@ static int64_t net_reduce_body(Net *n, int64_t limit) {
          nested inside it that might have rewritten the spine above.  (Not after a driver: a split re-aims the
          result's consumer, and resuming above it was measured wrong.) */
       if (cnt != 2 || base_cnt != 2 || wtotal != 1 || n->nheld || nested_reduce) res_net = NULL;
-      if (lin_wstats) { wv_waves++; wv_fired += base_cnt / 2; if (real_base > wv_max) wv_max = real_base; if (wtotal > wv_width) wv_width = wtotal; }
+      if (lin_wstats) { wv_waves++; wv_fired += base_cnt / 2 + (wtotal - real_base); if (real_base > wv_max) wv_max = real_base; if (wtotal > wv_width) wv_width = wtotal; }
       /* The snapshot and slices are consumed; their slots become reusable only now. */
       if (!nested_reduce) net_flush_free(n);
       if (changed == before) break;
