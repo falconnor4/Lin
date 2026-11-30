@@ -356,7 +356,12 @@ static int op_eval(Net *n, int lam, int app, Val *v) {
   Val *fargs = calloc((size_t)slots, sizeof *fargs);
   int64_t *c = calloc((size_t)slots, sizeof *c);
   if (!fargs || !c) { free(fargs); free(c); lin_fan_unchoose_all(); return EV_WAIT; }
+  /* READ, DO NOT SPECULATE (src/io.c, WHEN COPY 1 IS NOT A GUESS): the operands are read from this redex's level, and
+     a read that reaches a fan whose copies differ stops short -- the split below then gives each copy its own redex. */
+  int sv_at = lin_read_at, sv_crossed = lin_read_crossed;
+  lin_read_at = (int)n->scope[app]; lin_read_crossed = 0;
   int argc = net_spine_args(n, argp, DOMS_NUM, 1, fargs, slots);
+  lin_read_at = sv_at; lin_read_crossed = sv_crossed;
   lin_fan_unchoose_all();
   /* An operand behind a fan's PRINCIPAL (one not chosen) is superposed: one value per copy -- split. */
   if (lin_fan_undecided >= 0 && (shared || argc < slots) && !chain_has(n, &app_chain[app], lin_fan_undecided)) {

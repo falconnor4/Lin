@@ -497,6 +497,11 @@ extern int64_t lin_fan_ambiguous;
 extern int lin_fan_undecided;            /* the first un-chosen fan whose principal a crossing walk reached (-1: none) */
 void lin_fan_choose(int node, int port);  /* read the superposition at `node` as its copy `port` (1 or 2) */
 void lin_fan_unchoose_all(void);
+/* A READ THAT MUST NOT SPECULATE (src/io.c, CHOOSING A COPY).  `lin_read_at` is the level of the redex whose operands
+   are being read (-1: no such read).  A crossing walk that reaches the principal of a fan nobody chose, from a fan
+   whose sharing point does not enclose that level, sets `lin_read_crossed`, and the read forces nothing from then on:
+   the value there is one per copy, and copy 1 may be a copy no one needs -- whose computation need not end. */
+extern int lin_read_at, lin_read_crossed;
 Port net_dup_hop(Net *n, Port p);                       /* deref it the way an arriving port implies */
 int  net_ffi_fn(Net *n, Port p, char *fn, int fnmax);   /* fn name of a _ffi closure */
 int  net_ffi_header(Net *n, Port lam, Port *fnp, Port *argp); /* dig \_ffi.\_ret.((_ffi fn) args) */

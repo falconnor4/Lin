@@ -209,8 +209,13 @@ rm -f "$LA_LOG"
 
 # Tier 2.799: an accumulator-built list read back in linear time on the net (test/net_accum.sh).
 NA_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_accum.sh 2>&1)
-if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/net_accum.sh ($NA_OUT)"
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/net_accum.sh ($NA_OUT)"
 else fail=$((fail+1)); echo "FAIL test/net_accum.sh"; echo "$NA_OUT"; fi
+
+# Tier 2.7995: a fold reads only the copy it is given, so a branch nobody needs is never run (test/net_speculate.sh).
+NS_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_speculate.sh 2>&1)
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/net_speculate.sh ($NS_OUT)"
+else fail=$((fail+1)); echo "FAIL test/net_speculate.sh"; echo "$NS_OUT"; fi
 
 # Tier 2.795: effects that loop, their state read into compiled units each turn (test/io_loop.sh).
 # ----------------------------------------------------------------------------
