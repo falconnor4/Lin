@@ -75,6 +75,7 @@ int64_t lin_fan_ambiguous;
    chosen fan's principal takes that port, and that is not ambiguous; arriving at any other fan's principal
    it takes copy 1 as always, counts the choice, and names the first such fan in `lin_fan_undecided`. */
 int lin_fan_undecided = -1;
+int lin_read_at = -1, lin_read_crossed;
 static int *fch_node, *fch_port, fch_n, fch_cap;
 void lin_fan_choose(int node, int port) {
   if (fch_n >= fch_cap) { fch_cap = fch_cap ? fch_cap * 2 : 16; fch_node = realloc(fch_node, (size_t)fch_cap * sizeof *fch_node);
@@ -82,11 +83,32 @@ void lin_fan_choose(int node, int port) {
   fch_node[fch_n] = node; fch_port[fch_n] = port; fch_n++;
 }
 void lin_fan_unchoose_all(void) { fch_n = 0; }
+/* WHEN COPY 1 IS NOT A GUESS.  A fan's label is its sharing point.  One that ENCLOSES the reader's position shares
+   a value bound around it -- a variable used more than once -- and every copy of it is that one value, so copy 1
+   reads as well as copy 2.  So does a fresh label's fan (net_fresh_label): one act of copying one value.  Any other
+   fan arrived at from its principal joins copies that differ -- the instances of a function body that recursion or
+   a shared closure made -- and which one the reader stands for is not known here.  Measured: tri, choosing its next
+   step with `if`, run three times through one closure.  The `add` of the results read the first through a fan of
+   the closure's body, took copy 1 and forced it: that copy was the recursive call of a call that had already
+   stopped at n = 0, and its `sub n 1` went to -1, -2, ... for good, its label two branches off the reader's path.
+   A label ONE branch off -- a child of a level on the path, on the other side of that application -- is the
+   sharing point at the root of what the application passes across: the reader receives that whole, and reads it
+   as well through either copy.  Measured: wisps.lin's floats cross only such fans (about 20 reads a frame, the
+   same picture as the compiled turn's); stopping them sent its turn to an uncompilable split, 5 s -> no frame in
+   10 min.  A Linden scene (three.lin) crosses only enclosing fans, many thousands of times a frame. */
+static int fan_encloses(const Net *n, int fan, int at) {
+  int l = (int)n->scope[fan];
+  if (!l || (!n->lv_parent[l] && n->lv_bit[l] == 3)) return 1;   /* the root's sharing point, or a fresh label */
+  int lp = n->lv_parent[l];                                       /* (one branch off: what an application passes) */
+  for (int a = at; a > 0; a = n->lv_parent[a]) if (a == l || a == lp) return 1;
+  return 0;
+}
 static inline Port fstep(Net *n, Port q, int cross) {
   if (!cross || q.port != 0) return wr(n, (Port){q.node, 0});
   for (int i = fch_n - 1; i >= 0; i--) if (fch_node[i] == q.node) return wr(n, (Port){q.node, fch_port[i]});
   lin_fan_ambiguous++;
   if (lin_fan_undecided < 0) lin_fan_undecided = q.node;
+  if (lin_read_at >= 0 && !fan_encloses(n, q.node, lin_read_at)) lin_read_crossed = 1;
   return wr(n, (Port){q.node, 1});
 }
 #define FSTEP(q) fstep(n, (q), cross)
@@ -126,7 +148,10 @@ Port net_force_val(Net *n, Port p) {
   for (int i = 0; i < n->nn; i++) {   /* a walk of DISTINCT nodes: the net's own count is the only bound, and the p==v check closes a cycle */
     if (p.node < 0 || p.node >= n->nn) return p;
     Port s = wr(n, p);
-    if (!n->dead[p.node]) net_force(n, p);
+    if (lin_read_crossed) return p;                  /* (past a fan whose copies differ: see lin_read_at) */
+    if (!n->dead[p.node]) {                         /* (the reduction it runs reads for itself, under no read's rule) */
+      int at = lin_read_at; lin_read_at = -1; net_force(n, p); lin_read_at = at;
+    }
     if (!n->dead[p.node]) return p;
     if (s.node < 0 || s.node >= n->nn || n->dead[s.node]) return p;
     Port v = wr(n, s);
@@ -726,14 +751,14 @@ static int dec_arg(Net *n, Port p, int dom, Val *v) {
      is the readback provider's, and its own shape test is pure, so a slot that already IS a value
      pays only a walk of two wires. */
   int64_t amb = lin_fan_ambiguous;                      /* the closure test below is a SHAPE probe: its fan choices read no value */
-  int und = lin_fan_undecided;
-  if (net_read_value(n, p, DT_FFI, v) && v->kind) { lin_fan_ambiguous = amb; lin_fan_undecided = und; return 1; }   /* (the call's own value: dispatched once) */
+  int und = lin_fan_undecided, crossed = lin_read_crossed;
+  if (net_read_value(n, p, DT_FFI, v) && v->kind) { lin_fan_ambiguous = amb; lin_fan_undecided = und; lin_read_crossed = crossed; return 1; }   /* (the call's own value: dispatched once) */
   {
     char fnb[2];                                     /* a sink: only the name's PRESENCE is tested, and any buffer over one byte reports one */
     Port q = net_dhop(n, p);
     if (q.port == 0 && net_ffi_fn(n, q, fnb, sizeof fnb)) return 0;
   }
-  lin_fan_ambiguous = amb; lin_fan_undecided = und;
+  lin_fan_ambiguous = amb; lin_fan_undecided = und; lin_read_crossed = crossed;
   switch (dom) {
   case DT_NUM: {
     int64_t x;

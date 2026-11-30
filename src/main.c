@@ -628,7 +628,6 @@ static Term *lb_lift(Term *t, Term ***slot, Term **scan, int nb, const LbNames *
   free(fv); free(both.v);
   return t;
 }
-static int lb_if;
 static void lb_walk(Term **tp) {
   for (;;) {
     Term *t = *tp;
@@ -639,10 +638,10 @@ static void lb_walk(Term **tp) {
     }
     if (t->type == TLAM && lb_binds(t)) { lb_push(&lb_scope, t->name); lb_walk(&t->l); lb_scope.n--; tp = &t->r; continue; }
     if (t->type == TLET && lb_binds(t)) { lb_walk(&t->l); lb_push(&lb_scope, t->name); lb_walk(&t->r); lb_scope.n--; return; }
-    /* (an `if`'s branches, made functions, are left for now: a recursive function whose `if` picks one of two
-       lambdas, called through a function `smap` shares, never finishes on the net -- written by hand too, with or
-       without the rewrite, so the fault is the core's.  LIN_LIFT_IF=1 lifts them as well.) */
-    if (lb_if && t->type == TAPP && t->name && !strcmp(t->name, "if") && t->l && t->l->type == TAPP) {
+    /* (an `if`'s two branches, made functions the same way.  One shape of program never returned once this was on:
+       a recursive function whose `if` picks one of two lambdas, run through a closure shared three ways -- written by
+       hand too, so the fault was the core's: src/io.c, WHEN COPY 1 IS NOT A GUESS.) */
+    if (t->type == TAPP && t->name && !strcmp(t->name, "if") && t->l && t->l->type == TAPP) {
       Term **slot[2] = { &t->l->r, &t->r }, *scan[2] = { t->l->r, t->r };
       *tp = lb_lift(t, slot, scan, 2, NULL);
       lb_walk(&t->l->l); lb_walk(&t->l->r); lb_walk(&t->r);
@@ -688,7 +687,7 @@ Term *expand_defs(Term *t) {
   free(gm);
   gm = sgm; ngm = sn; cgm = sc; gm_on = son;
   if (!getenv("LIN_NO_SHRINK")) { occ_walk(res); res = shrink(res); }  /* (see shrink, occ_walk) */
-  if (!getenv("LIN_NO_LIFT")) { lb_if = getenv("LIN_LIFT_IF") != NULL; lb_walk(&res); lb_scope.n = lb_inner.n = 0; }   /* (see A BRANCH TAKES ...) */
+  if (!getenv("LIN_NO_LIFT")) { lb_walk(&res); lb_scope.n = lb_inner.n = 0; }   /* (see A BRANCH TAKES ...) */
   return res;
 }
 
