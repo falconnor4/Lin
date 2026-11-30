@@ -227,6 +227,11 @@ rm -f "$LA_LOG"
 NC_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_copy.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/net_copy.sh ($NC_OUT)"
 else fail=$((fail+1)); echo "FAIL test/net_copy.sh"; echo "$NC_OUT"; fi
+# Tier 2.7986: a value copied whole gives each copy's inner fans labels of their own -- a closure applied to its own
+# copy reads its own variable (test/net_copy_labels.sh: 2 programs, net and compiled).
+NCL_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_copy_labels.sh 2>&1)
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/net_copy_labels.sh ($NCL_OUT)"
+else fail=$((fail+1)); echo "FAIL test/net_copy_labels.sh"; echo "$NCL_OUT"; fi
 # Tier 2.799: an accumulator-built list read back in linear time on the net (test/net_accum.sh).
 NA_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_accum.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/net_accum.sh ($NA_OUT)"

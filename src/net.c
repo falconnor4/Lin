@@ -52,6 +52,8 @@ static void lv_ensure(Net *n, int need) {
   n->lv_parent = realloc(n->lv_parent, (size_t)nc * sizeof(int));
   n->lv_depth = realloc(n->lv_depth, (size_t)nc * sizeof(int));
   n->lv_bit = realloc(n->lv_bit, (size_t)nc);
+  n->lv_ndup = realloc(n->lv_ndup, (size_t)nc * sizeof(int));
+  memset(n->lv_ndup + n->lvcap, 0, (size_t)(nc - n->lvcap) * sizeof(int));
   n->lvcap = nc;
 }
 /* the table must stay at most half full, or the probe below never finds an empty slot */
@@ -153,6 +155,9 @@ void net_level_set(Net *n, int nlv, const int *parent, const unsigned char *bit)
     n->lv_depth[l] = n->lv_parent[l] ? n->lv_depth[n->lv_parent[l]] + 1 : 1;
   }
   lv_rehash(n, lv_hcap_for(nlv));
+  memset(n->lv_ndup, 0, (size_t)n->lvcap * sizeof(int));   /* the nodes are in place: count their fans again */
+  for (int i = 1; i < n->nn; i++)
+    if (!n->dead[i] && n->tag[i] == DUP && (int)n->scope[i] < n->lvcap) n->lv_ndup[n->scope[i]]++;
   fx_rebuild(n);                        /* the nodes are in place (a load, a copy): their fresh fans, found again */
 }
 
@@ -164,7 +169,7 @@ void net_init(Net *n, int cap) {
   n->scope = malloc(cap * sizeof(Scope));
   n->act = NULL; n->atop = 0; n->actcap = 0; n->dead = calloc(cap, 1);
   n->act_of = malloc((size_t)cap * sizeof(int)); memset(n->act_of, 0xff, (size_t)cap * sizeof(int)); n->dem_out = NULL; n->dem_cnt = n->dem_cap = 0;
-  n->lv_parent = NULL; n->lv_depth = NULL; n->lv_bit = NULL; n->lv_hash = NULL;
+  n->lv_parent = NULL; n->lv_depth = NULL; n->lv_bit = NULL; n->lv_hash = NULL; n->lv_ndup = NULL;
   n->nlv = 0; n->lvcap = 0; n->lv_hcap = 0;
   lv_ensure(n, 1);                      /* the root level always exists */
   n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0;
@@ -193,7 +198,7 @@ void net_free(Net *n) {
       dslot[i]->state_free(n, n->drv[i]);
   memset(n->drv, 0, sizeof n->drv);
   free(n->tag); free(n->wire); free(n->scope); free(n->act); free(n->dead); free(n->dem); free(n->vport); free(n->rootn); free(n->act_of); free(n->dem_out);
-  free(n->lv_parent); free(n->lv_depth); free(n->lv_bit); free(n->lv_hash);
+  free(n->lv_parent); free(n->lv_depth); free(n->lv_bit); free(n->lv_hash); free(n->lv_ndup);
   free(n->root); free(n->era); free(n->pend);
   fx_free(n);
 }
@@ -264,6 +269,7 @@ Port net_alloc(Net *n, int tag, Scope sc) {
     abort();
   }
   n->tag[id] = tag; n->dead[id] = 0; n->scope[id] = sc;
+  if (tag == DUP && (int)sc < n->lvcap) __atomic_fetch_add(&n->lv_ndup[sc], 1, __ATOMIC_RELAXED);   /* (no interning in a wave: lvcap holds) */
   if (tag == DUP && sc && lv_is_fresh(n, sc)) fx_alloc_note(n, id);
   for (int i = 0; i < 3; i++) n->wire[id * 3 + i] = NONE;
   return (Port){id, 0};
@@ -349,6 +355,7 @@ static void fx_alloc_note(Net *n, int id) { if (in_parallel) ib_push(&t_fx[my_ti
 /* Put `v` on the pending list.  Serial only.  `dead == 2` means "already on a list". */
 static void node_free(Net *n, int v) {
   if (v <= 0 || v >= n->nn || n->dead[v] == 2) return;
+  if (n->tag[v] == DUP && (int)n->scope[v] < n->lvcap) n->lv_ndup[n->scope[v]]--;
   if (n->tag[v] == DUP && n->fx) fx_dirty_fan(n, v);
   act_drop(n, v);
   /* its demand roots go (in order): searched from the top, where a force's root is, and only as far as the
@@ -376,7 +383,9 @@ static inline int mutual(const Net *n, Port q, Port from) {
 static void era_attach(Net *n, Port q, Port from, int reuse) {
   if (!mutual(n, q, from)) { if (reuse > 0) node_free(n, reuse); return; }
   int e;
-  if (reuse > 0) { e = reuse; act_drop(n, e); n->tag[e] = ERA; n->dead[e] = 0;
+  if (reuse > 0) { e = reuse; act_drop(n, e);
+                   if (n->tag[e] == DUP && (int)n->scope[e] < n->lvcap) n->lv_ndup[n->scope[e]]--;
+                   n->tag[e] = ERA; n->dead[e] = 0;
                    n->wire[e * 3 + 1] = n->wire[e * 3 + 2] = NONE; }
   else e = net_alloc(n, ERA, scope_nil()).node;
   net_link(n, (Port){e, 0}, q, 1);
@@ -1658,7 +1667,7 @@ Net *net_copy(const Net *n) {
   c->dem = calloc(c->cap, sizeof(unsigned int)); c->dem_stamp = 0;
   c->vport = calloc(c->cap, 1); c->rootn = calloc(c->cap, 1);
   c->nlv = 0; c->lvcap = 0; c->lv_hcap = 0; c->lv_hash = NULL;
-  c->lv_parent = NULL; c->lv_depth = NULL; c->lv_bit = NULL;
+  c->lv_parent = NULL; c->lv_depth = NULL; c->lv_bit = NULL; c->lv_ndup = NULL;
   net_level_set(c, n->nlv, n->lv_parent + 1, n->lv_bit + 1);   /* rebuild the trie: parents precede children, ids reload directly */
   c->act = NULL; c->actcap = c->atop = 0; c->steps = 0; c->dem_out = NULL; c->dem_cnt = c->dem_cap = 0; c->act_of = malloc((size_t)c->cap * sizeof(int)); memset(c->act_of, 0xff, (size_t)c->cap * sizeof(int));
   c->root = NULL; c->nroot = 0; c->rootcap = 0; c->free_head = -1; c->nfree = 0; c->pend_head = -1; c->pins = 0;

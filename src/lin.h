@@ -132,6 +132,11 @@ typedef struct {
   unsigned char *rootn;
   /* FRESH LABELS (net_fresh_label): the fans of each, and the labels to look at again.  Core-private. */
   struct LinFresh *fx;
+  /* lv_ndup[l]: live fans (DUP) labelled l, sized with the trie (lvcap).  Counted at net_alloc and node_free,
+     recounted at a load or copy (net_level_set).  It may OVERCOUNT (a fan turned eraser in place, one marked
+     dead and not yet freed), never undercount: a reader asking "are these all the l-fans?" errs towards no.
+     Appended last, so no earlier field moves. */
+  int *lv_ndup;
 } Net;
 
 /* wire of a port (drivers read the graph directly) */

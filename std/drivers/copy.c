@@ -12,14 +12,28 @@
    This driver claims the pair a fan makes with a lambda.  When the lambda heads a finished value, it builds the
    rule's result at once: two new copies, each under the level the rule gives it (net_commute_scope), one on
    each of the fan's other ports, and the fan and the value retired.
-   Anything else -- an open value, a fan inside it, a redex inside it, or one past the walk bound below -- goes to
-   the core's own rule, as if no driver were loaded.  So nothing changes but how many steps it takes: what is
-   copied is a normal form, which holds no work for sharing to save.
+   Anything else -- an open value, a redex inside it, or one past the walk bound below -- goes to the core's own
+   rule, as if no driver were loaded.  What is copied is a normal form, which holds no work for sharing to save.
 
-   FINISHED, precisely: walking from the lambda's own ports, every node is a LAM, an APP or an ERA; every wire
-   leads to another node of the value, except the lambda's principal, which is the fan's; and no two of them meet
-   principal to principal.  No DUP: a fan inside the value has a label of its own, and what it does when the copy
-   passes it depends on that label, so the core decides it. */
+   FINISHED, precisely: walking from the lambda's own ports, every node is a LAM, an APP, an ERA or a DUP; every
+   wire leads to another node of the value, except the lambda's principal, which is the fan's; and no two of them
+   meet principal to principal.
+
+   A FAN INSIDE THE VALUE (a variable the value uses twice: `\h (h (h false))`) is copied too, and each copy's fans
+   get labels of their OWN -- one fresh label per label of the value, per copy.  The core's rule keeps a fan's label
+   on both copies, and that is where it goes wrong: the two copies are two different duplications that now share a
+   label, and when one copy later meets the other (one applied to the other, `(w (w f))`) their fans annihilate as
+   if partners.  Measured: `(let ((w (\g (\x ((if x (\h true) (\h (h (h false)))) g))))) ((w (w (\y false))) false))`
+   printed a broken term where the answer is `false` (test/net_copy_labels.sh).
+   ONLY A LABEL THE VALUE HOLDS WHOLE is renamed: every live fan of that label in the net (n->lv_ndup) is one of the
+   value's.  Being closed is not enough.  A fan of the value can have its partner OUTSIDE, reached later through
+   what the value is applied to -- a fan the same duplication left on the other side when it crossed a lambda --
+   and renaming one side then parts two fans that had to annihilate.  Measured: renaming every label printed `_`
+   for test/tseitin.lin's second formula, where the answer is `false`.  A label the value does not hold whole keeps
+   its name on both copies, as the core's rule would.
+   Not a fan with a FRESH label (net_fresh_label): that label is one duplication the core retires as a whole, its
+   fans are tracked across the net, and a value holding one is left to the rule (measured wrong otherwise:
+   test/fuzz_net.py seed 7, a recursion's own fan inside a copied value). */
 #include "../../src/lin.h"
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +59,27 @@ static void grow(int nn) {
 
 static inline int nports(int tag) { return tag == ERA ? 1 : 3; }
 
+/* a label of the value -> its label in the copy being made: one fresh label each, the same for every fan of that
+   label in this copy (stamped per copy, so nothing is cleared) */
+static Scope *lab_new; static unsigned *lab_at; static int lab_cap; static unsigned lab_stamp;
+/* a label of the value -> how many of the value's fans carry it (stamped per copied value) */
+static int *own_n; static unsigned *own_at; static unsigned own_stamp;
+static void lab_grow(int l) {
+  if (l < lab_cap) return;
+  int c = l * 2 + 256;
+  lab_new = realloc(lab_new, (size_t)c * sizeof *lab_new); lab_at = realloc(lab_at, (size_t)c * sizeof *lab_at);
+  own_n = realloc(own_n, (size_t)c * sizeof *own_n); own_at = realloc(own_at, (size_t)c * sizeof *own_at);
+  memset(lab_at + lab_cap, 0, (size_t)(c - lab_cap) * sizeof *lab_at);
+  memset(own_at + lab_cap, 0, (size_t)(c - lab_cap) * sizeof *own_at);
+  lab_cap = c;
+}
+static Scope relabel(Net *n, Scope l) {
+  lab_grow((int)l);
+  if (own_at[l] != own_stamp || !n->lv_ndup || (int)l >= n->lvcap || own_n[l] != n->lv_ndup[l]) return l;   /* not held whole */
+  if (lab_at[l] != lab_stamp) { lab_at[l] = lab_stamp; lab_new[l] = net_fresh_label(n); }
+  return lab_new[l];
+}
+
 /* The value headed by `lam` (whose principal is the fan `dup`'s), into `nodes`; its size, or 0 when it is not a
    finished value or is larger than the bound. */
 static int value_nodes(Net *n, int lam, int dup) {
@@ -62,7 +97,8 @@ static int value_nodes(Net *n, int lam, int dup) {
       if (w.node == dup) return 0;                            /* the fan's own copies wired back into the value */
       if (p == 0 && w.port == 0) return 0;                    /* a redex: not finished */
       int wt = n->tag[w.node];
-      if (wt != LAM && wt != APP && wt != ERA) return 0;      /* a fan inside, or the root */
+      if (wt != LAM && wt != APP && wt != ERA && wt != DUP) return 0;   /* the root */
+      if (wt == DUP && !n->lv_parent[n->scope[w.node]] && n->lv_bit[n->scope[w.node]] == 3) return 0;   /* (fresh: see above) */
       if (wt == ERA && w.port != 0) return 0;
       if (seen[w.node] == (int)stamp) continue;
       if (cnt >= COPY_WALK_MAX) return 0;
@@ -106,8 +142,19 @@ static int copy_reduce(Net *n, Port *rx, int nred, int64_t limit, int *changed) 
        on the pair itself, say) then goes with it, where a reused node would carry it onto copy 1. */
     int *vs = malloc((size_t)cnt * 2 * sizeof *vs), *cp = vs + cnt;
     memcpy(vs, nodes, (size_t)cnt * sizeof *vs);
+    if (!++own_stamp) { own_stamp = 1; if (own_at) memset(own_at, 0, (size_t)lab_cap * sizeof *own_at); }
+    for (int k = 0; k < cnt; k++)                             /* the value's fans, by label, before any copy adds to the count */
+      if (n->tag[vs[k]] == DUP) {
+        Scope l = n->scope[vs[k]]; lab_grow((int)l);
+        if (own_at[l] != own_stamp) { own_at[l] = own_stamp; own_n[l] = 0; }
+        own_n[l]++;
+      }
     for (int g = 1; g <= 2; g++) {
-      for (int k = 0; k < cnt; k++) cp[k] = net_alloc(n, n->tag[vs[k]], s[g]).node;
+      if (!++lab_stamp) { lab_stamp = 1; if (lab_at) memset(lab_at, 0, (size_t)lab_cap * sizeof *lab_at); }
+      for (int k = 0; k < cnt; k++) {
+        int t = n->tag[vs[k]];
+        cp[k] = net_alloc(n, t, t == DUP ? relabel(n, n->scope[vs[k]]) : s[g]).node;
+      }
       grow(n->nn);
       for (int k = 0; k < cnt; k++) copy_of[vs[k]] = cp[k];
       for (int k = 0; k < cnt; k++) {                         /* the same wiring among the copies */
