@@ -5,7 +5,9 @@
 #   force cost the depth of the forces nested around it.  A lazy left fold nests forces as deep as its list,
 #   so its walk grew with the square of the list (a 1000-cell fold walked ~800 steps per interaction, a
 #   2000-cell one twice that).  This holds the walk per interaction fired (LIN_WAVE_STATS) under a bound
-#   the old code exceeded forty-fold.
+#   the old code exceeded eight-fold.  (The bound was 20 while copying a number took ~32 interactions a bit;
+#   std/drivers/copy.c copies a finished value in one, so the same walk is now spread over a sixth as many
+#   interactions -- measured 48 a pair -- and the bound is 100.)
 set -u
 LIN_BIN="${1:-./lin}"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
@@ -19,8 +21,8 @@ fired=$(printf '%s\n' "$out" | grep -o 'fired=[0-9]*' | cut -d= -f2)
 walked=$(printf '%s\n' "$out" | grep -o 'walked=[0-9]*' | cut -d= -f2)
 [ -n "$fired" ] && [ -n "$walked" ] && [ "$fired" -gt 0 ] || { echo "net_walk: no wave stats: $out"; exit 1; }
 per=$((walked / fired))
-if [ "$per" -ge 20 ]; then
+if [ "$per" -ge 100 ]; then
   echo "net_walk: a 1000-cell lazy fold walked $per steps per interaction ($walked for $fired): the demand walk is not starting from its force's root"
   exit 1
 fi
-echo "net_walk: OK (a 1000-cell lazy fold on the net walks $per steps per interaction fired, bound 20)"
+echo "net_walk: OK (a 1000-cell lazy fold on the net walks $per steps per interaction fired, bound 100)"

@@ -794,6 +794,10 @@ static int lvl_prefix2(Net *n, int gen, Scope a, Scope b) {
   }
   return lvl_prefix_rec(n, gen, (int)b);
 }
+/* The level a commutation gives copy `gen` (1 or 2) of a node a fan labelled `dup` passes: what a driver that
+   copies a whole value at once (std/drivers/copy.c) gives its copies, so they carry the labels the rule's own
+   copies would. */
+Scope net_commute_scope(Net *n, int gen, Scope dup) { return (Scope)lvl_prefix2(n, gen, 0, dup); }
 /* the four rules of the scope-gauge calculus; ERA is inert (era pairs are dropped) */
 static int lin_trace = -1; static int64_t dump_at = -2; static const char *dump_path;   /* LIN_TRACE; LIN_DUMP_AT_STEP x LIN_DUMP_NET dumps mid-reduction */
 
@@ -1618,7 +1622,7 @@ static int64_t net_reduce_body(Net *n, int64_t limit) {
          nested inside it that might have rewritten the spine above.  (Not after a driver: a split re-aims the
          result's consumer, and resuming above it was measured wrong.) */
       if (cnt != 2 || base_cnt != 2 || wtotal != 1 || n->nheld || nested_reduce) res_net = NULL;
-      if (lin_wstats) { wv_waves++; wv_fired += base_cnt / 2; if (real_base > wv_max) wv_max = real_base; if (wtotal > wv_width) wv_width = wtotal; }
+      if (lin_wstats) { wv_waves++; wv_fired += base_cnt / 2 + (wtotal - real_base); if (real_base > wv_max) wv_max = real_base; if (wtotal > wv_width) wv_width = wtotal; }
       /* The snapshot and slices are consumed; their slots become reusable only now. */
       if (!nested_reduce) net_flush_free(n);
       if (changed == before) break;

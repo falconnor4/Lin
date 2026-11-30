@@ -64,7 +64,7 @@ if [ ${#PROGS[@]} -gt 0 ]; then
   printf 'const LinFnUnit lin_fn_units[] = {\n%b  { 0, 0, 0, 0 }\n};\n' "$rows" >> "$UNITS"
   echo "web/build.sh: ${#UOBJS[@]} unit(s) compiled ahead"
 fi
-SRCS="src/*.c std/drivers/arith.c std/drivers/readback.c std/drivers/text.c std/drivers/simd.c std/drivers/fn.c examples/linden/linden.c web/plugins.c $UNITS"
+SRCS="src/*.c std/drivers/arith.c std/drivers/readback.c std/drivers/text.c std/drivers/simd.c std/drivers/fn.c std/drivers/copy.c examples/linden/linden.c web/plugins.c $UNITS"
 # A deep stack (the reducer and the parser recurse as deep as the program's data); memory that grows.
 link() {   # link <name> [flags...]: the engine as <out>/<name>.js
   local name=$1; shift

@@ -81,6 +81,7 @@ static int rp_aot(Net *n, void *st, const Term *t, const Scheme *sch,
     declared++;
   }
   free(taken);
+  fprintf(stderr, "[rootprobe] declared=%d\n", declared);
   return declared > 0;
 }
 LinDriver lin_rootprobe_driver = {
@@ -135,10 +136,14 @@ CMAX=$(echo "$CAR1" | cut -d'|' -f2); MAX=$(echo "$CTL1" | cut -d'|' -f2)
 # The work may FALL (a schedule that fires earlier can erase a subgraph before its redexes fire), and it may
 # rise only by what the probe itself asked for: it demands EVERY live redex of the build, including ones in a
 # branch the program never takes (the 64-bit arithmetic's untaken `if` arms: 69 pairs of 289K, measured).  So
-# the bound is 1% of the control's work -- a claim that adds more is a claim about work nobody asked for.
+# the bound is what the probe declared: one pair for each redex it demanded (it prints the count at build).  It was
+# 1% of the control's work, which held only while that work was 289K pairs; with a finished value copied in one
+# step (std/drivers/copy.c) the control fires ~1.7K, and the same few dozen untaken arms are 3% of it.  A claim
+# that adds more than it declared is a claim about work nobody asked for.
 CF=$(echo "$CAR1" | cut -d'|' -f3); CT=$(echo "$CTL1" | cut -d'|' -f3)
-[ "${CF:-0}" -le $(( ${CT:-0} + ${CT:-0} / 100 )) ] && ok \
-  || bad "the claim made the artifact do MORE work: fired $CF against the control's $CT"
+DECL=$(sed -n 's/.*\[rootprobe\] declared=\([0-9]*\).*/\1/p' "$TMPD/build1.log" | awk '{s += $1} END {print s + 0}')
+[ "${CF:-0}" -le $(( ${CT:-0} + DECL )) ] && ok \
+  || bad "the claim made the artifact do MORE work: fired $CF against the control's $CT, more than the $DECL redexes it declared"
 
 [ -f "$TMPD/pass.so" ] && bad "the producer was not deleted before the runs" || ok
 
