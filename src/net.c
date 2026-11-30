@@ -794,6 +794,10 @@ static int lvl_prefix2(Net *n, int gen, Scope a, Scope b) {
   }
   return lvl_prefix_rec(n, gen, (int)b);
 }
+/* The level a commutation gives copy `gen` (1 or 2) of a node a fan labelled `dup` passes: what a driver that
+   copies a whole value at once (std/drivers/copy.c) gives its copies, so they carry the labels the rule's own
+   copies would. */
+Scope net_commute_scope(Net *n, int gen, Scope dup) { return (Scope)lvl_prefix2(n, gen, 0, dup); }
 /* the four rules of the scope-gauge calculus; ERA is inert (era pairs are dropped) */
 static int lin_trace = -1; static int64_t dump_at = -2; static const char *dump_path;   /* LIN_TRACE; LIN_DUMP_AT_STEP x LIN_DUMP_NET dumps mid-reduction */
 

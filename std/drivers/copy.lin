@@ -1,0 +1,5 @@
+; lin standard library: a finished value copied in one step (std/drivers/copy.c).
+; A fan meeting a closed value with nothing left to reduce -- a number, a boolean, a string -- gives two copies
+; of it at once instead of one node at a time.  The same net the core's rule reaches, in fewer steps.
+(load "std/drivers/driver.lin")
+(add_driver "copy")
