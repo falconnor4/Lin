@@ -85,8 +85,7 @@ void lin_fan_choose(int node, int port) {
 void lin_fan_unchoose_all(void) { fch_n = 0; }
 /* WHEN COPY 1 IS NOT A GUESS.  A fan's label is its sharing point.  One that ENCLOSES the reader's position shares
    a value bound around it -- a variable used more than once -- and every copy of it is that one value, so copy 1
-   reads as well as copy 2.  So does a fresh label's fan (net_fresh_label): one act of copying one value.  Any other
-   fan arrived at from its principal joins copies that differ -- the instances of a function body that recursion or
+   reads as well as copy 2.  Any other fan arrived at from its principal joins copies that differ -- the instances of a function body that recursion or
    a shared closure made -- and which one the reader stands for is not known here.  Measured: tri, choosing its next
    step with `if`, run three times through one closure.  The `add` of the results read the first through a fan of
    the closure's body, took copy 1 and forced it: that copy was the recursive call of a call that had already
@@ -95,10 +94,15 @@ void lin_fan_unchoose_all(void) { fch_n = 0; }
    sharing point at the root of what the application passes across: the reader receives that whole, and reads it
    as well through either copy.  Measured: wisps.lin's floats cross only such fans (about 20 reads a frame, the
    same picture as the compiled turn's); stopping them sent its turn to an uncompilable split, 5 s -> no frame in
-   10 min.  A Linden scene (three.lin) crosses only enclosing fans, many thousands of times a frame. */
+   10 min.  A Linden scene (three.lin) crosses only enclosing fans, many thousands of times a frame.
+   A FRESH label (net_fresh_label) is not one of these: no path names it, and it is the label a declined recursive
+   call is copied under (fn.c, y_expand), so its fan-ins join this call's copy of the body with the next call's.
+   Measured (test/fuzz_net.py): r2 passing r1's result on as r1's counter, (r2 3 3), read r1's `eq n 0` through
+   such a fan-in, took the wrong call's copy and never stopped; it stops at the fan now, and answers 12. */
 static int fan_encloses(const Net *n, int fan, int at) {
   int l = (int)n->scope[fan];
-  if (!l || (!n->lv_parent[l] && n->lv_bit[l] == 3)) return 1;   /* the root's sharing point, or a fresh label */
+  if (!l) return 1;                                               /* the root's sharing point */
+  if (!n->lv_parent[l] && n->lv_bit[l] == 3) return 0;            /* a fresh label: one call's copy or the next's */
   int lp = n->lv_parent[l];                                       /* (one branch off: what an application passes) */
   for (int a = at; a > 0; a = n->lv_parent[a]) if (a == l || a == lp) return 1;
   return 0;
