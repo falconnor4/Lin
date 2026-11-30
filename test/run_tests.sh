@@ -135,6 +135,22 @@ fi
 rm -f "$FZ_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.71: the net gives the language's answers.
+#   test/fuzz_net.py generates typed random programs made of what sharing makes hard (closures used many times,
+#   `if` choosing between lambdas, closures built in an accumulator, recursion through a function argument) and
+#   requires the answers of a call-by-need evaluator written apart from the net, on the net alone and compiled,
+#   within a time bound.  Run on the engine before src/io.c's WHEN COPY 1 IS NOT A GUESS, it finds that hang in
+#   5 of 145 programs.  A seeded slice runs here; `python3 test/fuzz_net.py ./lin 500 <seed>` runs a long one.
+# ----------------------------------------------------------------------------
+FN_LOG=$(mktemp)
+if python3 test/fuzz_net.py "$LIN_BIN" 60 1 >"$FN_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 60)); echo "PASS test/fuzz_net.py ($(tail -1 "$FN_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fuzz_net.py"; cat "$FN_LOG"
+fi
+rm -f "$FN_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.75: Lévy optimality -- the engine's actual headline claim.
 #   A value-based test cannot see a re-reduced shared redex: the answer is still right, only the
 #   work is wrong.  test/optimality.py measures the work instead (see its docstring).
@@ -214,7 +230,7 @@ else fail=$((fail+1)); echo "FAIL test/net_accum.sh"; echo "$NA_OUT"; fi
 
 # Tier 2.7995: a fold reads only the copy it is given, so a branch nobody needs is never run (test/net_speculate.sh).
 NS_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_speculate.sh 2>&1)
-if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/net_speculate.sh ($NS_OUT)"
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/net_speculate.sh ($NS_OUT)"
 else fail=$((fail+1)); echo "FAIL test/net_speculate.sh"; echo "$NS_OUT"; fi
 
 # Tier 2.795: effects that loop, their state read into compiled units each turn (test/io_loop.sh).
