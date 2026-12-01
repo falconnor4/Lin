@@ -68,6 +68,7 @@ static Port ct_splice(Def *d, Scope sc) {
   Net *s = d->compiled;
   Scope lvl = fan_lvl();
   int n = s->nn, *map = malloc(sizeof(int) * (size_t)(n ? n : 1));
+  scope_rebase_begin();
   for (int i = 0; i < n; i++)   /* only LIVE nodes: a consumed one is reclaimed, never part of the value */
     map[i] = s->dead[i] ? -1 : net_alloc(N, s->tag[i], scope_rebase(N, s, lvl, s->scope[i])).node;
   Port val = s->wire[0]; int vn = val.node;

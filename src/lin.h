@@ -205,6 +205,7 @@ Scope scope_app(Net *n, Scope s, int bit);   /* one step deeper */
 Scope scope_meet(Net *n, Scope a, Scope b);   /* lowest common ancestor */
 /* place `s` (a level in `src`) under `lvl` in `n`: what a spliced clone's gauges need */
 Scope scope_rebase(Net *n, const Net *src, Scope lvl, Scope s);
+void scope_rebase_begin(void);   /* before each splice: its fresh labels are new ones, not an earlier splice's */
 int net_level_count(const Net *n);
 void net_level_set(Net *n, int nlv, const int *parent, const unsigned char *bit);
 

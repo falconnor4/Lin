@@ -130,6 +130,8 @@ static unsigned char *lv_path_reserve(int d) {
   return lv_path;
 }
 
+static Scope *mf; static int mfcap;               /* scope_rebase's fresh labels: source level -> level here */
+void scope_rebase_begin(void) { if (mf) memset(mf, 0, (size_t)mfcap * sizeof *mf); }
 Scope scope_rebase(Net *n, const Net *src, Scope lvl, Scope s) {
   /* A level id is local to its net's trie, so a clone's levels must always be re-interned into
      the target -- even when the clone sits at the root level.  (Bit-words could be copied
@@ -142,10 +144,11 @@ Scope scope_rebase(Net *n, const Net *src, Scope lvl, Scope s) {
   int l = (int)s, top = 0;
   for (int i = d - 1; i >= 0; i--) { p[i] = src->lv_bit[l]; top = l; l = src->lv_parent[l]; }
   if (src->lv_bit[top] >= 3) {   /* a fresh label, or one under a call's (an instance's): a new one here, one per source label */
-    /* one map per SPLICE (source, target, level): two splices of one definition are two duplications, and sharing
-       a fresh label between them would let one's fans annihilate the other's */
-    static const Net *mf_src, *mf_dst; static Scope mf_lvl, *mf; static int mfcap;
-    if (mf_src != src || mf_dst != n || mf_lvl != lvl) { mf_src = src; mf_dst = n; mf_lvl = lvl; if (mf) memset(mf, 0, (size_t)mfcap * sizeof *mf); }
+    /* one map per SPLICE (scope_rebase_begin): two splices of one definition are two duplications, and sharing a
+       fresh label between them would let one's fans annihilate the other's.  (Keyed by source, target and level it
+       was shared by every top-level splice of a definition -- all at level 0 -- and a label recycled between two
+       forms was then found again in the map: a level of the trie under its own descendant, and the walk up from
+       it never ended -- test/stream.lin under the native driver, after a form that failed.) */
 #define MF(t) ((t) >= mfcap ? (mf = realloc(mf, (size_t)((t) * 2 + 64) * sizeof *mf), memset(mf + mfcap, 0, (size_t)((t) * 2 + 64 - mfcap) * sizeof *mf), mfcap = (t) * 2 + 64) : 0, \
                mf[t] ? mf[t] : (mf[t] = call_new_level(n, src->lv_bit[t] == 4)))
     cur = (int)MF(top);
