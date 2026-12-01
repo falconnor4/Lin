@@ -5761,43 +5761,73 @@ static int y_copy(Net *n, int h) {
    call's side that the core relabels as that call's instance (net_call_label), so two calls' copies of one sharing
    never meet as partners -- but only for a label every live fan of which is v's: a fan whose partner is outside
    v (a constant v shares with the rest of the program) is crossed on one side only, and renaming that side would
-   part the pair.  Measured: test/bench_runtime.sh's artifact answered 0 for every N.  So v is walked: when it is
-   closed -- nothing reached but v's own nodes, no root, not the call -- each label whose fans it holds all of
-   (n->lv_ndup) is marked.  Once marked, a label stays the definition's: its fans only multiply by the copying.
-   v whose root is a fan is a definition already being copied (an earlier call's fan): it was walked then.
+   part the pair.  Measured: test/bench_runtime.sh's artifact answered 0 for every N.  So v is walked, and each
+   label whose fans it holds all of (n->lv_ndup) is marked.  Once marked, a label stays the definition's: its fans
+   only multiply by the copying.  v whose root is a fan is a definition already being copied (an earlier call's
+   fan): it was walked then.
+   WHERE THE WALK STOPS.  v's own nodes are closed but for the values it shares with the rest of the program: a
+   top-level definition it uses (`sub`, `bor`, a helper) that something outside v uses too reaches v through that
+   definition's fan, entered at a copy's port, its root outside.  Such a fan is the walk's edge, neither crossed
+   nor counted: a fan reached at a copy's port is held back until its root is v's too (the sharing of a variable v
+   binds, or of a value v computes), and those whose roots never are stay out.  Their labels are then short of whole
+   and unmarked, whatever else v holds.  Without the edge, the walk ran into the rest of the program whenever the
+   program used one of v's operators elsewhere (measured: (add (r1 2 g 0) 0) printed nothing where (r1 2 g 0)
+   printed 0; test/fuzz_net.py seed 29).  Reaching the root, the call or its combinator by any other way still
+   gives up: v has a variable bound outside it.
    THE WALK'S BOUND: v is walked at each call whose v is not behind a fan, so a call pays at most this many nodes
    for it; past it nothing is marked and the definition is copied as before, without instances. */
 #define Y_WALK_MAX 4096
-static int *yw_list, yw_cap; static unsigned *yw_seen; static int yw_seen_cap; static unsigned yw_stamp;
+static int *yw_list, yw_cap; static unsigned *yw_seen, *yw_held; static int yw_seen_cap; static unsigned yw_stamp;
 static int *yw_cnt; static unsigned *yw_cat; static int yw_lcap;
+static int y_walk_from(Net *n, Port v, int h, int appy, int u, int *nl) {   /* u's other ports; 0: not closed */
+  int np = n->tag[u] == ERA ? 1 : 3;
+  for (int k = 0; k < np; k++) {
+    if (u == v.node && k == (int)v.port) continue;   /* (the call's side) */
+    if (yw_held[u] == yw_stamp) break;               /* (a held fan: not crossed until it is released) */
+    Port w = W(n, (Port){u, k});
+    if (!live(n, w) || w.node == 0 || w.node == h || w.node == appy || n->tag[w.node] == ROOT) return 0;
+    if (yw_seen[w.node] == yw_stamp) continue;
+    if (*nl >= Y_WALK_MAX) return 0;
+    yw_seen[w.node] = yw_stamp; yw_list[(*nl)++] = w.node;
+    if (n->tag[w.node] == DUP && w.port != 0) yw_held[w.node] = yw_stamp;   /* entered at a copy: held back */
+  }
+  return 1;
+}
 static void y_mark_private(Net *n, Port v, int h, int appy) {
   if (!live(n, v) || n->tag[v.node] == DUP) return;
-  if (yw_seen_cap < n->nn) { int c = n->nn * 2 + 1024; yw_seen = realloc(yw_seen, (size_t)c * sizeof *yw_seen); memset(yw_seen + yw_seen_cap, 0, (size_t)(c - yw_seen_cap) * sizeof *yw_seen); yw_seen_cap = c; }
+  if (yw_seen_cap < n->nn) { int c = n->nn * 2 + 1024; yw_seen = realloc(yw_seen, (size_t)c * sizeof *yw_seen); yw_held = realloc(yw_held, (size_t)c * sizeof *yw_held); memset(yw_seen + yw_seen_cap, 0, (size_t)(c - yw_seen_cap) * sizeof *yw_seen); memset(yw_held + yw_seen_cap, 0, (size_t)(c - yw_seen_cap) * sizeof *yw_held); yw_seen_cap = c; }
   if (yw_lcap <= n->nlv) { int c = n->nlv * 2 + 256; yw_cnt = realloc(yw_cnt, (size_t)c * sizeof *yw_cnt); yw_cat = realloc(yw_cat, (size_t)c * sizeof *yw_cat); memset(yw_cat + yw_lcap, 0, (size_t)(c - yw_lcap) * sizeof *yw_cat); yw_lcap = c; }
   if (!yw_cap) { yw_cap = Y_WALK_MAX; yw_list = malloc((size_t)yw_cap * sizeof *yw_list); }
-  if (++yw_stamp == 0) { memset(yw_seen, 0, (size_t)yw_seen_cap * sizeof *yw_seen); memset(yw_cat, 0, (size_t)yw_lcap * sizeof *yw_cat); yw_stamp = 1; }
+  if (++yw_stamp == 0) { memset(yw_seen, 0, (size_t)yw_seen_cap * sizeof *yw_seen); memset(yw_held, 0, (size_t)yw_seen_cap * sizeof *yw_held); memset(yw_cat, 0, (size_t)yw_lcap * sizeof *yw_cat); yw_stamp = 1; }
   int nl = 0, ndup = 0;
   yw_list[nl++] = v.node; yw_seen[v.node] = yw_stamp;
-  for (int i = 0; i < nl; i++) {
-    int u = yw_list[i], np = n->tag[u] == ERA ? 1 : 3;
-    if (n->tag[u] == DUP) ndup++;
-    for (int k = 0; k < np; k++) {
-      if (u == v.node && k == (int)v.port) continue;   /* (the call's side) */
-      Port w = W(n, (Port){u, k});
-      if (!live(n, w) || w.node == 0 || w.node == h || w.node == appy || n->tag[w.node] == ROOT) return;   /* not closed */
-      if (yw_seen[w.node] == yw_stamp) continue;
-      if (nl >= Y_WALK_MAX) return;
-      yw_seen[w.node] = yw_stamp; yw_list[nl++] = w.node;
+  if (n->tag[v.node] == DUP && v.port != 0) yw_held[v.node] = yw_stamp;
+  for (int i = 0, more = 1; more; ) {
+    for (; i < nl; i++) if (!y_walk_from(n, v, h, appy, yw_list[i], &nl)) return;
+    more = 0;
+    /* A held fan is released -- it is v's own, crossed and counted -- when its root is already v's: a variable v
+       binds, a value v computes.  Not when it merely has no fans but those reached: a fan's copies can leave v
+       although every fan of its label is v's (one fan, one copy here and one in the rest of the program), and the
+       walk then ran out into the program (measured).  A value v makes and shares only through its fans -- a local
+       function -- so stays at the edge, its label unmarked, its copies as before.  Released, its ports are walked. */
+    for (int j = 0; j < nl; j++) {
+      int u = yw_list[j];
+      if (yw_held[u] != yw_stamp) continue;
+      Port r = W(n, (Port){u, 0});
+      if (!live(n, r) || yw_seen[r.node] != yw_stamp || yw_held[r.node] == yw_stamp) continue;
+      yw_held[u] = 0; more = 1;
+      if (!y_walk_from(n, v, h, appy, u, &nl)) return;   /* (what it reaches is walked on the next round) */
     }
   }
+  for (int i = 0; i < nl; i++) if (n->tag[yw_list[i]] == DUP && yw_held[yw_list[i]] != yw_stamp) ndup++;
   if (!ndup) return;
-  for (int i = 0; i < nl; i++) if (n->tag[yw_list[i]] == DUP) {
+  for (int i = 0; i < nl; i++) if (n->tag[yw_list[i]] == DUP && yw_held[yw_list[i]] != yw_stamp) {
     int l = (int)n->scope[yw_list[i]];
     if (l >= yw_lcap) return;
     if (yw_cat[l] != yw_stamp) { yw_cat[l] = yw_stamp; yw_cnt[l] = 0; }
     yw_cnt[l]++;
   }
-  for (int i = 0; i < nl; i++) if (n->tag[yw_list[i]] == DUP) {
+  for (int i = 0; i < nl; i++) if (n->tag[yw_list[i]] == DUP && yw_held[yw_list[i]] != yw_stamp) {
     int l = (int)n->scope[yw_list[i]];
     if (yw_cat[l] == yw_stamp && n->lv_ndup && l < n->lvcap && yw_cnt[l] == n->lv_ndup[l]) net_label_private(n, (Scope)l);
     yw_cat[l] = 0;                                    /* (each label once) */

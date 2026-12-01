@@ -232,10 +232,10 @@ else fail=$((fail+1)); echo "FAIL test/net_copy.sh"; echo "$NC_OUT"; fi
 NCL_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_copy_labels.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/net_copy_labels.sh ($NCL_OUT)"
 else fail=$((fail+1)); echo "FAIL test/net_copy_labels.sh"; echo "$NCL_OUT"; fi
-# each call of a recursion reads its own copy of the closure it was passed (test/net_instance_labels.sh: 4 programs,
+# each call of a recursion reads its own copy of the closure it was passed (test/net_instance_labels.sh: 7 programs,
 # net and compiled; issue #44).
 NIL_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_instance_labels.sh 2>&1)
-if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/net_instance_labels.sh ($NIL_OUT)"
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 14)); echo "PASS test/net_instance_labels.sh ($NIL_OUT)"
 else fail=$((fail+1)); echo "FAIL test/net_instance_labels.sh"; echo "$NIL_OUT"; fi
 # Tier 2.799: an accumulator-built list read back in linear time on the net (test/net_accum.sh).
 NA_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_accum.sh 2>&1)

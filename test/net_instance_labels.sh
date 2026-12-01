@@ -31,5 +31,16 @@ check local 0 '(define r1 (\n (\g (if (leq n 0) g (r1 (sub n 1) (\x2 (if (leq n 
 check nested 0 '(define r1 (\f (\n (if (eq n 0) (f 2) (bor (f n) (r1 f (sub n 1)))))))
 (define r2 (\n (\g (if (eq n 0) g (r2 (sub n 1) (\x3 ((\f5 (f5 x3)) (\x4 (r1 g x4)))))))))
 (r2 2 (\x16 0) 11)'
+# the result read by an operator the definition also uses: the definition shares the operator's code with the rest
+# of the program, and the walk that marks its labels stops at that fan instead of giving up (test/fuzz_net.py seed 29)
+check shared_op 0 '(define r1 (\n (\g (if (leq n 0) g (r1 (sub n 1) (\x2 (if (leq n x2) ((\f4 (f4 7)) g) ((\f5 (bor (f5 7) (f5 0))) g))))))))
+(add (r1 2 (\x13 0) 0) 0)'
+# a closure that calls another recursion, applied to a computed argument (seeds 5 and 10, reduced)
+check computed_arg 0 '(define r1 (\f (\n (if (eq n 0) (f 2) (bor (f 0) (r1 f 0))))))
+(define r2 (\n (\g (if (eq n 0) g (r2 (sub n 1) (\x3 ((\f5 (f5 x3)) (\x4 (r1 g x4)))))))))
+(r2 2 (\x16 0) (if (eq 12 2) 11 9))'
+check computed_arg2 0 '(define r1 (\f (\n (if (eq n 0) (f 0) (add (f n) (r1 f 0))))))
+(define r2 (\n (\g (if (leq n 0) g (r2 (sub n 1) (\x3 (r1 g x3)))))))
+((\f7 (f7 5)) (\x4 (r2 x4 ((\x5 (\y6 0)) 0) (if (eq 0 8) 0 x4))))'
 [ $fail = 0 ] && echo "net_instance_labels: OK ($n runs: each call reads its own copy of the closure it was passed)"
 exit $fail

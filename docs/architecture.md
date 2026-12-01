@@ -112,9 +112,13 @@ another call's. Being trie levels, instances survive copies of the net and
 artifacts. A call label is reused only once none of its instances labels a fan.
 
 Only a label the definition holds whole gets instances. Every live fan of that
-label must lie in the closed definition when its first call is expanded
+label must lie in the definition when its first call is expanded
 (`net_label_private`, marked in the trie). A fan whose partner is outside the
 definition would otherwise be renamed on one side only, and the pair would part.
+The walk that finds these labels stops at the fans that bring in a value the
+definition shares with the rest of the program (an operator's code, a helper).
+Those fans are entered at a copy, and their roots are outside. Their labels stay
+as they were.
 Readers that judge a fan by its label (`fan_encloses`) read an instance as the
 program label it stands for (`net_instance_of`).
 
