@@ -98,6 +98,26 @@ only those fans and their own ports. A recursive call's copy of its definition i
 the case it was made for (see [the drivers](drivers.md)): without it, every call
 leaves its fans waiting in the definition and later calls walk through them all.
 
+A recursive call's fan copies its definition, and the definition's own fans are
+copied with it. The commuting rule keeps a fan's label on both copies, so the
+copy each call makes of one sharing in the definition carries the same label as
+every other call's copy. When one call's copy reaches another's (a recursion that
+wraps the closure it was passed once per call), their fans cancel as if they
+were partners, and the program prints nothing (issue #44). So a recursive call's
+label is a *call label* (`net_call_label`, a fresh label marked as a call's). When
+one of its fans passes a fan of program label M, the copy left on the call's own
+side takes M's *instance* in that call: M's path, interned in the trie under the
+call's label. All the fans of one call's copy of M meet each other, and never
+another call's. Being trie levels, instances survive copies of the net and
+artifacts. A call label is reused only once none of its instances labels a fan.
+
+Only a label the definition holds whole gets instances. Every live fan of that
+label must lie in the closed definition when its first call is expanded
+(`net_label_private`, marked in the trie). A fan whose partner is outside the
+definition would otherwise be renamed on one side only, and the pair would part.
+Readers that judge a fan by its label (`fan_encloses`) read an instance as the
+program label it stands for (`net_instance_of`).
+
 A `let` binds one net that every use shares, including uses inside its own value.
 A recursive definition is therefore a cycle in the net, not an unrolling.
 

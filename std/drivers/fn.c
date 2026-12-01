@@ -98,7 +98,7 @@ static inline int is(const Net *n, Port p, int tag, int port) { return live(n, p
    A label crossed at both copy ports is not decided, and the read declines as it always did. */
 typedef struct { Scope l; int port; } Xing;
 static Xing *xing; static int nxing, cxing, xing_on;
-static int xing_fresh(const Net *n, Scope l) { return l > 0 && (int)l <= n->nlv && n->lv_parent[l] == 0 && n->lv_bit[l] == 3; }
+static int xing_fresh(const Net *n, Scope l) { return l > 0 && (int)l <= n->nlv && n->lv_parent[l] == 0 && n->lv_bit[l] >= 3; }
 static void xing_note(const Net *n, Port p) {
   Scope l = n->scope[p.node];
   if (!xing_fresh(n, l)) return;
@@ -5757,6 +5757,52 @@ static int y_copy(Net *n, int h) {
   free(list);
   return res;
 }
+/* WHICH LABELS THE DEFINITION HOLDS WHOLE.  The call's fan copies v, and a fan of v it crosses leaves a copy on the
+   call's side that the core relabels as that call's instance (net_call_label), so two calls' copies of one sharing
+   never meet as partners -- but only for a label every live fan of which is v's: a fan whose partner is outside
+   v (a constant v shares with the rest of the program) is crossed on one side only, and renaming that side would
+   part the pair.  Measured: test/bench_runtime.sh's artifact answered 0 for every N.  So v is walked: when it is
+   closed -- nothing reached but v's own nodes, no root, not the call -- each label whose fans it holds all of
+   (n->lv_ndup) is marked.  Once marked, a label stays the definition's: its fans only multiply by the copying.
+   v whose root is a fan is a definition already being copied (an earlier call's fan): it was walked then.
+   THE WALK'S BOUND: v is walked at each call whose v is not behind a fan, so a call pays at most this many nodes
+   for it; past it nothing is marked and the definition is copied as before, without instances. */
+#define Y_WALK_MAX 4096
+static int *yw_list, yw_cap; static unsigned *yw_seen; static int yw_seen_cap; static unsigned yw_stamp;
+static int *yw_cnt; static unsigned *yw_cat; static int yw_lcap;
+static void y_mark_private(Net *n, Port v, int h, int appy) {
+  if (!live(n, v) || n->tag[v.node] == DUP) return;
+  if (yw_seen_cap < n->nn) { int c = n->nn * 2 + 1024; yw_seen = realloc(yw_seen, (size_t)c * sizeof *yw_seen); memset(yw_seen + yw_seen_cap, 0, (size_t)(c - yw_seen_cap) * sizeof *yw_seen); yw_seen_cap = c; }
+  if (yw_lcap <= n->nlv) { int c = n->nlv * 2 + 256; yw_cnt = realloc(yw_cnt, (size_t)c * sizeof *yw_cnt); yw_cat = realloc(yw_cat, (size_t)c * sizeof *yw_cat); memset(yw_cat + yw_lcap, 0, (size_t)(c - yw_lcap) * sizeof *yw_cat); yw_lcap = c; }
+  if (!yw_cap) { yw_cap = Y_WALK_MAX; yw_list = malloc((size_t)yw_cap * sizeof *yw_list); }
+  if (++yw_stamp == 0) { memset(yw_seen, 0, (size_t)yw_seen_cap * sizeof *yw_seen); memset(yw_cat, 0, (size_t)yw_lcap * sizeof *yw_cat); yw_stamp = 1; }
+  int nl = 0, ndup = 0;
+  yw_list[nl++] = v.node; yw_seen[v.node] = yw_stamp;
+  for (int i = 0; i < nl; i++) {
+    int u = yw_list[i], np = n->tag[u] == ERA ? 1 : 3;
+    if (n->tag[u] == DUP) ndup++;
+    for (int k = 0; k < np; k++) {
+      if (u == v.node && k == (int)v.port) continue;   /* (the call's side) */
+      Port w = W(n, (Port){u, k});
+      if (!live(n, w) || w.node == 0 || w.node == h || w.node == appy || n->tag[w.node] == ROOT) return;   /* not closed */
+      if (yw_seen[w.node] == yw_stamp) continue;
+      if (nl >= Y_WALK_MAX) return;
+      yw_seen[w.node] = yw_stamp; yw_list[nl++] = w.node;
+    }
+  }
+  if (!ndup) return;
+  for (int i = 0; i < nl; i++) if (n->tag[yw_list[i]] == DUP) {
+    int l = (int)n->scope[yw_list[i]];
+    if (l >= yw_lcap) return;
+    if (yw_cat[l] != yw_stamp) { yw_cat[l] = yw_stamp; yw_cnt[l] = 0; }
+    yw_cnt[l]++;
+  }
+  for (int i = 0; i < nl; i++) if (n->tag[yw_list[i]] == DUP) {
+    int l = (int)n->scope[yw_list[i]];
+    if (yw_cat[l] == yw_stamp && n->lv_ndup && l < n->lvcap && yw_cnt[l] == n->lv_ndup[l]) net_label_private(n, (Scope)l);
+    yw_cat[l] = 0;                                    /* (each label once) */
+  }
+}
 static int y_off = -1;
 static int y_expand(Net *n, int h, int appy) {
   if (y_off < 0) y_off = getenv("LIN_Y_OFF") != NULL;
@@ -5764,7 +5810,8 @@ static int y_expand(Net *n, int h, int appy) {
   int Yc = y_copy(n, h);
   if (Yc < 0) return 0;
   Port out = W(n, (Port){appy, 1}), v = W(n, (Port){appy, 2});
-  Port d = net_alloc(n, DUP, net_fresh_label(n));
+  y_mark_private(n, v, h, appy);
+  Port d = net_alloc(n, DUP, net_call_label(n));
   Port b = net_alloc(n, APP, n->scope[appy]), a2 = net_alloc(n, APP, n->scope[appy]);
   net_link(n, (Port){d.node, 0}, v, 1);            /* the one fan on v */
   net_link(n, (Port){b.node, 0}, (Port){d.node, 1}, 1);

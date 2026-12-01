@@ -100,9 +100,9 @@ void lin_fan_unchoose_all(void) { fch_n = 0; }
    Measured (test/fuzz_net.py): r2 passing r1's result on as r1's counter, (r2 3 3), read r1's `eq n 0` through
    such a fan-in, took the wrong call's copy and never stopped; it stops at the fan now, and answers 12. */
 static int fan_encloses(const Net *n, int fan, int at) {
-  int l = (int)n->scope[fan];
+  int l = (int)net_instance_of(n, n->scope[fan]);                /* (a call's instance reads as its program label) */
   if (!l) return 1;                                               /* the root's sharing point */
-  if (!n->lv_parent[l] && n->lv_bit[l] == 3) return 0;            /* a fresh label: one call's copy or the next's */
+  if (!n->lv_parent[l] && n->lv_bit[l] >= 3) return 0;            /* a fresh label: one call's copy or the next's */
   int lp = n->lv_parent[l];                                       /* (one branch off: what an application passes) */
   for (int a = at; a > 0; a = n->lv_parent[a]) if (a == l || a == lp) return 1;
   return 0;

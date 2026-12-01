@@ -98,7 +98,7 @@ static int value_nodes(Net *n, int lam, int dup) {
       if (p == 0 && w.port == 0) return 0;                    /* a redex: not finished */
       int wt = n->tag[w.node];
       if (wt != LAM && wt != APP && wt != ERA && wt != DUP) return 0;   /* the root */
-      if (wt == DUP && !n->lv_parent[n->scope[w.node]] && n->lv_bit[n->scope[w.node]] == 3) return 0;   /* (fresh: see above) */
+      if (wt == DUP && !n->lv_parent[n->scope[w.node]] && n->lv_bit[n->scope[w.node]] >= 3) return 0;   /* (fresh: see above) */
       if (wt == ERA && w.port != 0) return 0;
       if (seen[w.node] == (int)stamp) continue;
       if (cnt >= COPY_WALK_MAX) return 0;

@@ -153,6 +153,19 @@ Port net_alloc(Net *n, int tag, Scope sc);
    copy (the values they held for the dead copy get erasers).  Interning never produces this level, so no
    position-derived label can coincide with it; a level is reused only when no fan carries it any more. */
 Scope net_fresh_label(Net *n);
+/* A FRESH LABEL FOR ONE CALL: net_fresh_label's kind, for the fan that copies a recursive definition at a call
+   (fn.c, y_expand).  When one of its fans commutes with a fan of a program label M, the copy left on the call's
+   own side takes M's INSTANCE in that call -- M's path, interned under the call's label -- so the fans of one
+   call's copy of M meet only each other, never another call's (the trie keeps it: it survives copies and
+   artifacts).  Its level's bit is 4; a fresh label's is 3. */
+Scope net_call_label(Net *n);
+/* M IS A RECURSIVE DEFINITION'S OWN: every live fan labelled M lies in a closed definition that is about to be copied
+   call by call (fn.c, y_expand), so a call's copy of M may take an instance label (above).  Marked in the trie (a
+   level under M with bit 7, which no position has), so the mark travels with the net into copies and artifacts.
+   A label whose fans are not all the definition's must not be marked: renaming one side of a pair parts it. */
+void net_label_private(Net *n, Scope M);
+/* the label of the program an instance label stands for (net_call_label); any other label is its own */
+Scope net_instance_of(const Net *n, Scope s);
 void net_link(Net *n, Port a, Port b, int enqueue);
 /* Cut the wire at `p` at both ends and ERASE what was on the other side: the partner end gets an eraser,
    so the subgraph behind it is reclaimed by the erasure rules (a shared one, behind a DUP, survives for its
@@ -220,8 +233,10 @@ enum { LIN_ENC_NUM, LIN_ENC_BOOL, LIN_ENC_CONS, LIN_ENC_STR, LIN_ENC_OP, LIN_ENC
    of structure by cutting it and waiting for a sweep would now leak.  ABI 8 is FRESH LABELS: a duplication
    given a label of its own (net_fresh_label) is retired by the core once one of its copies can no longer be
    observed -- its fans become wires without interacting -- so a driver must not hold a port into such a fan
-   across a safepoint expecting the fan to still be there. */
-#define LIN_DRIVER_ABI   8u
+   across a safepoint expecting the fan to still be there.  ABI 9 is CALL LABELS: a fresh label's level has bit 3
+   or 4 (net_call_label), and a label under a call's (parent not 0, its top level fresh) is an instance's -- a
+   driver testing for a fresh label checks `lv_parent == 0 && lv_bit >= 3`. */
+#define LIN_DRIVER_ABI   9u
 #define LIN_CAP_NATIVE_NUM 0x01u                 /* satur `_ffi` arithmetic */
 #define LIN_CAP_FIXED      0x02u                 /* beta / annihilate / erase */
 #define LIN_CAP_COMMUTE    0x04u                 /* LAM|APP x DUP (allocating) */

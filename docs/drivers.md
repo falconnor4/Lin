@@ -118,11 +118,15 @@ kinds:
   sides of one new fan on `v`. Nothing of `v` is copied by the driver: the fan
   copies it as each call reaches it, so a call pays only for what it uses (an
   untaken branch is never copied), and whatever is reduced in front of the fan is
-  reduced once and shared by every call. There is no walk over `v` and no limit
-  on its size.
+  reduced once and shared by every call. The one walk over `v` is bounded: it
+  marks the labels a closed `v` holds whole, so that each call's copy of them
+  gets labels of its own (see the next point). Past the bound nothing is marked,
+  and calls copy `v` as before.
 - `Y'` is a copy of the combinator (a fixed dozen nodes) on a new application,
   and the old pair is erased, so a demand root that named it goes with it.
-- The fan's label is the call's own (`net_fresh_label`). Once the call's copy
+- The fan's label is the call's own (`net_call_label`, a fresh label marked as a
+  call's, so the copies of `v`'s own fans on the call's side take that call's
+  instance labels; see [the architecture](architecture.md)). Once the call's copy
   can no longer be observed, the core turns the call's fans into wires to the
   definition's side (see [the architecture](architecture.md)). Without that,
   every call would leave its fans waiting in the definition and the net would
