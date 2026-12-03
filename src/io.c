@@ -104,22 +104,27 @@ static int fan_encloses(const Net *n, int fan, int at) {
   if (!l) return 1;                                               /* the root's sharing point */
   if (!n->lv_parent[l] && n->lv_bit[l] >= 3) return 0;            /* a fresh label: one call's copy or the next's */
   int lp = n->lv_parent[l];                                       /* (one branch off: what an application passes) */
-  for (int a = at; a > 0; a = n->lv_parent[a]) if (a == l || a == lp) return 1;
-  return 0;
+  return (l && net_level_within(n, (Scope)l, (Scope)at)) || (lp && net_level_within(n, (Scope)lp, (Scope)at));
 }
+/* A read under lin_read_at that reaches the principal of a fan whose copies differ STOPS THERE: the walk returns
+   that fan's principal, which reads as no value.  Copy 1 beyond it is a guess the read may not act on, and
+   walking on to see it cost the walk every fan behind: a call's binder shared by every later call is one
+   fan-in per call, and a lazy left fold read across all of them on each addition (#43). */
+static int fw_stop;
 static inline Port fstep(Net *n, Port q, int cross) {
   if (!cross || q.port != 0) return wr(n, (Port){q.node, 0});
   for (int i = fch_n - 1; i >= 0; i--) if (fch_node[i] == q.node) return wr(n, (Port){q.node, fch_port[i]});
   lin_fan_ambiguous++;
   if (lin_fan_undecided < 0) lin_fan_undecided = q.node;
-  if (lin_read_at >= 0 && !fan_encloses(n, q.node, lin_read_at)) lin_read_crossed = 1;
+  if (lin_read_at >= 0 && !fan_encloses(n, q.node, lin_read_at)) { lin_read_crossed = 1; fw_stop = 1; return q; }
   return wr(n, (Port){q.node, 1});
 }
 #define FSTEP(q) fstep(n, (q), cross)
 static inline Port fan_walk(Net *n, Port p, int cross) {
   Port a = p, b = p; int64_t lim = (int64_t)n->nn, st = 0, L = 1; int chase = 1;
   for (; st < lim && live(n, a) && n->tag[a.node] == DUP; st++) {
-    a = FSTEP(a);
+    fw_stop = 0; a = FSTEP(a);
+    if (fw_stop) return a;
     if (!live(n, a) || n->tag[a.node] != DUP) break;
     if (!chase) continue;          /* (the chaser left the fans: no cycle, and the walk goes on to the end alone --
                                       measured: a walk across four fans stopped ON the second, a fan, not a value) */

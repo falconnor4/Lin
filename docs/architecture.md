@@ -120,7 +120,12 @@ definition shares with the rest of the program (an operator's code, a helper).
 Those fans are entered at a copy, and their roots are outside. Their labels stay
 as they were.
 Readers that judge a fan by its label (`fan_encloses`) read an instance as the
-program label it stands for (`net_instance_of`).
+program label it stands for (`net_instance_of`). Whether that label encloses the
+reader's level is asked through skip pointers in the label trie
+(`net_level_within`), so the cost is logarithmic in the level's depth. A level
+inside a recursion is as deep as the calls made so far, so a walk up the
+parents made every read cost the recursion's depth. A read under `lin_read_at`
+that reaches such a fan stops there instead of walking on through copy 1.
 
 A `let` binds one net that every use shares, including uses inside its own value.
 A recursive definition is therefore a cycle in the net, not an unrolling.

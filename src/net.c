@@ -54,6 +54,7 @@ static void lv_ensure(Net *n, int need) {
   while (nc < need) nc *= 2;
   n->lv_parent = realloc(n->lv_parent, (size_t)nc * sizeof(int));
   n->lv_depth = realloc(n->lv_depth, (size_t)nc * sizeof(int));
+  n->lv_jump = realloc(n->lv_jump, (size_t)nc * sizeof(int));
   n->lv_bit = realloc(n->lv_bit, (size_t)nc);
   n->lv_ndup = realloc(n->lv_ndup, (size_t)nc * sizeof(int));
   memset(n->lv_ndup + n->lvcap, 0, (size_t)(nc - n->lvcap) * sizeof(int));
@@ -78,6 +79,28 @@ static void lv_rehash(Net *n, int cap) {
     n->lv_hash[h] = l; }
 
 }
+/* SKIP POINTERS (Myers' skew-binary jumps).  A level's jump is its parent, or -- when the parent's jump and the
+   jump's own jump span equal depths -- the jump's jump, so the spans along any path are 1, 1, 3, 1, 1, 3, 7, ...
+   and reaching an ancestor at a given depth takes steps logarithmic in the distance.  A reader that asks whether
+   a fan's label encloses its position (io.c, fan_encloses) asked it by walking parents, and a position inside
+   a recursion is as deep as the calls made so far: a lazy left fold of N additions spent 38 % of its time in that
+   walk at N = 1000, quadrupling with each doubling of N (#43).  Set whenever lv_parent is. */
+static void lv_set_jump(Net *n, int l) {
+  int p = n->lv_parent[l];
+  if (!p) { n->lv_jump[l] = 0; return; }
+  int j = n->lv_jump[p], jj = j ? n->lv_jump[j] : 0;
+  int dp = n->lv_depth[p], dj = j ? n->lv_depth[j] : 0, djj = jj ? n->lv_depth[jj] : 0;
+  n->lv_jump[l] = (j && dp - dj == dj - djj) ? jj : p;
+}
+int net_level_within(const Net *n, Scope a, Scope at) {
+  int l = (int)at, d = a ? n->lv_depth[a] : 0;
+  if (!a) return 1;
+  while (l && n->lv_depth[l] > d) {
+    int j = n->lv_jump[l];
+    l = (j && n->lv_depth[j] >= d) ? j : n->lv_parent[l];
+  }
+  return l == (int)a;
+}
 static int lv_intern(Net *n, int parent, int bit) {
   if (!n->lv_hcap) lv_rehash(n, lv_hcap_for(n->nlv));
   if ((n->nlv + 1) * 2 > n->lv_hcap) lv_rehash(n, n->lv_hcap * 2);
@@ -92,6 +115,7 @@ static int lv_intern(Net *n, int parent, int bit) {
   int l = ++n->nlv;                    /* ids start at 1; 0 is the root */
   n->lv_parent[l] = parent; n->lv_bit[l] = (unsigned char)bit;
   n->lv_depth[l] = parent ? n->lv_depth[parent] + 1 : 1;
+  lv_set_jump(n, l);
   n->lv_hash[h] = l;
   return l;
 }
@@ -173,10 +197,11 @@ void net_level_set(Net *n, int nlv, const int *parent, const unsigned char *bit)
   lvl_prefix_forget(n);
   lv_ensure(n, nlv + 1);
   n->nlv = nlv;
-  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0;
+  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0; n->lv_jump[0] = 0;
   for (int l = 1; l <= nlv; l++) {
     n->lv_parent[l] = parent[l - 1]; n->lv_bit[l] = bit[l - 1];
     n->lv_depth[l] = n->lv_parent[l] ? n->lv_depth[n->lv_parent[l]] + 1 : 1;
+    lv_set_jump(n, l);
   }
   lv_rehash(n, lv_hcap_for(nlv));
   memset(n->lv_ndup, 0, (size_t)n->lvcap * sizeof(int));   /* the nodes are in place: count their fans again */
@@ -193,10 +218,10 @@ void net_init(Net *n, int cap) {
   n->scope = malloc(cap * sizeof(Scope));
   n->act = NULL; n->atop = 0; n->actcap = 0; n->dead = calloc(cap, 1);
   n->act_of = malloc((size_t)cap * sizeof(int)); memset(n->act_of, 0xff, (size_t)cap * sizeof(int)); n->dem_out = NULL; n->dem_cnt = n->dem_cap = 0;
-  n->lv_parent = NULL; n->lv_depth = NULL; n->lv_bit = NULL; n->lv_hash = NULL; n->lv_ndup = NULL;
+  n->lv_parent = NULL; n->lv_depth = NULL; n->lv_bit = NULL; n->lv_hash = NULL; n->lv_ndup = NULL; n->lv_jump = NULL;
   n->nlv = 0; n->lvcap = 0; n->lv_hcap = 0;
   lv_ensure(n, 1);                      /* the root level always exists */
-  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0;
+  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0; n->lv_jump[0] = 0;
   n->nn = 0; n->steps = 0;
   n->root = NULL; n->nroot = 0; n->rootcap = 0; n->free_head = -1; n->nfree = 0; n->pend_head = -1; n->pins = 0;
   n->dem = calloc((size_t)cap, sizeof(unsigned int)); n->dem_stamp = 0;
@@ -222,7 +247,7 @@ void net_free(Net *n) {
       dslot[i]->state_free(n, n->drv[i]);
   memset(n->drv, 0, sizeof n->drv);
   free(n->tag); free(n->wire); free(n->scope); free(n->act); free(n->dead); free(n->dem); free(n->vport); free(n->rootn); free(n->act_of); free(n->dem_out);
-  free(n->lv_parent); free(n->lv_depth); free(n->lv_bit); free(n->lv_hash); free(n->lv_ndup);
+  free(n->lv_parent); free(n->lv_depth); free(n->lv_bit); free(n->lv_hash); free(n->lv_ndup); free(n->lv_jump);
   free(n->root); free(n->era); free(n->pend);
   fx_free(n);
 }
@@ -547,7 +572,7 @@ static Scope call_new_level(Net *n, int call) {
   else {
     if (n->nlv + 2 > n->lvcap) lv_ensure(n, n->nlv + 2);
     l = ++n->nlv;                                   /* not interned: no path reaches it */
-    n->lv_parent[l] = 0; n->lv_depth[l] = 1;
+    n->lv_parent[l] = 0; n->lv_depth[l] = 1; n->lv_jump[l] = 0;
   }
   n->lv_bit[l] = call ? 4 : 3;                      /* (a reused level may have been the other kind) */
   fx_set_of(n, (Scope)l, 1);
@@ -1828,7 +1853,7 @@ Net *net_copy(const Net *n) {
   c->dem = calloc(c->cap, sizeof(unsigned int)); c->dem_stamp = 0;
   c->vport = calloc(c->cap, 1); c->rootn = calloc(c->cap, 1);
   c->nlv = 0; c->lvcap = 0; c->lv_hcap = 0; c->lv_hash = NULL;
-  c->lv_parent = NULL; c->lv_depth = NULL; c->lv_bit = NULL; c->lv_ndup = NULL;
+  c->lv_parent = NULL; c->lv_depth = NULL; c->lv_bit = NULL; c->lv_ndup = NULL; c->lv_jump = NULL;
   net_level_set(c, n->nlv, n->lv_parent + 1, n->lv_bit + 1);   /* rebuild the trie: parents precede children, ids reload directly */
   c->act = NULL; c->actcap = c->atop = 0; c->steps = 0; c->dem_out = NULL; c->dem_cnt = c->dem_cap = 0; c->act_of = malloc((size_t)c->cap * sizeof(int)); memset(c->act_of, 0xff, (size_t)c->cap * sizeof(int));
   c->root = NULL; c->nroot = 0; c->rootcap = 0; c->free_head = -1; c->nfree = 0; c->pend_head = -1; c->pins = 0;

@@ -137,6 +137,9 @@ typedef struct {
      dead and not yet freed), never undercount: a reader asking "are these all the l-fans?" errs towards no.
      Appended last, so no earlier field moves. */
   int *lv_ndup;
+  /* lv_jump[l]: an ancestor of level l, chosen so that net_level_within finds any ancestor of l in steps
+     logarithmic in l's depth (see net.c, lv_set_jump).  Sized and kept with lv_parent.  Appended last. */
+  int *lv_jump;
 } Net;
 
 /* wire of a port (drivers read the graph directly) */
@@ -164,6 +167,8 @@ Scope net_call_label(Net *n);
    level under M with bit 7, which no position has), so the mark travels with the net into copies and artifacts.
    A label whose fans are not all the definition's must not be marked: renaming one side of a pair parts it. */
 void net_label_private(Net *n, Scope M);
+/* is level `a` level `at` or one of its ancestors?  Logarithmic in `at`'s depth (lv_jump). */
+int net_level_within(const Net *n, Scope a, Scope at);
 /* the label of the program an instance label stands for (net_call_label); any other label is its own */
 Scope net_instance_of(const Net *n, Scope s);
 void net_link(Net *n, Port a, Port b, int enqueue);
@@ -522,7 +527,8 @@ void lin_fan_unchoose_all(void);
 /* A READ THAT MUST NOT SPECULATE (src/io.c, CHOOSING A COPY).  `lin_read_at` is the level of the redex whose operands
    are being read (-1: no such read).  A crossing walk that reaches the principal of a fan nobody chose, from a fan
    whose sharing point does not enclose that level, sets `lin_read_crossed`, and the read forces nothing from then on:
-   the value there is one per copy, and copy 1 may be a copy no one needs -- whose computation need not end. */
+   the value there is one per copy, and copy 1 may be a copy no one needs -- whose computation need not end.  That
+   walk also STOPS at the fan (it returns the fan's principal, which reads as no value). */
 extern int lin_read_at, lin_read_crossed;
 Port net_dup_hop(Net *n, Port p);                       /* deref it the way an arriving port implies */
 int  net_ffi_fn(Net *n, Port p, char *fn, int fnmax);   /* fn name of a _ffi closure */
