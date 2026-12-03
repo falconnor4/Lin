@@ -38,12 +38,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* THE WALK'S BOUND: how much a DECLINED copy may cost.  A value the driver turns down goes to the core's rule,
-   whose fans reach the value's parts one at a time and offer each to the driver again -- so a large open
-   structure would be walked once per node it has.  Past this many nodes the value is copied the old way, at the
-   old cost, and the walk wasted is at most this much each time.  A 64-bit number is under 400 nodes; this takes
-   strings and small data whole. */
-#define COPY_WALK_MAX 4096
+/* WHAT A DECLINED WALK MAY COST.  A value the driver turns down goes to the core's rule, whose fans reach the value's
+   parts one at a time and offer each to the driver again -- so a large open structure would be walked once per
+   node it has, quadratic in its size.  So the walks that end in a decline are paid from a CREDIT: what the net has
+   done (its interactions) and holds (its nodes) -- which any value it offers was built from -- less what declined
+   walks have already spent.  A walk that would overspend stops and declines; the value goes to the rule, as any
+   declined one does.  All the wasted walking together then stays within the net's own work: linear, whatever the
+   values' sizes, with no size past which a value is refused.  A walk that copies costs what the copy costs. */
+static int64_t walk_spent;   /* nodes walked by walks that declined */
 
 static int *seen, *copy_of, seen_cap;   /* node -> stamp of the walk that reached it; node -> its copy */
 static unsigned stamp;
@@ -86,22 +88,24 @@ static int value_nodes(Net *n, int lam, int dup) {
   grow(n->nn);
   if (++stamp == 0) { memset(seen, 0, (size_t)seen_cap * sizeof *seen); stamp = 1; }
   int cnt = 0;
-  if (ncap < COPY_WALK_MAX) { ncap = COPY_WALK_MAX; nodes = realloc(nodes, (size_t)ncap * sizeof *nodes); }
+  int64_t credit = n->steps + n->nn - walk_spent;
+  if (!ncap) { ncap = 1; nodes = malloc(sizeof *nodes); }
   nodes[cnt++] = lam; seen[lam] = (int)stamp;
   for (int i = 0; i < cnt; i++) {
     int v = nodes[i], t = n->tag[v];
     for (int p = 0; p < nports(t); p++) {
       if (v == lam && p == 0) continue;                       /* the fan's side */
       Port w = n->wire[v * 3 + p];
-      if (w.node <= 0 || w.node >= n->nn || n->dead[w.node]) return 0;
-      if (w.node == dup) return 0;                            /* the fan's own copies wired back into the value */
-      if (p == 0 && w.port == 0) return 0;                    /* a redex: not finished */
+      if (w.node <= 0 || w.node >= n->nn || n->dead[w.node]) { walk_spent += cnt; return 0; }
+      if (w.node == dup) { walk_spent += cnt; return 0; }                            /* the fan's own copies wired back into the value */
+      if (p == 0 && w.port == 0) { walk_spent += cnt; return 0; }                    /* a redex: not finished */
       int wt = n->tag[w.node];
-      if (wt != LAM && wt != APP && wt != ERA && wt != DUP) return 0;   /* the root */
-      if (wt == DUP && !n->lv_parent[n->scope[w.node]] && n->lv_bit[n->scope[w.node]] >= 3) return 0;   /* (fresh: see above) */
-      if (wt == ERA && w.port != 0) return 0;
+      if (wt != LAM && wt != APP && wt != ERA && wt != DUP) { walk_spent += cnt; return 0; }   /* the root */
+      if (wt == DUP && !n->lv_parent[n->scope[w.node]] && n->lv_bit[n->scope[w.node]] >= 3) { walk_spent += cnt; return 0; }   /* (fresh: see above) */
+      if (wt == ERA && w.port != 0) { walk_spent += cnt; return 0; }
       if (seen[w.node] == (int)stamp) continue;
-      if (cnt >= COPY_WALK_MAX) return 0;
+      if (cnt >= credit) { walk_spent += cnt; return 0; }
+      if (cnt == ncap) { ncap *= 2; nodes = realloc(nodes, (size_t)ncap * sizeof *nodes); }
       seen[w.node] = (int)stamp; nodes[cnt++] = w.node;
     }
   }
