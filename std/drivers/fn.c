@@ -180,7 +180,7 @@ typedef struct ShArgs ShArgs;
 typedef struct { unsigned char k; const char *dt; const ShArgs *a; } Shape;     /* (see SHAPES below) */   /* a: the datatype's parameters' shapes (interned), NULL: not known */
 struct ShArgs { int n; Shape s[]; };
 typedef struct Env { int lam; struct Lz *t; struct Env *next; } Env;
-typedef struct V { int k; int lam; Env *env; Expr *e; struct Lz *a, *b; struct Lz **args; int nargs; Expr *x; int cells; struct Lz **ex; int nex; const LinCtor *ci; } V;   /* ex: V_MFULL's arguments so far */   /* cells: a match on the cell encoding */   /* x: to_expr's answer */
+typedef struct V { int k; int lam; Env *env; Expr *e; struct Lz *a, *b; struct Lz **args; int nargs; Expr *x; struct V *mk; int mk_done; int cells; struct Lz **ex; int nex; const LinCtor *ci; } V;   /* ex: V_MFULL's arguments so far */   /* cells: a match on the cell encoding */   /* x: to_expr's answer */   /* mk: its answer to the cell markers (markers) */
 typedef struct Lz { int state; Port p; Env *env; struct Lz *f, *x; V *v; int busy; int port; } Lz;   /* 0 port, 1 application, 2 value */   /* port: it was a port (p, env), forced or not */
 
 /* One compile attempt's memory: everything is freed together, so it is carved from chunks rather than asked of
@@ -222,6 +222,7 @@ static void arena_free(void) {
 }
 
 static Net *N; static int64_t fuel; static int failed;
+static int64_t ctx_fails;   /* failures that depend on where a value is read, not on the value (see markers) */
 /* THE UNIT: every function this compilation reaches.  funs[0] is the one being called; a call to another
    recursive function (a `Y G` met while evaluating) compiles G as funs[k], once per node. */
 typedef struct { int lam, arity; Expr *body; unsigned strict; Expr **pnode; struct V **known; struct Env *outer; } Fun;   /* pnode: each parameter's node */
@@ -283,7 +284,7 @@ static V *apply(V *f, Lz *x);
 static V *force(Lz *l) {
   if (failed) return NULL;
   if (l->state == 2) return l->v;
-  if (l->busy) { fail("a value that needs itself"); return NULL; }
+  if (l->busy) { ctx_fails++; fail("a value that needs itself"); return NULL; }
   l->busy = 1;
   V *v = l->state == 0 ? eval(l->p, l->env) : apply(force(l->f), l->x);
   l->busy = 0;
@@ -579,7 +580,7 @@ static Expr *ctor_expr(V *v) {
 
 static V *apply(V *f, Lz *x) {
   if (failed || !f) return NULL;
-  if (--fuel < 0) { fail("out of fuel"); return NULL; }
+  if (--fuel < 0) { ctx_fails++; fail("out of fuel"); return NULL; }
   switch (f->k) {
   case V_CLO: {
     if (op_head(f->lam)) {
@@ -642,7 +643,7 @@ typedef struct Memo { Port p; Env *env; V *v; struct Memo *next; } Memo;
 static V *eval_at(Port p, Env *env);
 static V *eval(Port p, Env *env) {
   if (failed) return NULL;
-  if (--fuel < 0) { fail("out of fuel"); return NULL; }
+  if (--fuel < 0) { ctx_fails++; fail("out of fuel"); return NULL; }
   Port q = dhop(N, p);
   if (q.node == p.node && q.port == p.port) return eval_at(q, env);   /* not shared: nothing to remember */
   if (!memocap) { memocap = 4096; memo = calloc((size_t)memocap, sizeof *memo); }
@@ -675,9 +676,28 @@ static V *eval_at(Port p, Env *env) {
   return NULL;
 }
 
+/* A VALUE ASKED TWICE ANSWERS ONCE.  Reading a value as a number, a boolean or a list starts the same way: it is
+   applied to the two cell markers.  to_expr_v tries the three in turn, speculatively, and each reader's application
+   reaches the value's parts, which are read the same way -- so the work multiplied by the readers at every level a
+   part is nested, and the levels are a number's bits: measured, (\x6 (r1 (band x6 7) (div x6 (r4 2 x6)))) at four
+   uses, compiled, took 0.8 s for x = 256, 5 s for 512 and never finished for 1024 (test/fuzz_net.py seed 10
+   program 91), while the net alone answers in milliseconds.  So a value keeps its answer, and a FAILED answer too
+   -- the failures are what multiplied.  Not one that failed for where it was read rather than for what it is: a
+   value still being forced further out (`a value that needs itself`) or fuel a speculative read hands back. */
+static V *markers(V *v) {
+  if (failed || !v) return NULL;
+  if (v->mk_done) {
+    if (!v->mk) fail("a value that does not answer the cell markers");
+    return v->mk;
+  }
+  int64_t c0 = ctx_fails;
+  V *r = apply(apply(v, ready(mkv(V_MCONS))), ready(mkv(V_MNIL)));
+  if (r || ctx_fails == c0) { v->mk_done = 1; v->mk = r; }
+  return r;
+}
 /* Constants: a numeral answers the cell markers bit by bit, its terminal answers with its SIGN. */
 static int const_bool(V *v, int *ok) {
-  V *r = apply(apply(v, ready(mkv(V_MCONS))), ready(mkv(V_MNIL)));
+  V *r = markers(v);
   *ok = r && (r->k == V_MCONS || r->k == V_MNIL);
   return r && r->k == V_MCONS;
 }
@@ -685,7 +705,7 @@ static int64_t const_int(V *v, int *ok) {
   uint64_t a = 0; *ok = 0;
   for (int k = 0; k <= LIN_INT_BITS && v && !failed; k++) {
     if (v->k != V_CLO) return 0;
-    V *r = apply(apply(v, ready(mkv(V_MCONS))), ready(mkv(V_MNIL)));
+    V *r = markers(v);
     if (!r) return 0;
     if (r->k == V_MCELL) {
       int bo; int b = const_bool(force(r->a), &bo); if (!bo) return 0;
@@ -719,7 +739,7 @@ static int cur_fid;   /* the unit function being evaluated: a float operand that
 static int const_str(V *v, char *buf, int cap) {
   int n = 0;
   for (; v && !failed && n < cap - 1; ) {
-    V *r = apply(apply(v, ready(mkv(V_MCONS))), ready(mkv(V_MNIL)));
+    V *r = markers(v);
     if (!r) return 0;
     if (r->k != V_MCELL) { buf[n] = 0; return n > 0 && r->k == V_MNIL; }   /* the end answers with the second branch */
     int ok; int64_t ch = const_int(force(r->a), &ok);
@@ -800,7 +820,7 @@ static Expr *const_cells(V *v) {
       if (nh && (tailx = to_expr(v))) ok = 1;
       break;
     }
-    V *r = apply(apply(v, ready(mkv(V_MCONS))), ready(mkv(V_MNIL)));
+    V *r = markers(v);
     if (!r) break;
     if (r->k == V_MCELL) {
       Expr *h = to_expr(force(r->a)); if (!h) break;

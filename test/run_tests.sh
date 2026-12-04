@@ -291,6 +291,17 @@ fi
 rm -f "$NR_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.807: the function compiler reads a value once, however many ways it tries (test/fn_markers_once.sh).
+# ----------------------------------------------------------------------------
+FM_LOG=$(mktemp)
+if bash test/fn_markers_once.sh "$LIN_BIN" >"$FM_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/fn_markers_once.sh ($(tail -1 "$FM_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_markers_once.sh"; cat "$FM_LOG"
+fi
+rm -f "$FM_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
 # ----------------------------------------------------------------------------
 YR_LOG=$(mktemp)
