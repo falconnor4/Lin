@@ -120,8 +120,8 @@ static inline Port fstep(Net *n, Port q, int cross) {
   return wr(n, (Port){q.node, 1});
 }
 #define FSTEP(q) fstep(n, (q), cross)
-static inline Port fan_walk(Net *n, Port p, int cross) {
-  Port a = p, b = p; int64_t lim = (int64_t)n->nn, st = 0, L = 1; int chase = 1;
+static inline Port fan_walk_from(Net *n, Port p, int cross, int64_t lim) {
+  Port a = p, b = p; int64_t st = 0, L = 1; int chase = 1;
   for (; st < lim && live(n, a) && n->tag[a.node] == DUP; st++) {
     fw_stop = 0; a = FSTEP(a);
     if (fw_stop) return a;
@@ -138,6 +138,18 @@ static inline Port fan_walk(Net *n, Port p, int cross) {
   for (Port c = FSTEP(a); (c.node != a.node || c.port != a.port) && L < lim; L++) c = FSTEP(c);
   for (int64_t r = (lim - st - 1) % L; r > 0 && live(n, a) && n->tag[a.node] == DUP; r--) a = FSTEP(a);
   return a;
+}
+/* The walk's copy-to-principal stretches are net_descend's, whose answers are kept: a reader crossing the same
+   waiting fans again pays one step for all of them.  The rest of the walk -- at principals, where a crossing
+   walk chooses a copy -- is as before, given what remains of its budget, so it ends where it always did. */
+static inline Port fan_walk(Net *n, Port p, int cross) {
+  int64_t lim = (int64_t)n->nn, h = 0;
+  if (!live(n, p) || n->tag[p.node] != DUP) return p;
+  if (p.port == 0) return fan_walk_from(n, p, cross, lim);
+  Port a = net_descend(n, p, &h);
+  if (live(n, a) && n->tag[a.node] == DUP && a.port != 0) return fan_walk_from(n, p, cross, lim);   /* (a ring of fans: walked as before) */
+  if (!live(n, a) || n->tag[a.node] != DUP) return a;
+  return fan_walk_from(n, a, cross, lim - h);
 }
 static inline Port dup_hop(Net *n, Port p) { return fan_walk(n, p, 1); }
 static inline Port skip_dup(Net *n, Port p) { return fan_walk(n, p, 0); }

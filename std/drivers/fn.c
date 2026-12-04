@@ -113,6 +113,7 @@ static int xing_port(const Net *n, int fan) {
   return -1;
 }
 static Port dhop(const Net *n, Port p) {
+  if (!xing_on) return net_descend((Net *)n, p, NULL);   /* (the same walk, its answers kept: #43) */
   for (int k = 0; k < n->nn && live(n, p) && n->tag[p.node] == DUP && p.port != 0; k++) {
     if (xing_on) xing_note(n, p);
     p = W(n, (Port){p.node, 0});

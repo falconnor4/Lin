@@ -269,6 +269,17 @@ fi
 rm -f "$NW_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.805: a lazy left fold on the net costs work in proportion to its list, #43 (test/net_fold_linear.sh).
+# ----------------------------------------------------------------------------
+NF_LOG=$(mktemp)
+if bash test/net_fold_linear.sh "$LIN_BIN" >"$NF_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 1)); echo "PASS test/net_fold_linear.sh ($(tail -1 "$NF_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/net_fold_linear.sh"; cat "$NF_LOG"
+fi
+rm -f "$NF_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
 # ----------------------------------------------------------------------------
 YR_LOG=$(mktemp)

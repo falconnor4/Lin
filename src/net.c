@@ -212,8 +212,172 @@ void net_level_set(Net *n, int nlv, const int *parent, const unsigned char *bit)
 
 int net_level_count(const Net *n) { return n->nlv; }
 
+/* ---------------- descending through waiting fans ----------------
+   Entered at a copy port, a fan leads to whatever its principal faces; a reader looking for a value through
+   sharing follows that until it arrives somewhere other than a fan's copy port (net_descend).  Where a
+   duplication waits -- at a redex that has not fired, inside a recursion's definition, say -- every call that
+   copies past it leaves one fan more on that path, and the path grows with the calls made: a lazy left fold
+   of N additions read across N fans per operation and was quadratic (#43).
+   So what a walk learns is kept.  The fans it crossed form a CLASS whose LAST fan is the one whose principal
+   arrived somewhere else; each fan keeps its class and its distance to that last fan.  What the last fan's
+   principal faces is read afresh every time, so the far end may change freely.  The hops inside a class are
+   MARKED (a member's principal and the copy port it arrives at), and rewiring a marked port, or freeing or
+   remaking its node, is seen (net_link, net_sever, node_free, net_alloc):
+     - the hop into the last fan: its predecessor becomes the last fan, for the whole class at once -- a chain
+       consumed from its far end, one fan per step, costs one step per fan;
+     - any other hop: the fans above it forget, back up the marked hops (a class cannot be split in place).
+   A fan attached to the free copy port at a chain's top, or an eraser reaching a copy nobody wanted, touches
+   no marked port.  Serial only: a threaded wave neither reads nor keeps, and forgets everything it touches. */
+static const Net *dc_net; static int dc_cap;
+static int *dc_cls; static int64_t *dc_len; static unsigned *dc_ep, *mk_ep, *dc_vis; static unsigned char *mk_bits;
+typedef struct { int lf, c; int64_t sub; } DcClass;    /* last fan, the copy port its members arrive at (-1: both), hops it moved up */
+static DcClass *dcc; static int ndcc, cdcc;
+static unsigned dc_epoch = 1, dc_vstamp;
+static int64_t dc_walked;   /* fans net_descend crossed one by one (not from what it kept): LIN_WAVE_STATS `descended=` */
+static int *dc_stk; static int dc_scap;
+static inline void dc_bump(void) { __atomic_add_fetch(&dc_epoch, 1, __ATOMIC_RELAXED); }
+static inline int dc_marked(const Net *n, Port p) {
+  return n == dc_net && p.node >= 0 && p.node < dc_cap && p.port >= 0 && p.port < 3 &&
+         mk_ep[p.node] == dc_epoch && ((mk_bits[p.node] >> p.port) & 1);
+}
+static inline void dc_mark(Port p, unsigned ep) {
+  if (p.node < 0 || p.node >= dc_cap || p.port < 0 || p.port > 2) return;
+  if (mk_ep[p.node] != ep) { mk_ep[p.node] = ep; mk_bits[p.node] = 0; }
+  mk_bits[p.node] |= (unsigned char)(1u << p.port);
+}
+static inline void dc_unmark(Port p) { if (mk_ep[p.node] == dc_epoch) mk_bits[p.node] &= (unsigned char)~(1u << p.port); }
+static inline int dc_kept(int u) { return dc_ep[u] == dc_epoch; }
+/* fan x forgets, and every fan above it */
+static int *dc_up_stk; static int dc_up_cap;
+static void dc_up(const Net *n, int x) {
+  if (!dc_kept(x)) return;
+  int top = 0;
+  dc_ep[x] = 0;
+  if (top == dc_up_cap) dc_up_stk = realloc(dc_up_stk, (size_t)(dc_up_cap = dc_up_cap ? dc_up_cap * 2 : 64) * sizeof *dc_up_stk);
+  dc_up_stk[top++] = x;
+  while (top) {
+    int u = dc_up_stk[--top];
+    for (int c = 1; c <= 2; c++) {
+      Port a = {u, c};
+      if (!dc_marked(n, a)) continue;
+      dc_unmark(a);
+      Port q = WIRE(n, a);
+      if (q.port != 0 || q.node < 0 || q.node >= dc_cap || !dc_kept(q.node)) continue;
+      dc_unmark(q);
+      dc_ep[q.node] = 0;
+      if (top == dc_up_cap) dc_up_stk = realloc(dc_up_stk, (size_t)(dc_up_cap = dc_up_cap * 2) * sizeof *dc_up_stk);
+      dc_up_stk[top++] = q.node;
+    }
+  }
+}
+/* the marked hop x.0 -- y.c is about to change */
+static void dc_hop(const Net *n, int x, int y, int c) {
+  dc_unmark((Port){x, 0}); dc_unmark((Port){y, c});
+  if (x < 0 || x >= dc_cap || !dc_kept(x)) return;
+  DcClass *k = &dcc[dc_cls[x]];
+  if (k->lf == y && k->c == c) {                       /* into the last fan: x is the last fan now */
+    if (y < dc_cap && dc_kept(y) && dc_cls[y] == dc_cls[x]) dc_ep[y] = 0;   /* (y is below it) */
+    k->lf = x; k->sub++;
+    int m1 = dc_marked(n, (Port){x, 1}), m2 = dc_marked(n, (Port){x, 2});
+    k->c = m1 && m2 ? -1 : m1 ? 1 : m2 ? 2 : 0;
+    return;
+  }
+  dc_up(n, x);
+}
+static void dc_change_slow(const Net *n, Port p) {
+  if (in_parallel) { dc_bump(); return; }            /* (a wave forgets everything) */
+  Port q = WIRE(n, p);
+  if (n->tag[p.node] == DUP && p.port == 0) {         /* a member's principal: the hop it leaves by */
+    if (q.node >= 0 && q.node < n->nn && q.port != 0 && dc_marked(n, q)) dc_hop(n, p.node, q.node, q.port);
+    else { dc_unmark(p); dc_up(n, p.node); }
+    return;
+  }
+  /* a copy port some member arrives at */
+  if (q.node >= 0 && q.node < n->nn && q.port == 0 && dc_marked(n, q)) dc_hop(n, q.node, p.node, p.port);
+  else dc_unmark(p);
+}
+static inline void dc_change(const Net *n, Port p) { if (dc_marked(n, p)) dc_change_slow(n, p); }
+/* node v is freed, reused or remade: its marked hops change, and it keeps nothing */
+static inline void dc_touch_node(const Net *n, int v) {
+  if (n != dc_net || v < 0 || v >= dc_cap) return;
+  if (mk_ep[v] == dc_epoch && mk_bits[v]) for (int k = 0; k < 3; k++) dc_change(n, (Port){v, k});
+  if (dc_kept(v)) { if (in_parallel) dc_bump(); else dc_up(n, v); }
+}
+void net_descend_forget(void) { dc_bump(); }
+static Port descend_plain(const Net *n, Port p, int64_t *hops) {
+  int k = 0;
+  for (; k < n->nn && p.node >= 0 && p.node < n->nn && !n->dead[p.node] && n->tag[p.node] == DUP && p.port != 0; k++)
+    p = WIRE(n, ((Port){p.node, 0}));
+  if (hops) *hops = k;
+  return p;
+}
+static inline int at_copy(const Net *n, Port q) {
+  return q.node >= 0 && q.node < n->nn && !n->dead[q.node] && n->tag[q.node] == DUP && q.port != 0;
+}
+Port net_descend(Net *n, Port p, int64_t *hops) {
+  if (in_parallel) return descend_plain(n, p, hops);
+  if (dc_net != n || dc_cap < n->nn) {
+    int c = n->cap > n->nn ? n->cap : n->nn;
+    if (c > dc_cap) {
+      dc_cls = realloc(dc_cls, (size_t)c * sizeof *dc_cls); dc_len = realloc(dc_len, (size_t)c * sizeof *dc_len);
+      dc_ep = realloc(dc_ep, (size_t)c * sizeof *dc_ep); mk_ep = realloc(mk_ep, (size_t)c * sizeof *mk_ep);
+      dc_vis = realloc(dc_vis, (size_t)c * sizeof *dc_vis); mk_bits = realloc(mk_bits, (size_t)c);
+      memset(dc_ep + dc_cap, 0, (size_t)(c - dc_cap) * sizeof *dc_ep); memset(mk_ep + dc_cap, 0, (size_t)(c - dc_cap) * sizeof *mk_ep);
+      memset(dc_vis + dc_cap, 0, (size_t)(c - dc_cap) * sizeof *dc_vis); memset(mk_bits + dc_cap, 0, (size_t)(c - dc_cap));
+      dc_cap = c;
+    }
+    if (dc_net != n) { dc_net = n; dc_bump(); }
+  }
+  static unsigned cls_ep;
+  if (dc_epoch == 0) {                                  /* (wrapped: nothing kept may read as current) */
+    memset(dc_ep, 0, (size_t)dc_cap * sizeof *dc_ep); memset(mk_ep, 0, (size_t)dc_cap * sizeof *mk_ep); dc_epoch = 1;
+  }
+  if (cls_ep != dc_epoch) { cls_ep = dc_epoch; ndcc = 0; }   /* (classes live as long as the epoch) */
+  if (++dc_vstamp == 0) { memset(dc_vis, 0, (size_t)dc_cap * sizeof *dc_vis); dc_vstamp = 1; }
+  unsigned ep = dc_epoch;
+  int64_t total = 0;
+  Port q = p;
+  while (at_copy(n, q)) {                               /* one class (kept or new) per round */
+    int top = 0; Port prev = NONE;
+    for (;;) {
+      int u = q.node;
+      if (prev.node >= 0) { dc_mark(prev, ep); dc_mark(q, ep); }   /* (the hop from the member before) */
+      if (dc_kept(u)) {                                 /* the rest of this class is known: join it */
+        int ci = dc_cls[u]; DcClass *k = &dcc[ci];
+        int lf = k->lf;
+        if (lf < 0 || lf >= n->nn || n->dead[lf] || n->tag[lf] != DUP) { dc_up(n, u); return descend_plain(n, p, hops); }
+        int64_t h = dc_len[u] - k->sub;
+        if (u == lf && top) k->c = k->c == 0 || k->c == q.port ? q.port : -1;   /* (members now arrive at it by this port too) */
+        for (int i = 0; i < top; i++) { dc_cls[dc_stk[i]] = ci; dc_len[dc_stk[i]] = (top - i) + h + k->sub; dc_ep[dc_stk[i]] = ep; }
+        total += top + h + 1;
+        q = WIRE(n, ((Port){lf, 0}));
+        break;
+      }
+      if (dc_vis[u] == dc_vstamp || total + top >= n->nn) return descend_plain(n, p, hops);   /* (fans in a ring: walked as before) */
+      dc_vis[u] = dc_vstamp; dc_walked++;
+      if (top == dc_scap) dc_stk = realloc(dc_stk, (size_t)(dc_scap = dc_scap ? dc_scap * 2 : 64) * sizeof *dc_stk);
+      dc_stk[top++] = u;
+      Port arr = q;
+      prev = (Port){u, 0};
+      q = WIRE(n, prev);
+      if (!at_copy(n, q)) {                             /* u is the last fan: a new class */
+        if (ndcc == cdcc) dcc = realloc(dcc, (size_t)(cdcc = cdcc ? cdcc * 2 : 256) * sizeof *dcc);
+        int ci = ndcc++;
+        dcc[ci] = (DcClass){u, top > 1 ? arr.port : 0, 0};
+        for (int i = 0; i < top; i++) { dc_cls[dc_stk[i]] = ci; dc_len[dc_stk[i]] = top - 1 - i; dc_ep[dc_stk[i]] = ep; }
+        total += top;
+        break;
+      }
+    }
+    if (total >= n->nn) return descend_plain(n, p, hops);
+  }
+  if (hops) *hops = total;
+  return q;
+}
+
 void net_init(Net *n, int cap) {
   lvl_prefix_forget(n);
+  dc_bump();
   n->cap = cap; n->tag = malloc(cap); n->wire = malloc(cap * 3 * sizeof(Port));
   n->scope = malloc(cap * sizeof(Scope));
   n->act = NULL; n->atop = 0; n->actcap = 0; n->dead = calloc(cap, 1);
@@ -236,6 +400,7 @@ void net_init(Net *n, int cap) {
 
 void net_free(Net *n) {
   lvl_prefix_forget(n);
+  dc_bump(); if (dc_net == n) dc_net = NULL;
   for (int i = 0; i < n->nheld; i++) {
     LinDriver *d = n->held_drv[i];
     if (d && DRV_HAS(d, release_claim) && d->release_claim)
@@ -317,6 +482,7 @@ Port net_alloc(Net *n, int tag, Scope sc) {
     fflush(stderr);
     abort();
   }
+  dc_touch_node(n, id);
   n->tag[id] = tag; n->dead[id] = 0; n->scope[id] = sc;
   if (tag == DUP && (int)sc < n->lvcap) __atomic_fetch_add(&n->lv_ndup[sc], 1, __ATOMIC_RELAXED);   /* (no interning in a wave: lvcap holds) */
   if (tag == DUP && sc && lv_is_fresh(n, sc)) fx_alloc_note(n, id);
@@ -404,6 +570,7 @@ static void fx_alloc_note(Net *n, int id) { if (in_parallel) ib_push(&t_fx[my_ti
 /* Put `v` on the pending list.  Serial only.  `dead == 2` means "already on a list". */
 static void node_free(Net *n, int v) {
   if (v <= 0 || v >= n->nn || n->dead[v] == 2) return;
+  dc_touch_node(n, v);
   if (n->tag[v] == DUP && (int)n->scope[v] < n->lvcap) n->lv_ndup[n->scope[v]]--;
   if (n->tag[v] == DUP && n->fx) fx_dirty_fan(n, v);
   act_drop(n, v);
@@ -432,7 +599,7 @@ static inline int mutual(const Net *n, Port q, Port from) {
 static void era_attach(Net *n, Port q, Port from, int reuse) {
   if (!mutual(n, q, from)) { if (reuse > 0) node_free(n, reuse); return; }
   int e;
-  if (reuse > 0) { e = reuse; act_drop(n, e);
+  if (reuse > 0) { e = reuse; act_drop(n, e); dc_touch_node(n, e);
                    if (n->tag[e] == DUP && (int)n->scope[e] < n->lvcap) n->lv_ndup[n->scope[e]]--;
                    n->tag[e] = ERA; n->dead[e] = 0;
                    n->wire[e * 3 + 1] = n->wire[e * 3 + 2] = NONE; }
@@ -811,6 +978,7 @@ static void fx_rebuild(Net *n) {
 void net_sever(Net *n, Port p) {
   if (p.node < 0 || p.node >= n->nn) return;
   Port w = WIRE(n, p);
+  dc_change(n, p); dc_change(n, w);
   WIRE(n, p) = NONE;
   if (w.node >= 0 && w.node < n->nn && !n->dead[w.node] && WIRE(n, w).node == p.node && WIRE(n, w).port == p.port) {
     WIRE(n, w) = NONE;
@@ -858,6 +1026,7 @@ void net_retire_pair(Net *n, int a, int b) { retire(n, a, b); }   /* (a device d
 
 void net_link(Net *n, Port a, Port b, int enqueue) {
   if (a.node < 0 || b.node < 0) return;
+  dc_change(n, a); dc_change(n, b);
   WIRE(n, a) = b; WIRE(n, b) = a;
   if (a.port == 0 && n->tag[a.node] == ERA) { era_note(n, a.node); return; }
   if (b.port == 0 && n->tag[b.node] == ERA) { era_note(n, b.node); return; }
@@ -1416,7 +1585,13 @@ static void net_mark_demand(Net *n) {
       if (t == ERA) break;
       if (t == LAM && p.port != 0) break;               /* binder / body: a thunk until applied */
       if (t == APP && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }  /* result -> function */
-      if (t == DUP && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }  /* aux -> sharing point */
+      if (t == DUP && p.port != 0) {                     /* aux -> sharing point, a stretch of fans at once (net_descend):
+                                                            no fan entered at a copy port is in a queued pair, and a later
+                                                            walk reaching one descends to the same, marked, arrival */
+        Port d = net_descend(n, p, NULL);
+        p = at_copy(n, d) ? WIRE(n, ((Port){u, 0})) : d;
+        continue;
+      }
       /* At a principal port: WHNF if nothing faces it, a redex pair if a principal does.  Marking
          the facing node is enough -- the wave fires the pair, and the next walk continues past it. */
       Port q = WIRE(n, p);
@@ -1463,7 +1638,8 @@ static int walk_reaches_redex(Net *n, Port p) {
     if (t == ROOT) { p = WIRE(n, p); continue; }
     if (t == ERA) return 1;                          /* (the walk marks it, and a queued pair of marked ends fires) */
     if (t == LAM && p.port != 0) return 0;
-    if ((t == APP || t == DUP) && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }
+    if (t == DUP && p.port != 0) { Port d = net_descend(n, p, NULL); p = at_copy(n, d) ? WIRE(n, ((Port){u, 0})) : d; continue; }   /* (as the walk) */
+    if (t == APP && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }
     Port q = WIRE(n, p);
     if (q.node < 0 || q.node >= n->nn || q.port != 0 || n->dead[q.node]) return 0;
     int qt = n->tag[q.node];
@@ -1557,7 +1733,7 @@ static void wave_pool_start(int want) {
 static int lin_wstats = -1; static int64_t wv_waves, wv_fired, wv_max, wv_batch, wv_par, wv_width, wv_walked;
 static void wv_report(void) {
   wv_walked = walk_steps;
-  fprintf(stderr, "[wave] waves=%" PRId64 " fired=%" PRId64 " max=%" PRId64 " par_batches=%" PRId64 " par_pairs=%" PRId64 " width=%" PRId64 " walked=%" PRId64 "\n", wv_waves, wv_fired, wv_max, wv_batch, wv_par, wv_width, wv_walked);
+  fprintf(stderr, "[wave] waves=%" PRId64 " fired=%" PRId64 " max=%" PRId64 " par_batches=%" PRId64 " par_pairs=%" PRId64 " width=%" PRId64 " walked=%" PRId64 " descended=%" PRId64 "\n", wv_waves, wv_fired, wv_max, wv_batch, wv_par, wv_width, wv_walked, dc_walked);
 }
 
 static int *fw_tkey; static unsigned *fw_tgen; static int fw_tcap; static unsigned fw_gen;

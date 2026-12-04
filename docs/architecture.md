@@ -127,6 +127,18 @@ inside a recursion is as deep as the calls made so far, so a walk up the
 parents made every read cost the recursion's depth. A read under `lin_read_at`
 that reaches such a fan stops there instead of walking on through copy 1.
 
+Readers also follow fans from a copy port to what the principal faces
+(`net_descend`). A duplication that waits at an unfired redex, for example
+inside a recursion's definition, gets one more fan on that path from every call
+that copies past it. So the core keeps what each walk learns. The fans crossed
+form a class with a last fan, and each fan stores its class and its distance to
+that last fan. What the last fan's principal faces is read live. The hops inside
+a class are marked, and the core sees any rewiring of a marked port, or the
+freeing of its node. If the hop into the last fan changes, the fan before it
+becomes the last fan, so a chain consumed from its far end costs one step per
+fan. Any other change makes the fans above it forget. The demand walk, the fan
+walks of readers, arith's op-head test and fn's call recogniser all use it.
+
 A `let` binds one net that every use shares, including uses inside its own value.
 A recursive definition is therefore a cycle in the net, not an unrolling.
 

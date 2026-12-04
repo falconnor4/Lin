@@ -167,6 +167,12 @@ Scope net_call_label(Net *n);
    level under M with bit 7, which no position has), so the mark travels with the net into copies and artifacts.
    A label whose fans are not all the definition's must not be marked: renaming one side of a pair parts it. */
 void net_label_private(Net *n, Scope M);
+/* Follow fans from a copy port to what each principal faces, until arriving anywhere but a fan's copy port;
+   `hops` (may be NULL) gets the number of wires followed.  Answers are kept and forgotten when a port they
+   were read through is rewired (net.c, descending through waiting fans).  net_descend_forget drops them all:
+   for code that writes wires without net_link. */
+Port net_descend(Net *n, Port p, int64_t *hops);
+void net_descend_forget(void);
 /* is level `a` level `at` or one of its ancestors?  Logarithmic in `at`'s depth (lv_jump). */
 int net_level_within(const Net *n, Scope a, Scope at);
 /* the label of the program an instance label stands for (net_call_label); any other label is its own */

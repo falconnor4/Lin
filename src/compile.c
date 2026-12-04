@@ -93,6 +93,7 @@ static Port *use_ports(CVar *e, Port bind) {
     ts[i + 1] = N->wire[e->extra[i].node * 3 + 1];
     N->dead[e->extra[i].node] = 1;
     N->wire[e->extra[i].node * 3 + 1] = (Port){-1, 0};
+    net_descend_forget();
   }
   return ts;
 }
@@ -196,7 +197,7 @@ static Port ct_in(Term *t, Scope sc) {
       free(ts);
     }
     free(e->extra);
-    N->dead[ph.node] = 1; N->wire[ph.node * 3 + 1] = (Port){-1, 0};
+    N->dead[ph.node] = 1; N->wire[ph.node * 3 + 1] = (Port){-1, 0}; net_descend_forget();
     csp--;
     if (fix_term) term_free(fix_term);
     return result;
