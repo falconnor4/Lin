@@ -98,6 +98,47 @@ only those fans and their own ports. A recursive call's copy of its definition i
 the case it was made for (see [the drivers](drivers.md)): without it, every call
 leaves its fans waiting in the definition and later calls walk through them all.
 
+A recursive call's fan copies its definition, and the definition's own fans are
+copied with it. The commuting rule keeps a fan's label on both copies, so the
+copy each call makes of one sharing in the definition carries the same label as
+every other call's copy. When one call's copy reaches another's (a recursion that
+wraps the closure it was passed once per call), their fans cancel as if they
+were partners, and the program prints nothing (issue #44). So a recursive call's
+label is a *call label* (`net_call_label`, a fresh label marked as a call's). When
+one of its fans passes a fan of program label M, the copy left on the call's own
+side takes M's *instance* in that call: M's path, interned in the trie under the
+call's label. All the fans of one call's copy of M meet each other, and never
+another call's. Being trie levels, instances survive copies of the net and
+artifacts. A call label is reused only once none of its instances labels a fan.
+
+Only a label the definition holds whole gets instances. Every live fan of that
+label must lie in the definition when its first call is expanded
+(`net_label_private`, marked in the trie). A fan whose partner is outside the
+definition would otherwise be renamed on one side only, and the pair would part.
+The walk that finds these labels stops at the fans that bring in a value the
+definition shares with the rest of the program (an operator's code, a helper).
+Those fans are entered at a copy, and their roots are outside. Their labels stay
+as they were.
+Readers that judge a fan by its label (`fan_encloses`) read an instance as the
+program label it stands for (`net_instance_of`). Whether that label encloses the
+reader's level is asked through skip pointers in the label trie
+(`net_level_within`), so the cost is logarithmic in the level's depth. A level
+inside a recursion is as deep as the calls made so far, so a walk up the
+parents made every read cost the recursion's depth. A read under `lin_read_at`
+that reaches such a fan stops there instead of walking on through copy 1.
+
+Readers also follow fans from a copy port to what the principal faces
+(`net_descend`). A duplication that waits at an unfired redex, for example
+inside a recursion's definition, gets one more fan on that path from every call
+that copies past it. So the core keeps what each walk learns. The fans crossed
+form a class with a last fan, and each fan stores its class and its distance to
+that last fan. What the last fan's principal faces is read live. The hops inside
+a class are marked, and the core sees any rewiring of a marked port, or the
+freeing of its node. If the hop into the last fan changes, the fan before it
+becomes the last fan, so a chain consumed from its far end costs one step per
+fan. Any other change makes the fans above it forget. The demand walk, the fan
+walks of readers, arith's op-head test and fn's call recogniser all use it.
+
 A `let` binds one net that every use shares, including uses inside its own value.
 A recursive definition is therefore a cycle in the net, not an unrolling.
 

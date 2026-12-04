@@ -132,6 +132,14 @@ typedef struct {
   unsigned char *rootn;
   /* FRESH LABELS (net_fresh_label): the fans of each, and the labels to look at again.  Core-private. */
   struct LinFresh *fx;
+  /* lv_ndup[l]: live fans (DUP) labelled l, sized with the trie (lvcap).  Counted at net_alloc and node_free,
+     recounted at a load or copy (net_level_set).  It may OVERCOUNT (a fan turned eraser in place, one marked
+     dead and not yet freed), never undercount: a reader asking "are these all the l-fans?" errs towards no.
+     Appended last, so no earlier field moves. */
+  int *lv_ndup;
+  /* lv_jump[l]: an ancestor of level l, chosen so that net_level_within finds any ancestor of l in steps
+     logarithmic in l's depth (see net.c, lv_set_jump).  Sized and kept with lv_parent.  Appended last. */
+  int *lv_jump;
 } Net;
 
 /* wire of a port (drivers read the graph directly) */
@@ -148,6 +156,27 @@ Port net_alloc(Net *n, int tag, Scope sc);
    copy (the values they held for the dead copy get erasers).  Interning never produces this level, so no
    position-derived label can coincide with it; a level is reused only when no fan carries it any more. */
 Scope net_fresh_label(Net *n);
+/* A FRESH LABEL FOR ONE CALL: net_fresh_label's kind, for the fan that copies a recursive definition at a call
+   (fn.c, y_expand).  When one of its fans commutes with a fan of a program label M, the copy left on the call's
+   own side takes M's INSTANCE in that call -- M's path, interned under the call's label -- so the fans of one
+   call's copy of M meet only each other, never another call's (the trie keeps it: it survives copies and
+   artifacts).  Its level's bit is 4; a fresh label's is 3. */
+Scope net_call_label(Net *n);
+/* M IS A RECURSIVE DEFINITION'S OWN: every live fan labelled M lies in a closed definition that is about to be copied
+   call by call (fn.c, y_expand), so a call's copy of M may take an instance label (above).  Marked in the trie (a
+   level under M with bit 7, which no position has), so the mark travels with the net into copies and artifacts.
+   A label whose fans are not all the definition's must not be marked: renaming one side of a pair parts it. */
+void net_label_private(Net *n, Scope M);
+/* Follow fans from a copy port to what each principal faces, until arriving anywhere but a fan's copy port;
+   `hops` (may be NULL) gets the number of wires followed.  Answers are kept and forgotten when a port they
+   were read through is rewired (net.c, descending through waiting fans).  net_descend_forget drops them all:
+   for code that writes wires without net_link. */
+Port net_descend(Net *n, Port p, int64_t *hops);
+void net_descend_forget(void);
+/* is level `a` level `at` or one of its ancestors?  Logarithmic in `at`'s depth (lv_jump). */
+int net_level_within(const Net *n, Scope a, Scope at);
+/* the label of the program an instance label stands for (net_call_label); any other label is its own */
+Scope net_instance_of(const Net *n, Scope s);
 void net_link(Net *n, Port a, Port b, int enqueue);
 /* Cut the wire at `p` at both ends and ERASE what was on the other side: the partner end gets an eraser,
    so the subgraph behind it is reclaimed by the erasure rules (a shared one, behind a DUP, survives for its
@@ -187,6 +216,7 @@ Scope scope_app(Net *n, Scope s, int bit);   /* one step deeper */
 Scope scope_meet(Net *n, Scope a, Scope b);   /* lowest common ancestor */
 /* place `s` (a level in `src`) under `lvl` in `n`: what a spliced clone's gauges need */
 Scope scope_rebase(Net *n, const Net *src, Scope lvl, Scope s);
+void scope_rebase_begin(void);   /* before each splice: its fresh labels are new ones, not an earlier splice's */
 int net_level_count(const Net *n);
 void net_level_set(Net *n, int nlv, const int *parent, const unsigned char *bit);
 
@@ -215,8 +245,10 @@ enum { LIN_ENC_NUM, LIN_ENC_BOOL, LIN_ENC_CONS, LIN_ENC_STR, LIN_ENC_OP, LIN_ENC
    of structure by cutting it and waiting for a sweep would now leak.  ABI 8 is FRESH LABELS: a duplication
    given a label of its own (net_fresh_label) is retired by the core once one of its copies can no longer be
    observed -- its fans become wires without interacting -- so a driver must not hold a port into such a fan
-   across a safepoint expecting the fan to still be there. */
-#define LIN_DRIVER_ABI   8u
+   across a safepoint expecting the fan to still be there.  ABI 9 is CALL LABELS: a fresh label's level has bit 3
+   or 4 (net_call_label), and a label under a call's (parent not 0, its top level fresh) is an instance's -- a
+   driver testing for a fresh label checks `lv_parent == 0 && lv_bit >= 3`. */
+#define LIN_DRIVER_ABI   9u
 #define LIN_CAP_NATIVE_NUM 0x01u                 /* satur `_ffi` arithmetic */
 #define LIN_CAP_FIXED      0x02u                 /* beta / annihilate / erase */
 #define LIN_CAP_COMMUTE    0x04u                 /* LAM|APP x DUP (allocating) */
@@ -501,7 +533,8 @@ void lin_fan_unchoose_all(void);
 /* A READ THAT MUST NOT SPECULATE (src/io.c, CHOOSING A COPY).  `lin_read_at` is the level of the redex whose operands
    are being read (-1: no such read).  A crossing walk that reaches the principal of a fan nobody chose, from a fan
    whose sharing point does not enclose that level, sets `lin_read_crossed`, and the read forces nothing from then on:
-   the value there is one per copy, and copy 1 may be a copy no one needs -- whose computation need not end. */
+   the value there is one per copy, and copy 1 may be a copy no one needs -- whose computation need not end.  That
+   walk also STOPS at the fan (it returns the fan's principal, which reads as no value). */
 extern int lin_read_at, lin_read_crossed;
 Port net_dup_hop(Net *n, Port p);                       /* deref it the way an arriving port implies */
 int  net_ffi_fn(Net *n, Port p, char *fn, int fnmax);   /* fn name of a _ffi closure */

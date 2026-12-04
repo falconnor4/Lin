@@ -68,6 +68,7 @@ static Port ct_splice(Def *d, Scope sc) {
   Net *s = d->compiled;
   Scope lvl = fan_lvl();
   int n = s->nn, *map = malloc(sizeof(int) * (size_t)(n ? n : 1));
+  scope_rebase_begin();
   for (int i = 0; i < n; i++)   /* only LIVE nodes: a consumed one is reclaimed, never part of the value */
     map[i] = s->dead[i] ? -1 : net_alloc(N, s->tag[i], scope_rebase(N, s, lvl, s->scope[i])).node;
   Port val = s->wire[0]; int vn = val.node;
@@ -92,6 +93,7 @@ static Port *use_ports(CVar *e, Port bind) {
     ts[i + 1] = N->wire[e->extra[i].node * 3 + 1];
     N->dead[e->extra[i].node] = 1;
     N->wire[e->extra[i].node * 3 + 1] = (Port){-1, 0};
+    net_descend_forget();
   }
   return ts;
 }
@@ -195,7 +197,7 @@ static Port ct_in(Term *t, Scope sc) {
       free(ts);
     }
     free(e->extra);
-    N->dead[ph.node] = 1; N->wire[ph.node * 3 + 1] = (Port){-1, 0};
+    N->dead[ph.node] = 1; N->wire[ph.node * 3 + 1] = (Port){-1, 0}; net_descend_forget();
     csp--;
     if (fix_term) term_free(fix_term);
     return result;

@@ -21,8 +21,11 @@ static void fx_note(Net *n, int fan);        /* fresh labels: below, beside the 
 static void fx_free(Net *n);
 static void fx_alloc_note(Net *n, int id);
 static void fx_rebuild(Net *n);
+static int net_derive_step(Net *n, int at, int bit);
 static void fx_dirty_fan(Net *n, int fan);
 static inline int lv_is_fresh(const Net *n, Scope s);
+static Scope call_new_level(Net *n, int call);
+static int inst_name_call(Net *n, int cur, int c);
 static int reduce_depth;  /* how deep the reducer is; only the outermost may publish or reclaim */
 int lin_reduce_nested(void) { return reduce_depth > 1; }   /* (inside a force made from within a reduction: someone above holds ports of this net) */
 static int nested_reduce; /* a driver's reducer ran inside the wave being dispatched (see net_flush_free) */
@@ -51,7 +54,10 @@ static void lv_ensure(Net *n, int need) {
   while (nc < need) nc *= 2;
   n->lv_parent = realloc(n->lv_parent, (size_t)nc * sizeof(int));
   n->lv_depth = realloc(n->lv_depth, (size_t)nc * sizeof(int));
+  n->lv_jump = realloc(n->lv_jump, (size_t)nc * sizeof(int));
   n->lv_bit = realloc(n->lv_bit, (size_t)nc);
+  n->lv_ndup = realloc(n->lv_ndup, (size_t)nc * sizeof(int));
+  memset(n->lv_ndup + n->lvcap, 0, (size_t)(nc - n->lvcap) * sizeof(int));
   n->lvcap = nc;
 }
 /* the table must stay at most half full, or the probe below never finds an empty slot */
@@ -67,11 +73,33 @@ static void lv_rehash(Net *n, int cap) {
   /* ids are 1..nlv: `l < nlv` left the LAST live level out of the table, so looking its path up
      again interned a second id for a path that already had one. */
   for (int l = 1; l <= n->nlv; l++) {
-    if (!n->lv_parent[l] && n->lv_bit[l] == 3) continue;   /* a fresh label: no path names it (net_fresh_label) */
+    if (!n->lv_parent[l] && n->lv_bit[l] >= 3) continue;   /* a fresh label (or a call's): no path names it (net_fresh_label) */
     unsigned h = ((unsigned)n->lv_parent[l] * 2654435761u + (unsigned)n->lv_bit[l]) & (unsigned)(cap - 1);
     while (n->lv_hash[h]) h = (h + 1) & (unsigned)(cap - 1);
     n->lv_hash[h] = l; }
 
+}
+/* SKIP POINTERS (Myers' skew-binary jumps).  A level's jump is its parent, or -- when the parent's jump and the
+   jump's own jump span equal depths -- the jump's jump, so the spans along any path are 1, 1, 3, 1, 1, 3, 7, ...
+   and reaching an ancestor at a given depth takes steps logarithmic in the distance.  A reader that asks whether
+   a fan's label encloses its position (io.c, fan_encloses) asked it by walking parents, and a position inside
+   a recursion is as deep as the calls made so far: a lazy left fold of N additions spent 38 % of its time in that
+   walk at N = 1000, quadrupling with each doubling of N (#43).  Set whenever lv_parent is. */
+static void lv_set_jump(Net *n, int l) {
+  int p = n->lv_parent[l];
+  if (!p) { n->lv_jump[l] = 0; return; }
+  int j = n->lv_jump[p], jj = j ? n->lv_jump[j] : 0;
+  int dp = n->lv_depth[p], dj = j ? n->lv_depth[j] : 0, djj = jj ? n->lv_depth[jj] : 0;
+  n->lv_jump[l] = (j && dp - dj == dj - djj) ? jj : p;
+}
+int net_level_within(const Net *n, Scope a, Scope at) {
+  int l = (int)at, d = a ? n->lv_depth[a] : 0;
+  if (!a) return 1;
+  while (l && n->lv_depth[l] > d) {
+    int j = n->lv_jump[l];
+    l = (j && n->lv_depth[j] >= d) ? j : n->lv_parent[l];
+  }
+  return l == (int)a;
 }
 static int lv_intern(Net *n, int parent, int bit) {
   if (!n->lv_hcap) lv_rehash(n, lv_hcap_for(n->nlv));
@@ -87,8 +115,16 @@ static int lv_intern(Net *n, int parent, int bit) {
   int l = ++n->nlv;                    /* ids start at 1; 0 is the root */
   n->lv_parent[l] = parent; n->lv_bit[l] = (unsigned char)bit;
   n->lv_depth[l] = parent ? n->lv_depth[parent] + 1 : 1;
+  lv_set_jump(n, l);
   n->lv_hash[h] = l;
   return l;
+}
+static int lv_find(const Net *n, int parent, int bit) {   /* the level of (parent, bit) if interned, else 0 */
+  if (!n->lv_hcap) return 0;
+  unsigned h = ((unsigned)parent * 2654435761u + (unsigned)bit) & (unsigned)(n->lv_hcap - 1);
+  for (int l; (l = n->lv_hash[h]); h = (h + 1) & (unsigned)(n->lv_hcap - 1))
+    if (n->lv_parent[l] == parent && n->lv_bit[l] == (unsigned char)bit) return l;
+  return 0;
 }
 static int lv_depth(Net *n, int l) { return l ? n->lv_depth[l] : 0; }
 static int lv_up(Net *n, int l) { return l ? n->lv_parent[l] : 0; }
@@ -118,6 +154,8 @@ static unsigned char *lv_path_reserve(int d) {
   return lv_path;
 }
 
+static Scope *mf; static int mfcap;               /* scope_rebase's fresh labels: source level -> level here */
+void scope_rebase_begin(void) { if (mf) memset(mf, 0, (size_t)mfcap * sizeof *mf); }
 Scope scope_rebase(Net *n, const Net *src, Scope lvl, Scope s) {
   /* A level id is local to its net's trie, so a clone's levels must always be re-interned into
      the target -- even when the clone sits at the root level.  (Bit-words could be copied
@@ -125,18 +163,30 @@ Scope scope_rebase(Net *n, const Net *src, Scope lvl, Scope s) {
      the target trie.)  result = lvl ++ path_of(s) */
   int cur = (int)lvl;
   if (!s) return (Scope)cur;
-  if (!src->lv_parent[s] && src->lv_bit[s] == 3) {   /* a fresh label: a fresh one here, one per source label */
-    static const Net *mf_src, *mf_dst; static Scope *mf; static int mfcap;
-    if (mf_src != src || mf_dst != n) { mf_src = src; mf_dst = n; if (mf) memset(mf, 0, (size_t)mfcap * sizeof *mf); }
-    if ((int)s >= mfcap) { int c = (int)s * 2 + 64; mf = realloc(mf, (size_t)c * sizeof *mf); memset(mf + mfcap, 0, (size_t)(c - mfcap) * sizeof *mf); mfcap = c; }
-    if (!mf[s]) mf[s] = net_fresh_label(n);
-    return mf[s];
-  }
   int d = src->lv_depth[s];
   unsigned char *p = lv_path_reserve(d);
-  int l = (int)s;
-  for (int i = d - 1; i >= 0; i--) { p[i] = src->lv_bit[l]; l = src->lv_parent[l]; }
+  int l = (int)s, top = 0;
+  for (int i = d - 1; i >= 0; i--) { p[i] = src->lv_bit[l]; top = l; l = src->lv_parent[l]; }
+  if (src->lv_bit[top] >= 3) {   /* a fresh label, or one under a call's (an instance's): a new one here, one per source label */
+    /* one map per SPLICE (scope_rebase_begin): two splices of one definition are two duplications, and sharing a
+       fresh label between them would let one's fans annihilate the other's.  (Keyed by source, target and level it
+       was shared by every top-level splice of a definition -- all at level 0 -- and a label recycled between two
+       forms was then found again in the map: a level of the trie under its own descendant, and the walk up from
+       it never ended -- test/stream.lin under the native driver, after a form that failed.) */
+#define MF(t) ((t) >= mfcap ? (mf = realloc(mf, (size_t)((t) * 2 + 64) * sizeof *mf), memset(mf + mfcap, 0, (size_t)((t) * 2 + 64 - mfcap) * sizeof *mf), mfcap = (t) * 2 + 64) : 0, \
+               mf[t] ? mf[t] : (mf[t] = call_new_level(n, src->lv_bit[t] == 4)))
+    cur = (int)MF(top);
+    for (int i = 1; i < d; i++) {
+      if (p[i] != 5) { cur = net_derive_step(n, cur, p[i]); continue; }
+      int c = 0, sh = 0;                             /* a call named by an instance's path: its level here */
+      for (i++; i < d && p[i] >= 128; i++, sh += 7) c |= (p[i] & 127) << sh;
+      cur = inst_name_call(n, cur, (int)MF(c));      /* (p[i] is the 6) */
+    }
+#undef MF
+    return (Scope)cur;
+  }
   for (int i = 0; i < d; i++) cur = lv_intern(n, cur, p[i]);
+  if (cur && lv_find(src, (int)s, 7)) lv_intern(n, cur, 7);   /* (its mark: net_label_private) */
   return (Scope)cur;
 }
 
@@ -147,27 +197,195 @@ void net_level_set(Net *n, int nlv, const int *parent, const unsigned char *bit)
   lvl_prefix_forget(n);
   lv_ensure(n, nlv + 1);
   n->nlv = nlv;
-  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0;
+  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0; n->lv_jump[0] = 0;
   for (int l = 1; l <= nlv; l++) {
     n->lv_parent[l] = parent[l - 1]; n->lv_bit[l] = bit[l - 1];
     n->lv_depth[l] = n->lv_parent[l] ? n->lv_depth[n->lv_parent[l]] + 1 : 1;
+    lv_set_jump(n, l);
   }
   lv_rehash(n, lv_hcap_for(nlv));
+  memset(n->lv_ndup, 0, (size_t)n->lvcap * sizeof(int));   /* the nodes are in place: count their fans again */
+  for (int i = 1; i < n->nn; i++)
+    if (!n->dead[i] && n->tag[i] == DUP && (int)n->scope[i] < n->lvcap) n->lv_ndup[n->scope[i]]++;
   fx_rebuild(n);                        /* the nodes are in place (a load, a copy): their fresh fans, found again */
 }
 
 int net_level_count(const Net *n) { return n->nlv; }
 
+/* ---------------- descending through waiting fans ----------------
+   Entered at a copy port, a fan leads to whatever its principal faces; a reader looking for a value through
+   sharing follows that until it arrives somewhere other than a fan's copy port (net_descend).  Where a
+   duplication waits -- at a redex that has not fired, inside a recursion's definition, say -- every call that
+   copies past it leaves one fan more on that path, and the path grows with the calls made: a lazy left fold
+   of N additions read across N fans per operation and was quadratic (#43).
+   So what a walk learns is kept.  The fans it crossed form a CLASS whose LAST fan is the one whose principal
+   arrived somewhere else; each fan keeps its class and its distance to that last fan.  What the last fan's
+   principal faces is read afresh every time, so the far end may change freely.  The hops inside a class are
+   MARKED (a member's principal and the copy port it arrives at), and rewiring a marked port, or freeing or
+   remaking its node, is seen (net_link, net_sever, node_free, net_alloc):
+     - the hop into the last fan: its predecessor becomes the last fan, for the whole class at once -- a chain
+       consumed from its far end, one fan per step, costs one step per fan;
+     - any other hop: the fans above it forget, back up the marked hops (a class cannot be split in place).
+   A fan attached to the free copy port at a chain's top, or an eraser reaching a copy nobody wanted, touches
+   no marked port.  Serial only: a threaded wave neither reads nor keeps, and forgets everything it touches. */
+static const Net *dc_net; static int dc_cap;
+static int *dc_cls; static int64_t *dc_len; static unsigned *dc_ep, *mk_ep, *dc_vis; static unsigned char *mk_bits;
+typedef struct { int lf, c; int64_t sub; } DcClass;    /* last fan, the copy port its members arrive at (-1: both), hops it moved up */
+static DcClass *dcc; static int ndcc, cdcc;
+static unsigned dc_epoch = 1, dc_vstamp;
+static int64_t dc_walked;   /* fans net_descend crossed one by one (not from what it kept): LIN_WAVE_STATS `descended=` */
+static int *dc_stk; static int dc_scap;
+static inline void dc_bump(void) { __atomic_add_fetch(&dc_epoch, 1, __ATOMIC_RELAXED); }
+static inline int dc_marked(const Net *n, Port p) {
+  return n == dc_net && p.node >= 0 && p.node < dc_cap && p.port >= 0 && p.port < 3 &&
+         mk_ep[p.node] == dc_epoch && ((mk_bits[p.node] >> p.port) & 1);
+}
+static inline void dc_mark(Port p, unsigned ep) {
+  if (p.node < 0 || p.node >= dc_cap || p.port < 0 || p.port > 2) return;
+  if (mk_ep[p.node] != ep) { mk_ep[p.node] = ep; mk_bits[p.node] = 0; }
+  mk_bits[p.node] |= (unsigned char)(1u << p.port);
+}
+static inline void dc_unmark(Port p) { if (mk_ep[p.node] == dc_epoch) mk_bits[p.node] &= (unsigned char)~(1u << p.port); }
+static inline int dc_kept(int u) { return dc_ep[u] == dc_epoch; }
+/* fan x forgets, and every fan above it */
+static int *dc_up_stk; static int dc_up_cap;
+static void dc_up(const Net *n, int x) {
+  if (!dc_kept(x)) return;
+  int top = 0;
+  dc_ep[x] = 0;
+  if (top == dc_up_cap) dc_up_stk = realloc(dc_up_stk, (size_t)(dc_up_cap = dc_up_cap ? dc_up_cap * 2 : 64) * sizeof *dc_up_stk);
+  dc_up_stk[top++] = x;
+  while (top) {
+    int u = dc_up_stk[--top];
+    for (int c = 1; c <= 2; c++) {
+      Port a = {u, c};
+      if (!dc_marked(n, a)) continue;
+      dc_unmark(a);
+      Port q = WIRE(n, a);
+      if (q.port != 0 || q.node < 0 || q.node >= dc_cap || !dc_kept(q.node)) continue;
+      dc_unmark(q);
+      dc_ep[q.node] = 0;
+      if (top == dc_up_cap) dc_up_stk = realloc(dc_up_stk, (size_t)(dc_up_cap = dc_up_cap * 2) * sizeof *dc_up_stk);
+      dc_up_stk[top++] = q.node;
+    }
+  }
+}
+/* the marked hop x.0 -- y.c is about to change */
+static void dc_hop(const Net *n, int x, int y, int c) {
+  dc_unmark((Port){x, 0}); dc_unmark((Port){y, c});
+  if (x < 0 || x >= dc_cap || !dc_kept(x)) return;
+  DcClass *k = &dcc[dc_cls[x]];
+  if (k->lf == y && k->c == c) {                       /* into the last fan: x is the last fan now */
+    if (y < dc_cap && dc_kept(y) && dc_cls[y] == dc_cls[x]) dc_ep[y] = 0;   /* (y is below it) */
+    k->lf = x; k->sub++;
+    int m1 = dc_marked(n, (Port){x, 1}), m2 = dc_marked(n, (Port){x, 2});
+    k->c = m1 && m2 ? -1 : m1 ? 1 : m2 ? 2 : 0;
+    return;
+  }
+  dc_up(n, x);
+}
+static void dc_change_slow(const Net *n, Port p) {
+  if (in_parallel) { dc_bump(); return; }            /* (a wave forgets everything) */
+  Port q = WIRE(n, p);
+  if (n->tag[p.node] == DUP && p.port == 0) {         /* a member's principal: the hop it leaves by */
+    if (q.node >= 0 && q.node < n->nn && q.port != 0 && dc_marked(n, q)) dc_hop(n, p.node, q.node, q.port);
+    else { dc_unmark(p); dc_up(n, p.node); }
+    return;
+  }
+  /* a copy port some member arrives at */
+  if (q.node >= 0 && q.node < n->nn && q.port == 0 && dc_marked(n, q)) dc_hop(n, q.node, p.node, p.port);
+  else dc_unmark(p);
+}
+static inline void dc_change(const Net *n, Port p) { if (dc_marked(n, p)) dc_change_slow(n, p); }
+/* node v is freed, reused or remade: its marked hops change, and it keeps nothing */
+static inline void dc_touch_node(const Net *n, int v) {
+  if (n != dc_net || v < 0 || v >= dc_cap) return;
+  if (mk_ep[v] == dc_epoch && mk_bits[v]) for (int k = 0; k < 3; k++) dc_change(n, (Port){v, k});
+  if (dc_kept(v)) { if (in_parallel) dc_bump(); else dc_up(n, v); }
+}
+void net_descend_forget(void) { dc_bump(); }
+static Port descend_plain(const Net *n, Port p, int64_t *hops) {
+  int k = 0;
+  for (; k < n->nn && p.node >= 0 && p.node < n->nn && !n->dead[p.node] && n->tag[p.node] == DUP && p.port != 0; k++)
+    p = WIRE(n, ((Port){p.node, 0}));
+  if (hops) *hops = k;
+  return p;
+}
+static inline int at_copy(const Net *n, Port q) {
+  return q.node >= 0 && q.node < n->nn && !n->dead[q.node] && n->tag[q.node] == DUP && q.port != 0;
+}
+Port net_descend(Net *n, Port p, int64_t *hops) {
+  if (in_parallel) return descend_plain(n, p, hops);
+  if (dc_net != n || dc_cap < n->nn) {
+    int c = n->cap > n->nn ? n->cap : n->nn;
+    if (c > dc_cap) {
+      dc_cls = realloc(dc_cls, (size_t)c * sizeof *dc_cls); dc_len = realloc(dc_len, (size_t)c * sizeof *dc_len);
+      dc_ep = realloc(dc_ep, (size_t)c * sizeof *dc_ep); mk_ep = realloc(mk_ep, (size_t)c * sizeof *mk_ep);
+      dc_vis = realloc(dc_vis, (size_t)c * sizeof *dc_vis); mk_bits = realloc(mk_bits, (size_t)c);
+      memset(dc_ep + dc_cap, 0, (size_t)(c - dc_cap) * sizeof *dc_ep); memset(mk_ep + dc_cap, 0, (size_t)(c - dc_cap) * sizeof *mk_ep);
+      memset(dc_vis + dc_cap, 0, (size_t)(c - dc_cap) * sizeof *dc_vis); memset(mk_bits + dc_cap, 0, (size_t)(c - dc_cap));
+      dc_cap = c;
+    }
+    if (dc_net != n) { dc_net = n; dc_bump(); }
+  }
+  static unsigned cls_ep;
+  if (dc_epoch == 0) {                                  /* (wrapped: nothing kept may read as current) */
+    memset(dc_ep, 0, (size_t)dc_cap * sizeof *dc_ep); memset(mk_ep, 0, (size_t)dc_cap * sizeof *mk_ep); dc_epoch = 1;
+  }
+  if (cls_ep != dc_epoch) { cls_ep = dc_epoch; ndcc = 0; }   /* (classes live as long as the epoch) */
+  if (++dc_vstamp == 0) { memset(dc_vis, 0, (size_t)dc_cap * sizeof *dc_vis); dc_vstamp = 1; }
+  unsigned ep = dc_epoch;
+  int64_t total = 0;
+  Port q = p;
+  while (at_copy(n, q)) {                               /* one class (kept or new) per round */
+    int top = 0; Port prev = NONE;
+    for (;;) {
+      int u = q.node;
+      if (prev.node >= 0) { dc_mark(prev, ep); dc_mark(q, ep); }   /* (the hop from the member before) */
+      if (dc_kept(u)) {                                 /* the rest of this class is known: join it */
+        int ci = dc_cls[u]; DcClass *k = &dcc[ci];
+        int lf = k->lf;
+        if (lf < 0 || lf >= n->nn || n->dead[lf] || n->tag[lf] != DUP) { dc_up(n, u); return descend_plain(n, p, hops); }
+        int64_t h = dc_len[u] - k->sub;
+        if (u == lf && top) k->c = k->c == 0 || k->c == q.port ? q.port : -1;   /* (members now arrive at it by this port too) */
+        for (int i = 0; i < top; i++) { dc_cls[dc_stk[i]] = ci; dc_len[dc_stk[i]] = (top - i) + h + k->sub; dc_ep[dc_stk[i]] = ep; }
+        total += top + h + 1;
+        q = WIRE(n, ((Port){lf, 0}));
+        break;
+      }
+      if (dc_vis[u] == dc_vstamp || total + top >= n->nn) return descend_plain(n, p, hops);   /* (fans in a ring: walked as before) */
+      dc_vis[u] = dc_vstamp; dc_walked++;
+      if (top == dc_scap) dc_stk = realloc(dc_stk, (size_t)(dc_scap = dc_scap ? dc_scap * 2 : 64) * sizeof *dc_stk);
+      dc_stk[top++] = u;
+      Port arr = q;
+      prev = (Port){u, 0};
+      q = WIRE(n, prev);
+      if (!at_copy(n, q)) {                             /* u is the last fan: a new class */
+        if (ndcc == cdcc) dcc = realloc(dcc, (size_t)(cdcc = cdcc ? cdcc * 2 : 256) * sizeof *dcc);
+        int ci = ndcc++;
+        dcc[ci] = (DcClass){u, top > 1 ? arr.port : 0, 0};
+        for (int i = 0; i < top; i++) { dc_cls[dc_stk[i]] = ci; dc_len[dc_stk[i]] = top - 1 - i; dc_ep[dc_stk[i]] = ep; }
+        total += top;
+        break;
+      }
+    }
+    if (total >= n->nn) return descend_plain(n, p, hops);
+  }
+  if (hops) *hops = total;
+  return q;
+}
+
 void net_init(Net *n, int cap) {
   lvl_prefix_forget(n);
+  dc_bump();
   n->cap = cap; n->tag = malloc(cap); n->wire = malloc(cap * 3 * sizeof(Port));
   n->scope = malloc(cap * sizeof(Scope));
   n->act = NULL; n->atop = 0; n->actcap = 0; n->dead = calloc(cap, 1);
   n->act_of = malloc((size_t)cap * sizeof(int)); memset(n->act_of, 0xff, (size_t)cap * sizeof(int)); n->dem_out = NULL; n->dem_cnt = n->dem_cap = 0;
-  n->lv_parent = NULL; n->lv_depth = NULL; n->lv_bit = NULL; n->lv_hash = NULL;
+  n->lv_parent = NULL; n->lv_depth = NULL; n->lv_bit = NULL; n->lv_hash = NULL; n->lv_ndup = NULL; n->lv_jump = NULL;
   n->nlv = 0; n->lvcap = 0; n->lv_hcap = 0;
   lv_ensure(n, 1);                      /* the root level always exists */
-  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0;
+  n->lv_parent[0] = 0; n->lv_bit[0] = 0; n->lv_depth[0] = 0; n->lv_jump[0] = 0;
   n->nn = 0; n->steps = 0;
   n->root = NULL; n->nroot = 0; n->rootcap = 0; n->free_head = -1; n->nfree = 0; n->pend_head = -1; n->pins = 0;
   n->dem = calloc((size_t)cap, sizeof(unsigned int)); n->dem_stamp = 0;
@@ -182,6 +400,7 @@ void net_init(Net *n, int cap) {
 
 void net_free(Net *n) {
   lvl_prefix_forget(n);
+  dc_bump(); if (dc_net == n) dc_net = NULL;
   for (int i = 0; i < n->nheld; i++) {
     LinDriver *d = n->held_drv[i];
     if (d && DRV_HAS(d, release_claim) && d->release_claim)
@@ -193,7 +412,7 @@ void net_free(Net *n) {
       dslot[i]->state_free(n, n->drv[i]);
   memset(n->drv, 0, sizeof n->drv);
   free(n->tag); free(n->wire); free(n->scope); free(n->act); free(n->dead); free(n->dem); free(n->vport); free(n->rootn); free(n->act_of); free(n->dem_out);
-  free(n->lv_parent); free(n->lv_depth); free(n->lv_bit); free(n->lv_hash);
+  free(n->lv_parent); free(n->lv_depth); free(n->lv_bit); free(n->lv_hash); free(n->lv_ndup); free(n->lv_jump);
   free(n->root); free(n->era); free(n->pend);
   fx_free(n);
 }
@@ -263,7 +482,9 @@ Port net_alloc(Net *n, int tag, Scope sc) {
     fflush(stderr);
     abort();
   }
+  dc_touch_node(n, id);
   n->tag[id] = tag; n->dead[id] = 0; n->scope[id] = sc;
+  if (tag == DUP && (int)sc < n->lvcap) __atomic_fetch_add(&n->lv_ndup[sc], 1, __ATOMIC_RELAXED);   /* (no interning in a wave: lvcap holds) */
   if (tag == DUP && sc && lv_is_fresh(n, sc)) fx_alloc_note(n, id);
   for (int i = 0; i < 3; i++) n->wire[id * 3 + i] = NONE;
   return (Port){id, 0};
@@ -349,6 +570,8 @@ static void fx_alloc_note(Net *n, int id) { if (in_parallel) ib_push(&t_fx[my_ti
 /* Put `v` on the pending list.  Serial only.  `dead == 2` means "already on a list". */
 static void node_free(Net *n, int v) {
   if (v <= 0 || v >= n->nn || n->dead[v] == 2) return;
+  dc_touch_node(n, v);
+  if (n->tag[v] == DUP && (int)n->scope[v] < n->lvcap) n->lv_ndup[n->scope[v]]--;
   if (n->tag[v] == DUP && n->fx) fx_dirty_fan(n, v);
   act_drop(n, v);
   /* its demand roots go (in order): searched from the top, where a force's root is, and only as far as the
@@ -376,7 +599,9 @@ static inline int mutual(const Net *n, Port q, Port from) {
 static void era_attach(Net *n, Port q, Port from, int reuse) {
   if (!mutual(n, q, from)) { if (reuse > 0) node_free(n, reuse); return; }
   int e;
-  if (reuse > 0) { e = reuse; act_drop(n, e); n->tag[e] = ERA; n->dead[e] = 0;
+  if (reuse > 0) { e = reuse; act_drop(n, e); dc_touch_node(n, e);
+                   if (n->tag[e] == DUP && (int)n->scope[e] < n->lvcap) n->lv_ndup[n->scope[e]]--;
+                   n->tag[e] = ERA; n->dead[e] = 0;
                    n->wire[e * 3 + 1] = n->wire[e * 3 + 2] = NONE; }
   else e = net_alloc(n, ERA, scope_nil()).node;
   net_link(n, (Port){e, 0}, q, 1);
@@ -481,8 +706,13 @@ struct LinFresh {
   int *freeset;  int nfreeset, cfreeset;    /* sets whose label died: reused */
   Scope *freelv; int nfreelv, cfreelv;      /* fresh levels no fan carries: reused */
   int *dirty;    int ndirty, cdirty;
+  int *dhead, *dnext; int dcap;             /* level -> its first / next level interned under the same call (net_call_label) */
+  int *wait;     int nwait, cwait;          /* sets of call labels with no fan left whose instances still have fans */
+  unsigned char *pin; int pincap;           /* level -> 1: a call label some instance's path names (never reused) */
+  Scope *base;   int bcap;                  /* level -> its program label + 1 (net_instance_of), 0: not yet asked */
 };
-static inline int lv_is_fresh(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && n->lv_bit[s] == 3; }
+static inline int lv_is_fresh(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && n->lv_bit[s] >= 3; }
+static inline int lv_is_call(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && n->lv_bit[s] == 4; }
 static struct LinFresh *fx_get(Net *n) { if (!n->fx) n->fx = calloc(1, sizeof *n->fx); return n->fx; }
 static int fx_set_of(Net *n, Scope lab, int make) {
   struct LinFresh *f = fx_get(n);
@@ -502,17 +732,109 @@ static int fx_set_of(Net *n, Scope lab, int make) {
   f->slot_of[lab] = k + 1;
   return k;
 }
-Scope net_fresh_label(Net *n) {
+static Scope call_new_level(Net *n, int call) {
   struct LinFresh *f = fx_get(n);
   int l;
   if (f->nfreelv) l = (int)f->freelv[--f->nfreelv];
   else {
     if (n->nlv + 2 > n->lvcap) lv_ensure(n, n->nlv + 2);
     l = ++n->nlv;                                   /* not interned: no path reaches it */
-    n->lv_parent[l] = 0; n->lv_bit[l] = 3; n->lv_depth[l] = 1;
+    n->lv_parent[l] = 0; n->lv_depth[l] = 1; n->lv_jump[l] = 0;
   }
+  n->lv_bit[l] = call ? 4 : 3;                      /* (a reused level may have been the other kind) */
   fx_set_of(n, (Scope)l, 1);
   return (Scope)l;
+}
+Scope net_fresh_label(Net *n) { return call_new_level(n, 0); }
+Scope net_call_label(Net *n) { return call_new_level(n, 1); }
+/* one level under a call's label (or under one of its instances), remembered with the call */
+static int net_derive_step(Net *n, int at, int bit) {
+  int before = n->nlv, l = lv_intern(n, at, bit);
+  if (n->nlv != before) {
+    int c = at; while (n->lv_parent[c]) c = n->lv_parent[c];
+    struct LinFresh *f = fx_get(n);
+    if (l >= f->dcap || c >= f->dcap) {
+      int m = (l > c ? l : c) * 2 + 64;
+      f->dhead = realloc(f->dhead, (size_t)m * sizeof(int)); f->dnext = realloc(f->dnext, (size_t)m * sizeof(int));
+      memset(f->dhead + f->dcap, 0, (size_t)(m - f->dcap) * sizeof(int)); memset(f->dnext + f->dcap, 0, (size_t)(m - f->dcap) * sizeof(int));
+      f->dcap = m;
+    }
+    f->dnext[l] = f->dhead[c]; f->dhead[c] = l;
+  }
+  return l;
+}
+static int lv_top(const Net *n, int l) { while (l && n->lv_parent[l]) l = n->lv_parent[l]; return l; }
+static void call_pin(Net *n, int c) {
+  struct LinFresh *f = fx_get(n);
+  if (c >= f->pincap) { int m = c * 2 + 64; f->pin = realloc(f->pin, (size_t)m); memset(f->pin + f->pincap, 0, (size_t)(m - f->pincap)); f->pincap = m; }
+  f->pin[c] = 1;
+}
+/* An instance's path names another call by its level id: [5], the id in 7-bit groups (128 | bits, low group first),
+   [6], then the rest of that instance's path.  Bits 5, 6 and >= 128 are no position's, so the path reads back. */
+static int inst_name_call(Net *n, int cur, int c) {
+  cur = net_derive_step(n, cur, 5);
+  for (int t = c; t; t >>= 7) cur = net_derive_step(n, cur, 128 | (t & 127));
+  call_pin(n, c);                                   /* (its id is in a path now: the level is never reused) */
+  return net_derive_step(n, cur, 6);
+}
+/* can a fan labelled M have an instance?  A label of the program that a recursive definition holds whole
+   (net_label_private), or an instance (under a call's label); not a fresh label or anything under one */
+static int inst_ok(const Net *n, Scope M) {
+  int t = lv_top(n, (int)M);
+  if (t && n->lv_bit[t] >= 3) return n->lv_bit[t] == 4 && t != (int)M;
+  return M && lv_find(n, (int)M, 7);
+}
+/* The program label an instance stands for (inst_derive): the path after the call's label and after any call
+   named in it, looked up from the root; the label itself when it is no instance, 0 when the path is not one. */
+static Scope instance_of_path(const Net *n, Scope s);
+Scope net_instance_of(const Net *n, Scope s) {
+  if (!s || !n->lv_parent[s] || !n->fx) return s;   /* (no instance without a call label, and none at the top) */
+  struct LinFresh *f = n->fx;                        /* remembered per level: a level's path never changes */
+  if ((int)s >= f->bcap) {
+    int m = n->nlv * 2 + 64; if (m <= (int)s) m = (int)s * 2 + 64;
+    f->base = realloc(f->base, (size_t)m * sizeof(Scope)); memset(f->base + f->bcap, 0, (size_t)(m - f->bcap) * sizeof(Scope)); f->bcap = m;
+  }
+  if (!f->base[s]) f->base[s] = instance_of_path(n, s) + 1;
+  return f->base[s] - 1;
+}
+static Scope instance_of_path(const Net *n, Scope s) {
+  int t = lv_top(n, (int)s);
+  if (!t || t == (int)s || n->lv_bit[t] != 4) return s;
+  int d = n->lv_depth[s], k = d;
+  unsigned char *p = lv_path_reserve(d);
+  for (int i = d - 1, l = (int)s; i >= 0; i--) { p[i] = n->lv_bit[l]; l = n->lv_parent[l]; }
+  for (int i = 1; i < d; i++) if (p[i] == 6) k = i;
+  int from = k < d ? k + 1 : 1, cur = 0;
+  for (int i = from; i < d; i++) if (!(cur = lv_find(n, cur, p[i]))) return 0;
+  return (Scope)cur;
+}
+void net_label_private(Net *n, Scope M) {
+  if (!M || (int)M > n->nlv || n->lv_bit[lv_top(n, (int)M)] >= 3) return;
+  lv_intern(n, (int)M, 7);
+}
+/* M's instance in call L: M's path, interned under L (an instance's own call named by inst_name_call) */
+static Scope inst_derive(Net *n, Scope L, Scope M) {
+  int d = n->lv_depth[M];
+  unsigned char *p = lv_path_reserve(d);
+  int l = (int)M, top = 0;
+  for (int i = d - 1; i >= 0; i--) { p[i] = n->lv_bit[l]; top = l; l = n->lv_parent[l]; }
+  int cur = (int)L, i = 0;
+  if (p[0] >= 3) { cur = inst_name_call(n, cur, top); i = 1; }
+  for (; i < d; i++) cur = net_derive_step(n, cur, p[i]);
+  return (Scope)cur;
+}
+static void dup_rescope(Net *n, int v, Scope s) {
+  Scope o = n->scope[v];
+  if ((int)o < n->lvcap) n->lv_ndup[o]--;
+  n->scope[v] = s;
+  if ((int)s < n->lvcap) n->lv_ndup[s]++;
+}
+/* does any instance level of call label L still label a fan? */
+static int call_instances_live(Net *n, int L) {
+  struct LinFresh *f = n->fx;
+  if (!f || L >= f->dcap) return 0;
+  for (int l = f->dhead[L]; l; l = f->dnext[l]) if (l < n->lvcap && n->lv_ndup[l] > 0) return 1;
+  return 0;
 }
 static void fx_note(Net *n, int fan) {
   int k = fx_set_of(n, n->scope[fan], 1);
@@ -562,9 +884,16 @@ static void fx_check(Net *n, int k) {
   }
   x->n = m;
   if (!m) {                                         /* the duplication is over: its label and set are reused */
+    if (n->lv_bit[x->lab] == 4 && call_instances_live(n, (int)x->lab)) {   /* not while an instance of it is live */
+      if (f->nwait == f->cwait) f->wait = realloc(f->wait, (size_t)(f->cwait = f->cwait ? f->cwait * 2 : 64) * sizeof(int));
+      f->wait[f->nwait++] = k;
+      return;
+    }
     f->slot_of[x->lab] = 0;
+    if ((int)x->lab < f->pincap && f->pin[x->lab]) goto pinned;
     if (f->nfreelv == f->cfreelv) f->freelv = realloc(f->freelv, (size_t)(f->cfreelv = f->cfreelv ? f->cfreelv * 2 : 64) * sizeof(Scope));
     f->freelv[f->nfreelv++] = x->lab;
+  pinned:
     if (f->nfreeset == f->cfreeset) f->freeset = realloc(f->freeset, (size_t)(f->cfreeset = f->cfreeset ? f->cfreeset * 2 : 64) * sizeof(int));
     f->freeset[f->nfreeset++] = k;
     return;
@@ -604,21 +933,52 @@ static void fx_process(Net *n) {
   struct LinFresh *f = n->fx;
   if (!f || !f->ndirty || in_parallel || n->pins || n->nheld) return;
   while (f->ndirty) { int k = f->dirty[--f->ndirty]; if (k < f->nset && f->set[k].dirty) fx_check(n, k); }
+  if (f->nwait) {                                   /* call labels waiting on their instances: look again */
+    int w = f->nwait; f->nwait = 0;
+    int *ws = malloc((size_t)w * sizeof(int)); memcpy(ws, f->wait, (size_t)w * sizeof(int));
+    for (int i = 0; i < w; i++) fx_check(n, ws[i]);
+    free(ws);
+  }
 }
 static void fx_free(Net *n) {
   struct LinFresh *f = n->fx; if (!f) return;
   for (int i = 0; i < f->nset; i++) free(f->set[i].v);
-  free(f->set); free(f->slot_of); free(f->freeset); free(f->freelv); free(f->dirty); free(f); n->fx = NULL;
+  free(f->set); free(f->slot_of); free(f->freeset); free(f->freelv); free(f->dirty); free(f->dhead); free(f->dnext); free(f->wait); free(f->pin); free(f->base); free(f); n->fx = NULL;
 }
 /* a net made from another's arrays (a copy, a load): its fresh fans, found again */
 static void fx_rebuild(Net *n) {
   fx_free(n);
   for (int i = 1; i < n->nn; i++) if (!n->dead[i] && n->tag[i] == DUP && lv_is_fresh(n, n->scope[i])) fx_note(n, i);
+  int *top = calloc((size_t)n->nlv + 1, sizeof(int));   /* each call's instance levels (parents precede children) */
+  for (int l = 1; l <= n->nlv; l++) {
+    top[l] = n->lv_parent[l] ? top[n->lv_parent[l]] : l;
+    if (!n->lv_parent[l] || n->lv_bit[top[l]] != 4) continue;
+    struct LinFresh *f = fx_get(n);
+    if (f->dcap <= n->nlv) {
+      int m = n->nlv * 2 + 64;
+      f->dhead = realloc(f->dhead, (size_t)m * sizeof(int)); f->dnext = realloc(f->dnext, (size_t)m * sizeof(int));
+      memset(f->dhead + f->dcap, 0, (size_t)(m - f->dcap) * sizeof(int)); memset(f->dnext + f->dcap, 0, (size_t)(m - f->dcap) * sizeof(int));
+      f->dcap = m;
+    }
+    f->dnext[l] = f->dhead[top[l]]; f->dhead[top[l]] = l;
+    if (n->lv_bit[l] == 6) {                         /* the end of a call's name (inst_name_call): pin it */
+      int c = 0, a = n->lv_parent[l];
+      for (; a && n->lv_bit[a] >= 128; a = n->lv_parent[a]) c = (c << 7) | (n->lv_bit[a] & 127);
+      if (a && n->lv_bit[a] == 5 && c > 0 && c <= n->nlv) call_pin(n, c);
+    }
+    if (fx_set_of(n, (Scope)top[l], 0) < 0) {        /* a call with no fan left: free once its instances are */
+      int k = fx_set_of(n, (Scope)top[l], 1);
+      if (f->nwait == f->cwait) f->wait = realloc(f->wait, (size_t)(f->cwait = f->cwait ? f->cwait * 2 : 64) * sizeof(int));
+      f->wait[f->nwait++] = k;
+    }
+  }
+  free(top);
 }
 
 void net_sever(Net *n, Port p) {
   if (p.node < 0 || p.node >= n->nn) return;
   Port w = WIRE(n, p);
+  dc_change(n, p); dc_change(n, w);
   WIRE(n, p) = NONE;
   if (w.node >= 0 && w.node < n->nn && !n->dead[w.node] && WIRE(n, w).node == p.node && WIRE(n, w).port == p.port) {
     WIRE(n, w) = NONE;
@@ -666,6 +1026,7 @@ void net_retire_pair(Net *n, int a, int b) { retire(n, a, b); }   /* (a device d
 
 void net_link(Net *n, Port a, Port b, int enqueue) {
   if (a.node < 0 || b.node < 0) return;
+  dc_change(n, a); dc_change(n, b);
   WIRE(n, a) = b; WIRE(n, b) = a;
   if (a.port == 0 && n->tag[a.node] == ERA) { era_note(n, a.node); return; }
   if (b.port == 0 && n->tag[b.node] == ERA) { era_note(n, b.node); return; }
@@ -828,6 +1189,8 @@ int net_interact(Net *n, Port p1, Port p2) {
                     WIRE(n, ((Port){n2, 1})), WIRE(n, ((Port){n2, 2})) };
       int m1, m2, d1, d2;
       split2(n, DUP, sa, sa, DUP, sb, &m1, &m2, &d1, &d2);
+      if (lv_is_call(n, sa) && inst_ok(n, sb)) dup_rescope(n, d1, inst_derive(n, sa, sb));        /* d1: n2's copy on n1's first (the call's) side */
+      else if (lv_is_call(n, sb) && inst_ok(n, sa)) dup_rescope(n, m1, inst_derive(n, sb, sa));   /* m1: n1's copy on n2's first side */
       const int cp[4] = {d1, d2, m1, m2};
       link_copies(n, n1, n2, t, cp);
       retire(n, n1, n2);
@@ -1222,7 +1585,13 @@ static void net_mark_demand(Net *n) {
       if (t == ERA) break;
       if (t == LAM && p.port != 0) break;               /* binder / body: a thunk until applied */
       if (t == APP && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }  /* result -> function */
-      if (t == DUP && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }  /* aux -> sharing point */
+      if (t == DUP && p.port != 0) {                     /* aux -> sharing point, a stretch of fans at once (net_descend):
+                                                            no fan entered at a copy port is in a queued pair, and a later
+                                                            walk reaching one descends to the same, marked, arrival */
+        Port d = net_descend(n, p, NULL);
+        p = at_copy(n, d) ? WIRE(n, ((Port){u, 0})) : d;
+        continue;
+      }
       /* At a principal port: WHNF if nothing faces it, a redex pair if a principal does.  Marking
          the facing node is enough -- the wave fires the pair, and the next walk continues past it. */
       Port q = WIRE(n, p);
@@ -1269,7 +1638,8 @@ static int walk_reaches_redex(Net *n, Port p) {
     if (t == ROOT) { p = WIRE(n, p); continue; }
     if (t == ERA) return 1;                          /* (the walk marks it, and a queued pair of marked ends fires) */
     if (t == LAM && p.port != 0) return 0;
-    if ((t == APP || t == DUP) && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }
+    if (t == DUP && p.port != 0) { Port d = net_descend(n, p, NULL); p = at_copy(n, d) ? WIRE(n, ((Port){u, 0})) : d; continue; }   /* (as the walk) */
+    if (t == APP && p.port != 0) { p = WIRE(n, ((Port){u, 0})); continue; }
     Port q = WIRE(n, p);
     if (q.node < 0 || q.node >= n->nn || q.port != 0 || n->dead[q.node]) return 0;
     int qt = n->tag[q.node];
@@ -1363,7 +1733,7 @@ static void wave_pool_start(int want) {
 static int lin_wstats = -1; static int64_t wv_waves, wv_fired, wv_max, wv_batch, wv_par, wv_width, wv_walked;
 static void wv_report(void) {
   wv_walked = walk_steps;
-  fprintf(stderr, "[wave] waves=%" PRId64 " fired=%" PRId64 " max=%" PRId64 " par_batches=%" PRId64 " par_pairs=%" PRId64 " width=%" PRId64 " walked=%" PRId64 "\n", wv_waves, wv_fired, wv_max, wv_batch, wv_par, wv_width, wv_walked);
+  fprintf(stderr, "[wave] waves=%" PRId64 " fired=%" PRId64 " max=%" PRId64 " par_batches=%" PRId64 " par_pairs=%" PRId64 " width=%" PRId64 " walked=%" PRId64 " descended=%" PRId64 "\n", wv_waves, wv_fired, wv_max, wv_batch, wv_par, wv_width, wv_walked, dc_walked);
 }
 
 static int *fw_tkey; static unsigned *fw_tgen; static int fw_tcap; static unsigned fw_gen;
@@ -1417,6 +1787,7 @@ void lin_reduce_wave_parallel(Net *n, Port *curr, int wave_cnt, int *changed) {
         m = pair_nb(n, p1, p2, nodes);
         for (int k = 0; k < m && ok; k++) if (fw_has(nodes[k])) ok = 0;
       }
+      if (ok && n->tag[p1.node] == DUP && (lv_is_call(n, n->scope[p1.node]) || lv_is_call(n, n->scope[p2.node]))) ok = 0;   /* (may intern an instance's label: serial) */
       if (!ok) { bound[n_bnd++] = (Pair){p1, p2}; continue; }
       for (int k = 0; k < m; k++) fw_put(nodes[k]);
       inter[n_int++] = (Pair){p1, p2};
@@ -1658,7 +2029,7 @@ Net *net_copy(const Net *n) {
   c->dem = calloc(c->cap, sizeof(unsigned int)); c->dem_stamp = 0;
   c->vport = calloc(c->cap, 1); c->rootn = calloc(c->cap, 1);
   c->nlv = 0; c->lvcap = 0; c->lv_hcap = 0; c->lv_hash = NULL;
-  c->lv_parent = NULL; c->lv_depth = NULL; c->lv_bit = NULL;
+  c->lv_parent = NULL; c->lv_depth = NULL; c->lv_bit = NULL; c->lv_ndup = NULL; c->lv_jump = NULL;
   net_level_set(c, n->nlv, n->lv_parent + 1, n->lv_bit + 1);   /* rebuild the trie: parents precede children, ids reload directly */
   c->act = NULL; c->actcap = c->atop = 0; c->steps = 0; c->dem_out = NULL; c->dem_cnt = c->dem_cap = 0; c->act_of = malloc((size_t)c->cap * sizeof(int)); memset(c->act_of, 0xff, (size_t)c->cap * sizeof(int));
   c->root = NULL; c->nroot = 0; c->rootcap = 0; c->free_head = -1; c->nfree = 0; c->pend_head = -1; c->pins = 0;

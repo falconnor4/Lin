@@ -227,6 +227,16 @@ rm -f "$LA_LOG"
 NC_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_copy.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/net_copy.sh ($NC_OUT)"
 else fail=$((fail+1)); echo "FAIL test/net_copy.sh"; echo "$NC_OUT"; fi
+# Tier 2.7986: a value copied whole gives each copy's inner fans labels of their own -- a closure applied to its own
+# copy reads its own variable (test/net_copy_labels.sh: 2 programs, net and compiled).
+NCL_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_copy_labels.sh 2>&1)
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/net_copy_labels.sh ($NCL_OUT)"
+else fail=$((fail+1)); echo "FAIL test/net_copy_labels.sh"; echo "$NCL_OUT"; fi
+# each call of a recursion reads its own copy of the closure it was passed (test/net_instance_labels.sh: 7 programs,
+# net and compiled; issue #44).
+NIL_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_instance_labels.sh 2>&1)
+if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 14)); echo "PASS test/net_instance_labels.sh ($NIL_OUT)"
+else fail=$((fail+1)); echo "FAIL test/net_instance_labels.sh"; echo "$NIL_OUT"; fi
 # Tier 2.799: an accumulator-built list read back in linear time on the net (test/net_accum.sh).
 NA_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_accum.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/net_accum.sh ($NA_OUT)"
@@ -257,6 +267,17 @@ else
   fail=$((fail+1)); echo "FAIL test/net_walk.sh"; cat "$NW_LOG"
 fi
 rm -f "$NW_LOG"
+
+# ----------------------------------------------------------------------------
+# Tier 2.805: a lazy left fold on the net costs work in proportion to its list, #43 (test/net_fold_linear.sh).
+# ----------------------------------------------------------------------------
+NF_LOG=$(mktemp)
+if bash test/net_fold_linear.sh "$LIN_BIN" >"$NF_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 1)); echo "PASS test/net_fold_linear.sh ($(tail -1 "$NF_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/net_fold_linear.sh"; cat "$NF_LOG"
+fi
+rm -f "$NF_LOG"
 
 # ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
