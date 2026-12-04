@@ -1077,6 +1077,28 @@ static inline int lin_pat_op_head(const Net *n, Port p, void *ctx) {
      one binder of the head nobody may name, so it is what the language can promise. */
   return lin_pat_unused_binder(n, fn.node);
 }
+/* PURE: the lambda `h` is the fixpoint combinator a recursive definition is written with (src/main.c, `Y (\name.
+   body)`): \h. ((\x. h (x x)) (\x. h (x x))), read through fans.  The same test as the function compiler's (fn.c,
+   is_y); readback asks it so a recursion it prints is not unfolded for ever (readback.c, print_port). */
+static inline int lin_pat_y_half(const Net *n, Port x, int h) {
+  if (x.port != 0 || !lin_pat_live(n, x.node) || n->tag[x.node] != LAM) return 0;
+  Port c = net_dhop((Net *)n, net_wire(n, (Port){x.node, 2}));
+  if (c.port != 1 || !lin_pat_live(n, c.node) || n->tag[c.node] != APP) return 0;
+  Port hv = net_dhop((Net *)n, net_wire(n, (Port){c.node, 0}));
+  if (hv.node != h || hv.port != 1) return 0;
+  Port d = net_dhop((Net *)n, net_wire(n, (Port){c.node, 2}));
+  if (d.port != 1 || !lin_pat_live(n, d.node) || n->tag[d.node] != APP) return 0;
+  Port a = net_dhop((Net *)n, net_wire(n, (Port){d.node, 0})), b = net_dhop((Net *)n, net_wire(n, (Port){d.node, 2}));
+  return a.node == x.node && a.port == 1 && b.node == x.node && b.port == 1;
+}
+static inline int lin_pat_y(const Net *n, int h) {
+  if (!lin_pat_live(n, h) || n->tag[h] != LAM) return 0;
+  Port b = net_dhop((Net *)n, net_wire(n, (Port){h, 2}));
+  if (b.port != 1 || !lin_pat_live(n, b.node) || n->tag[b.node] != APP) return 0;
+  return lin_pat_y_half(n, net_dhop((Net *)n, net_wire(n, (Port){b.node, 0})), h) &&
+         lin_pat_y_half(n, net_dhop((Net *)n, net_wire(n, (Port){b.node, 2})), h);
+}
+
 /* parenthesized: P_PRED carries a comma, so an unguarded macro would split as TWO arguments
    wherever it is nested (`P_NOT(P_OP_HEAD)`), which is exactly how it first failed to compile. */
 #define P_OP_HEAD (P_PRED(lin_pat_op_head, NULL))
