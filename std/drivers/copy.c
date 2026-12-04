@@ -33,7 +33,11 @@
    its name on both copies, as the core's rule would.
    Not a fan with a FRESH label (net_fresh_label): that label is one duplication the core retires as a whole, its
    fans are tracked across the net, and a value holding one is left to the rule (measured wrong otherwise:
-   test/fuzz_net.py seed 7, a recursion's own fan inside a copied value). */
+   test/fuzz_net.py seed 7, a recursion's own fan inside a copied value).
+   Not a fan with THE COPIER'S OWN LABEL: the rule's copies of the fan, moving through the value, meet it and
+   ANNIHILATE (net_interact: two fans of one label are partners), where a copy would pass through it as if it
+   were another duplication's.  Measured: test/fuzz_net.py seed 6 program 113, a `let`-shared number erased on
+   one side of an `if` that chose between lambdas, printed `_` where the answer is 0 (test/net_copy_labels.sh). */
 #include "../../src/lin.h"
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +106,7 @@ static int value_nodes(Net *n, int lam, int dup) {
       int wt = n->tag[w.node];
       if (wt != LAM && wt != APP && wt != ERA && wt != DUP) { walk_spent += cnt; return 0; }   /* the root */
       if (wt == DUP && !n->lv_parent[n->scope[w.node]] && n->lv_bit[n->scope[w.node]] >= 3) { walk_spent += cnt; return 0; }   /* (fresh: see above) */
+      if (wt == DUP && scope_eq(n, n->scope[w.node], n->scope[dup])) { walk_spent += cnt; return 0; }   /* (the copier's own label: see above) */
       if (wt == ERA && w.port != 0) { walk_spent += cnt; return 0; }
       if (seen[w.node] == (int)stamp) continue;
       if (cnt >= credit) { walk_spent += cnt; return 0; }
