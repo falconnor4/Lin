@@ -280,6 +280,17 @@ fi
 rm -f "$NF_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.806: recursion over numbers built by recursion, with the drivers and on the pure net (test/num_recursion.sh).
+# ----------------------------------------------------------------------------
+NR_LOG=$(mktemp)
+if bash test/num_recursion.sh "$LIN_BIN" "$STD_DIR" >"$NR_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 18)); echo "PASS test/num_recursion.sh ($(tail -1 "$NR_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/num_recursion.sh"; cat "$NR_LOG"
+fi
+rm -f "$NR_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
 # ----------------------------------------------------------------------------
 YR_LOG=$(mktemp)
