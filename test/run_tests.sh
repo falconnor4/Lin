@@ -280,6 +280,39 @@ fi
 rm -f "$NF_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.806: recursion over numbers built by recursion, with the drivers and on the pure net (test/num_recursion.sh).
+# ----------------------------------------------------------------------------
+NR_LOG=$(mktemp)
+if bash test/num_recursion.sh "$LIN_BIN" "$STD_DIR" >"$NR_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 18)); echo "PASS test/num_recursion.sh ($(tail -1 "$NR_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/num_recursion.sh"; cat "$NR_LOG"
+fi
+rm -f "$NR_LOG"
+
+# ----------------------------------------------------------------------------
+# Tier 2.807: the function compiler reads a value once, however many ways it tries (test/fn_markers_once.sh).
+# ----------------------------------------------------------------------------
+FM_LOG=$(mktemp)
+if bash test/fn_markers_once.sh "$LIN_BIN" >"$FM_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/fn_markers_once.sh ($(tail -1 "$FM_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_markers_once.sh"; cat "$FM_LOG"
+fi
+rm -f "$FM_LOG"
+
+# ----------------------------------------------------------------------------
+# Tier 2.808: a function prints, and the print ends -- as written where its normal form is infinite (test/print_functions.sh).
+# ----------------------------------------------------------------------------
+PF_LOG=$(mktemp)
+if bash test/print_functions.sh "$LIN_BIN" >"$PF_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 26)); echo "PASS test/print_functions.sh ($(tail -1 "$PF_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/print_functions.sh"; cat "$PF_LOG"
+fi
+rm -f "$PF_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
 # ----------------------------------------------------------------------------
 YR_LOG=$(mktemp)

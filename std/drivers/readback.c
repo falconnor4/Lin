@@ -150,9 +150,21 @@ static const char *str_determined(Net *n, Port p) {
    claims are decoded: an `_ffi` closure (dispatching it IS the observation), a NUMERAL CHAIN (one layer or more), and a
    string that the structure determines.  A shape TWO domains claim is NOT decoded: `\b0.\b1.b0`
    is the numeral zero, TRUE and the empty list at once, and the geometry cannot choose. */
+static int fix_head(Port p, Port *app);
 static Val value_any(Net *n, Port p) {
   Val v = {0};
   int64_t b;
+  /* A numeral is \c.\n.((c h) t) or \c.\n.sign: one whose body under its two binders is an operator's or a
+     fixpoint's application is a function, and reading it as a number forced that body -- which is what made
+     `band` print for ever (see WHAT FORCING WOULD UNFOLD FOR EVER).  It is not read. */
+  if (n == N) {
+    Port l1 = net_dup_hop(n, p), app;
+    if (l1.port == 0 && l1.node > 0 && l1.node < n->nn && !n->dead[l1.node] && n->tag[l1.node] == LAM) {
+      Port l2 = net_dup_hop(n, wire((Port){l1.node, 2}));
+      if (fix_head(wire((Port){l1.node, 2}), &app)) return v;
+      if (l2.port == 0 && l2.node > 0 && l2.node < n->nn && !n->dead[l2.node] && n->tag[l2.node] == LAM && fix_head(wire((Port){l2.node, 2}), &app)) return v;
+    }
+  }
   /* A BOX NAMES ITS DOMAIN, which is what choosing the encoding at AOT time buys: it is the one
      reading that works with no expectation to state, and it is tried first for that reason. */
   if (box_num(n, p, &b)) { v.iv = b; v.kind = 1; return v; }
@@ -849,6 +861,7 @@ static char **viz_txt = NULL;      /* memo: node*3+port -> rendered text */
 static int *viz_depth = NULL;      /* ... and the binder depth it was rendered at (see pp_push) */
 static int64_t qmarks = 0;            /* '?' (unexpressible sharing / over-depth) marks emitted so far */
 static int64_t dmarks = 0;            /* '_' marks emitted for a node the reduction DISCARDED */
+static int64_t ymarks = 0;            /* recursions printed as written: a function with no finite normal form */
 
 /* The binders currently being printed, innermost last.  An occurrence carries no name of its own --
    print_port renders it from the binder node its wire leads to -- and a net has no stored name to
@@ -866,8 +879,12 @@ static void binder_name(int depth, char *out, size_t outsz) {
   if (d < 26) snprintf(out, outsz, "%c", 'a' + d);
   else snprintf(out, outsz, "%c%d", 'a' + (d % 26), d / 26);
 }
+/* The binders below pp_floor are out of scope: a fixpoint's function is closed (recursion is a top-level definition's),
+   so a variable of it that reaches one of them got there through a fan shared with the unfolded copy -- see
+   print_written. */
+static int pp_floor;
 static const char *pp_lookup(int node) {
-  for (int i = pp_top - 1; i >= 0; i--) if (pp_stack[i].node == node) return pp_stack[i].printed;
+  for (int i = pp_top - 1; i >= pp_floor; i--) if (pp_stack[i].node == node) return pp_stack[i].printed;
   return NULL;
 }
 static const char *pp_push(int node) {
@@ -914,8 +931,140 @@ static int ob_val(Val v) {
    WRONG as well as costly: it under-counts on one fan branch and over-counts on re-entry, because a
    knot is genuinely recursive.  Readback prints the sharing and reports the marker on stderr so it can
    never pass for an answer. */
+/* WHAT FORCING WOULD UNFOLD FOR EVER.  A function's value is its normal form, and the printer forces every position
+   to reach it -- but under a binder an operator applied to the bound variable cannot fold, so it reduces to its
+   pure meaning (std/num.lin, a recursion over the bits), and a recursive call on the variable unfolds again: the
+   condition is stuck on the variable, both branches are printed, and the recursive one recurses.  The normal form
+   is infinite; `band`, `(\x (add x 1))` or a recursive `f`, printed, never ended.
+   So an application whose HEAD is an operator or the fixpoint combinator, and which MENTIONS A VARIABLE of a
+   function being printed, is printed as it is written: the operator by its name, `(band a b)`, the fixpoint as
+   `Y`, its arguments as anything else is.  A closed one is forced as before -- `(\f (f (add 1 2)))` prints 3. */
+/* A CALL OF AN OPERATOR'S DEFINITION: `(add x 1)` is `((\\a.\\b.<add's _op application>) x 1)` until it is reduced -- or,
+   as the compiler leaves it, the redexes nested, `((\\a.((\\b.<...>) 1)) x)`.  Followed down through every redex to
+   the operator's application, recording which argument each lambda on the way binds: the application's node, or -1. */
+typedef struct { int64_t *lam; Port *arg; int64_t n, cap; } OpBind;   /* (as long as the chain: op_free) */
+static void op_free(OpBind *bd) { free(bd->lam); free(bd->arg); bd->lam = NULL; bd->arg = NULL; bd->n = bd->cap = 0; }
+static int64_t op_call(Port p, OpBind *bd) {
+  bd->n = bd->cap = 0; bd->lam = NULL; bd->arg = NULL;
+  Port *args = NULL; int64_t acap = 0, r = -1;
+  while (bd->n <= N->nn) {                      /* (each pass binds a lambda at least: the net's size bounds the chain) */
+    Port q = net_dup_hop(N, p); int64_t k = 0;
+    while (q.port == 1 && q.node > 0 && q.node < N->nn && !N->dead[q.node] && N->tag[q.node] == APP && k <= N->nn) {
+      if (k == acap) args = realloc(args, sizeof *args * (size_t)(acap = acap ? acap * 2 : 8));
+      args[k++] = wire((Port){q.node, 2}); q = net_dup_hop(N, wire((Port){q.node, 0}));
+    }
+    if (q.port != 0 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != LAM || !k) break;
+    if (lin_pat_op_head(N, q, NULL)) {           /* reached: the operator's own application */
+      Port a = net_dup_hop(N, p);
+      if (bd->n && lin_pat_op_code(N, a.node) >= 0) r = a.node;
+      break;
+    }
+    int ok = 1;
+    for (int64_t i = k - 1; i >= 0; i--) {       /* the lambdas the arguments bind, outermost first */
+      if (q.port != 0 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != LAM) { ok = 0; break; }
+      if (bd->n == bd->cap) {
+        bd->cap = bd->cap ? bd->cap * 2 : 8;
+        bd->lam = realloc(bd->lam, sizeof *bd->lam * (size_t)bd->cap); bd->arg = realloc(bd->arg, sizeof *bd->arg * (size_t)bd->cap);
+      }
+      bd->lam[bd->n] = q.node; bd->arg[bd->n++] = args[i];
+      p = wire((Port){q.node, 2});
+      if (i) q = net_dup_hop(N, p);
+    }
+    if (!ok) break;
+  }
+  free(args);
+  if (r < 0) op_free(bd);
+  return r;
+}
+static int fix_head(Port p, Port *app) {          /* the operator or fixpoint heading p's application spine, or 0 */
+  Port q = net_dup_hop(N, p);
+  for (int64_t k = 0; k < N->nn; k++) {
+    if (q.port != 1 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != APP) return 0;
+    /* an operator's definition called (op_call), at any level of the spine -- `if` is `((c t) e)`, and reducing the
+       call is the force this test exists to avoid */
+    { OpBind bd; if (op_call(q, &bd) >= 0) { op_free(&bd); *app = q; return 3; } }
+    Port f = net_dup_hop(N, wire((Port){q.node, 0}));
+    if (f.port == 0 && f.node > 0 && f.node < N->nn && !N->dead[f.node] && N->tag[f.node] == LAM) {
+      if (lin_pat_op_head(N, f, NULL) && lin_pat_op_code(N, q.node) >= 0) { *app = q; return 1; }
+      if (lin_pat_y(N, f.node)) { *app = q; return 2; }
+      return 0;
+    }
+    q = f;
+  }
+  return 0;
+}
+static unsigned char *om_seen; static size_t om_cap;
+/* does the term at p name a binder on the print stack?  Walked DOWNWARD only -- into an application's function and
+   argument, a lambda's body, a shared value through its fan -- so what encloses p is not mistaken for its part. */
+static int mentions_stacked(Port p) {
+  if (!pp_top) return 0;
+  if (om_cap < (size_t)N->nn) { free(om_seen); om_cap = (size_t)N->nn * 2; om_seen = malloc(om_cap); }
+  memset(om_seen, 0, (size_t)N->nn);
+  Port *st = malloc(sizeof *st * 64); int sn = 0, sc = 64, hit = 0;
+  st[sn++] = p;
+  while (sn && !hit) {
+    Port q = st[--sn];
+    if (q.node <= 0 || q.node >= N->nn || N->dead[q.node] || (om_seen[q.node] >> q.port) & 1) continue;
+    om_seen[q.node] |= (unsigned char)(1 << q.port);
+    Port nx[2]; int nn = 0, t = N->tag[q.node];
+    if (t == LAM && q.port == 1) { if (pp_lookup(q.node)) hit = 1; continue; }
+    if (t == LAM && q.port == 0) nx[nn++] = wire((Port){q.node, 2});
+    else if (t == APP && q.port == 1) { nx[nn++] = wire((Port){q.node, 0}); nx[nn++] = wire((Port){q.node, 2}); }
+    else if (t == DUP && q.port != 0) nx[nn++] = wire((Port){q.node, 0});
+    else if (t == DUP) { nx[nn++] = wire((Port){q.node, 1}); nx[nn++] = wire((Port){q.node, 2}); }
+    for (int k = 0; k < nn; k++) { if (sn + 1 >= sc) st = realloc(st, sizeof *st * (size_t)(sc *= 2)); st[sn++] = nx[k]; }
+  }
+  free(st); return hit;
+}
+static void print_port(Port p, int depth, int dom);
+static void print_written(Port app, int kind, int depth) {   /* an operator's or a fixpoint's application, as written */
+  if (kind == 3) {   /* a call of an operator's definition: the operator, each operand the argument its binder names */
+    OpBind bd; int64_t b = op_call(app, &bd);
+    const char *nm = lin_op_fn(lin_pat_op_code(N, b));
+    if (nm && !strncmp(nm, "lin_", 4)) nm += 4;
+    ob_putc('('); ob_puts(nm ? nm : "?");
+    Port cur = lin_pat_op_args(N, b), x, rest;
+    for (int64_t j = 0; j < N->nn && lin_pat_cell_at(N, cur, &x, &rest); j++) {
+      Port v = net_dup_hop(N, x), out = x;
+      for (int64_t r = 0, hit = 1; hit && r < bd.n; r++) {   /* (an argument can itself be a variable the chain binds) */
+        hit = 0;
+        for (int64_t i = 0; i < bd.n; i++) if (v.port == 1 && v.node == bd.lam[i]) { out = bd.arg[i]; v = net_dup_hop(N, out); hit = 1; break; }
+      }
+      ob_putc(' '); print_port(out, depth + 1, -1); cur = rest;
+    }
+    ob_putc(')'); op_free(&bd); return;
+  }
+  if (kind == 1) {
+    const char *nm = lin_op_fn(lin_pat_op_code(N, app.node));
+    if (nm && !strncmp(nm, "lin_", 4)) nm += 4;
+    ob_putc('('); ob_puts(nm ? nm : "?");
+    Port cur = lin_pat_op_args(N, app.node), x, rest;
+    for (int64_t k = 0; k < N->nn && lin_pat_cell_at(N, cur, &x, &rest); k++) { ob_putc(' '); print_port(x, depth + 1, -1); cur = rest; }
+    ob_putc(')'); return;
+  }
+  /* the spine down to the fixpoint: each application written, the combinator itself as `Y` (its own body has no
+     normal form either) */
+  Port f = net_dup_hop(N, wire((Port){app.node, 0}));
+  ob_putc('(');
+  if (f.port == 0 && N->tag[f.node] == LAM && lin_pat_y(N, f.node)) ob_putc('Y');
+  else { Port inner; int k2 = fix_head(wire((Port){app.node, 0}), &inner); if (k2 == 2) print_written(inner, 2, depth + 1); else print_port(wire((Port){app.node, 0}), depth + 1, -1); }
+  int fl = pp_floor; pp_floor = pp_top;             /* (the function: closed) */
+  ob_putc(' '); print_port(wire((Port){app.node, 2}), depth + 1, -1); ob_putc(')');
+  pp_floor = fl;
+}
+/* p's spine down to the application fix_head found at its head, each application above it written as it is */
+static void print_spine(Port p, Port app, int kind, int depth) {
+  Port q = net_dup_hop(N, p);
+  if (q.node == app.node || q.port != 1 || N->tag[q.node] != APP) { print_written(app, kind, depth); return; }
+  ob_putc('('); print_spine(wire((Port){q.node, 0}), app, kind, depth + 1); ob_putc(' ');
+  print_port(wire((Port){q.node, 2}), depth + 1, -1); ob_putc(')');
+}
 static void print_port(Port p, int depth, int dom) {
   if (p.node < 0 || p.node >= N->nn) { ob_putc('?'); qmarks++; return; }
+  { Port app; int k = fix_head(p, &app);
+    /* an operator by its own call -- `if`'s branches can be open while its test is closed, and a closed test is decided
+       -- but a fixpoint by the spine: `(Y F)` alone is closed, and unfolds for ever all the same */
+    if (k && mentions_stacked(k == 2 ? p : app)) { if (k == 2) ymarks++; print_spine(p, app, k, depth); return; } }
   /* A BOX IS TRANSPARENT TO THE PRINTER, and it is unwrapped BEFORE the force: it states its payload's
      domain -- the whole point of choosing that encoding at AOT time -- so the payload is the value
      here, rendered with THAT domain, and one the domain does not hold is rendered as the value it is
@@ -928,6 +1077,9 @@ static void print_port(Port p, int depth, int dom) {
      written would report the term instead of its value. */
   p = net_force_val(N, p);
   if (depth > N->nn || p.node < 0 || p.node >= N->nn) { ob_putc('?'); qmarks++; return; }
+  /* ...and asked again of what the force reached: a decided `if` hands over its branch, which can be the call */
+  { Port app; int k = fix_head(p, &app);
+    if (k && mentions_stacked(k == 2 ? p : app)) { if (k == 2) ymarks++; print_spine(p, app, k, depth); return; } }
   if (N->dead[p.node]) { ob_putc('_'); dmarks++; return; }
   if (N->tag[p.node] == LAM && p.port == 1) {
     const char *nm = pp_lookup(p.node);
@@ -938,7 +1090,7 @@ static void print_port(Port p, int depth, int dom) {
   }
   size_t key = (size_t)p.node * 3 + (size_t)p.port;
   int in_vis = (size_t)p.node < vis_cap, in_txt = key < vis_cap * 3;
-  if (viz_txt && in_txt && viz_txt[key] && viz_depth[key] == pp_top) { ob_puts(viz_txt[key]); return; }   /* in_txt: printing FORCES, which grows the net, so a key can outrun the table */
+  if (viz_txt && in_txt && !pp_floor && viz_txt[key] && viz_depth[key] == pp_top) { ob_puts(viz_txt[key]); return; }   /* in_txt: printing FORCES, which grows the net, so a key can outrun the table */
   if (vis_print && in_vis && vis_print[p.node]) { ob_putc('?'); qmarks++; return; }
   if (vis_print && in_vis) vis_print[p.node] = 1;
   int64_t q0 = qmarks; size_t o0 = ob_len;
@@ -973,7 +1125,7 @@ static void print_port(Port p, int depth, int dom) {
      in-progress ancestor (a real cycle), so it must not be replayed -- and neither may a text
      whose binder names were generated for a DIFFERENT depth, which is why the depth is stored
      beside it (an α-name is a function of the scope the text lands in). */
-  if (viz_txt && in_txt && qmarks == q0) {
+  if (viz_txt && in_txt && !pp_floor && qmarks == q0) {   /* (not under a floor: what it may name is narrower there) */
     size_t k = ob_len - o0;
     char *t = malloc(k + 1);
     if (t) { memcpy(t, ob_buf + o0, k); t[k] = 0; viz_txt[key] = t; viz_depth[key] = pp_top; }
@@ -988,7 +1140,7 @@ static void print_struct(FILE *f, Port r, int domain) {
   vis_print = calloc(vis_cap, 1);
   viz_txt = calloc(vis_cap * 3, sizeof *viz_txt);
   viz_depth = calloc(vis_cap * 3, sizeof *viz_depth);
-  ob_len = 0; qmarks = 0; dmarks = 0;
+  ob_len = 0; qmarks = 0; dmarks = 0; ymarks = 0;
   print_port(r, 0, domain);
   fwrite(ob_buf, 1, ob_len, f);
   fflush(f);
@@ -1244,6 +1396,11 @@ static int print_body(Net *n, int domain) {
   if (dmarks) {
     fprintf(stderr, "lin: readback reached a node the reduction had discarded (%" PRId64 " mark(s)); "
                     "the result is not a value\n", dmarks);
+    fflush(stderr);
+  } else if (ymarks) {
+    fprintf(stderr, "lin: note: the value is a function whose normal form is infinite (it recurses on its own "
+                    "argument); the recursion is printed as written, Y for the fixpoint -- apply it to see what it computes%s\n",
+            qmarks ? " (a `?` inside Y is a variable the recursion shares with the copy unfolded around it)" : "");
     fflush(stderr);
   } else if (qmarks) {
     fprintf(stderr, "lin: note: readback of a shared normal form (%" PRId64 " mark(s)); the value is "
