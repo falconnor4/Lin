@@ -302,6 +302,17 @@ fi
 rm -f "$FM_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.808: a function prints, and the print ends -- as written where its normal form is infinite (test/print_functions.sh).
+# ----------------------------------------------------------------------------
+PF_LOG=$(mktemp)
+if bash test/print_functions.sh "$LIN_BIN" >"$PF_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 26)); echo "PASS test/print_functions.sh ($(tail -1 "$PF_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/print_functions.sh"; cat "$PF_LOG"
+fi
+rm -f "$PF_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
 # ----------------------------------------------------------------------------
 YR_LOG=$(mktemp)
