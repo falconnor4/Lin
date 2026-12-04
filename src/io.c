@@ -1000,9 +1000,14 @@ static LinDriver *readback_driver(void) {
   return found;
 }
 
+int lin_readback_depth;
 int net_print(Net *n, int domain) {
   LinDriver *d = readback_driver();
-  return d ? d->print(n, lin_driver_state(n, d), domain) : 0;
+  if (!d) return 0;
+  lin_readback_depth++;
+  int rc = d->print(n, lin_driver_state(n, d), domain);
+  lin_readback_depth--;
+  return rc;
 }
 
 int lin_io_yield;

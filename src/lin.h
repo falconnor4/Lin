@@ -562,6 +562,11 @@ int lin_reduce_nested(void);   /* inside a force made from within a reduction: s
 /* !=0 while the AOT build is partially evaluating: a driver must not bake anything the
    program would observe at RUN time (e.g. a (lin_folds) probe) into the artifact */
 extern int lin_build_depth;
+/* !=0 while net_print observes the result (src/io.c).  What it forces under a binder of the function it prints is
+   stuck on that binder for good -- nothing will ever apply the function -- so a driver must not trade a fold that
+   waits for the variable for its pure-Lin body there: that body is a recursion on the variable, whose normal form
+   is infinite, and the printer would unfold it for ever (std/drivers/arith.c, operands_open). */
+extern int lin_readback_depth;
 /* THE ONE BUILD-PURITY GATE (src/io.c), asked by every dispatch path before PERFORMING a call: while a
    build marker is up it refuses any call the caller did not declare pure and no declared-pure provider
    supplies -- the environment (`getenv`), the file system, the process, the DRIVER SET (`(get_driver)`:
