@@ -942,30 +942,39 @@ static int ob_val(Val v) {
 /* A CALL OF AN OPERATOR'S DEFINITION: `(add x 1)` is `((\\a.\\b.<add's _op application>) x 1)` until it is reduced -- or,
    as the compiler leaves it, the redexes nested, `((\\a.((\\b.<...>) 1)) x)`.  Followed down through every redex to
    the operator's application, recording which argument each lambda on the way binds: the application's node, or -1. */
-#define OC_MAX 16
-typedef struct { int64_t lam[OC_MAX]; Port arg[OC_MAX]; int n; } OpBind;
+typedef struct { int64_t *lam; Port *arg; int64_t n, cap; } OpBind;   /* (as long as the chain: op_free) */
+static void op_free(OpBind *bd) { free(bd->lam); free(bd->arg); bd->lam = NULL; bd->arg = NULL; bd->n = bd->cap = 0; }
 static int64_t op_call(Port p, OpBind *bd) {
-  bd->n = 0;
-  for (int guard = 0; guard < OC_MAX; guard++) {
-    Port q = net_dup_hop(N, p), args[OC_MAX]; int k = 0;
-    while (q.port == 1 && q.node > 0 && q.node < N->nn && !N->dead[q.node] && N->tag[q.node] == APP) {
-      if (k == OC_MAX) return -1;
+  bd->n = bd->cap = 0; bd->lam = NULL; bd->arg = NULL;
+  Port *args = NULL; int64_t acap = 0, r = -1;
+  while (bd->n <= N->nn) {                      /* (each pass binds a lambda at least: the net's size bounds the chain) */
+    Port q = net_dup_hop(N, p); int64_t k = 0;
+    while (q.port == 1 && q.node > 0 && q.node < N->nn && !N->dead[q.node] && N->tag[q.node] == APP && k <= N->nn) {
+      if (k == acap) args = realloc(args, sizeof *args * (size_t)(acap = acap ? acap * 2 : 8));
       args[k++] = wire((Port){q.node, 2}); q = net_dup_hop(N, wire((Port){q.node, 0}));
     }
-    if (q.port != 0 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != LAM) return -1;
-    if (!k) return -1;
+    if (q.port != 0 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != LAM || !k) break;
     if (lin_pat_op_head(N, q, NULL)) {           /* reached: the operator's own application */
       Port a = net_dup_hop(N, p);
-      return bd->n && lin_pat_op_code(N, a.node) >= 0 ? a.node : -1;
+      if (bd->n && lin_pat_op_code(N, a.node) >= 0) r = a.node;
+      break;
     }
-    for (int i = k - 1; i >= 0; i--) {           /* the lambdas the arguments bind, outermost first */
-      if (q.port != 0 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != LAM || bd->n == OC_MAX) return -1;
+    int ok = 1;
+    for (int64_t i = k - 1; i >= 0; i--) {       /* the lambdas the arguments bind, outermost first */
+      if (q.port != 0 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != LAM) { ok = 0; break; }
+      if (bd->n == bd->cap) {
+        bd->cap = bd->cap ? bd->cap * 2 : 8;
+        bd->lam = realloc(bd->lam, sizeof *bd->lam * (size_t)bd->cap); bd->arg = realloc(bd->arg, sizeof *bd->arg * (size_t)bd->cap);
+      }
       bd->lam[bd->n] = q.node; bd->arg[bd->n++] = args[i];
       p = wire((Port){q.node, 2});
       if (i) q = net_dup_hop(N, p);
     }
+    if (!ok) break;
   }
-  return -1;
+  free(args);
+  if (r < 0) op_free(bd);
+  return r;
 }
 static int fix_head(Port p, Port *app) {          /* the operator or fixpoint heading p's application spine, or 0 */
   Port q = net_dup_hop(N, p);
@@ -973,7 +982,7 @@ static int fix_head(Port p, Port *app) {          /* the operator or fixpoint he
     if (q.port != 1 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != APP) return 0;
     /* an operator's definition called (op_call), at any level of the spine -- `if` is `((c t) e)`, and reducing the
        call is the force this test exists to avoid */
-    { OpBind bd; if (op_call(q, &bd) >= 0) { *app = q; return 3; } }
+    { OpBind bd; if (op_call(q, &bd) >= 0) { op_free(&bd); *app = q; return 3; } }
     Port f = net_dup_hop(N, wire((Port){q.node, 0}));
     if (f.port == 0 && f.node > 0 && f.node < N->nn && !N->dead[f.node] && N->tag[f.node] == LAM) {
       if (lin_pat_op_head(N, f, NULL) && lin_pat_op_code(N, q.node) >= 0) { *app = q; return 1; }
@@ -1017,13 +1026,13 @@ static void print_written(Port app, int kind, int depth) {   /* an operator's or
     Port cur = lin_pat_op_args(N, b), x, rest;
     for (int64_t j = 0; j < N->nn && lin_pat_cell_at(N, cur, &x, &rest); j++) {
       Port v = net_dup_hop(N, x), out = x;
-      for (int r = 0, hit = 1; hit && r < bd.n; r++) {   /* (an argument can itself be a variable the chain binds) */
+      for (int64_t r = 0, hit = 1; hit && r < bd.n; r++) {   /* (an argument can itself be a variable the chain binds) */
         hit = 0;
-        for (int i = 0; i < bd.n; i++) if (v.port == 1 && v.node == bd.lam[i]) { out = bd.arg[i]; v = net_dup_hop(N, out); hit = 1; break; }
+        for (int64_t i = 0; i < bd.n; i++) if (v.port == 1 && v.node == bd.lam[i]) { out = bd.arg[i]; v = net_dup_hop(N, out); hit = 1; break; }
       }
       ob_putc(' '); print_port(out, depth + 1, -1); cur = rest;
     }
-    ob_putc(')'); return;
+    ob_putc(')'); op_free(&bd); return;
   }
   if (kind == 1) {
     const char *nm = lin_op_fn(lin_pat_op_code(N, app.node));
