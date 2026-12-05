@@ -846,6 +846,7 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
 /* ---------------- value rendering, net printer ---------------- */
 
 static unsigned char *vis_print = NULL;
+static uint64_t *vis_fan = NULL;   /* the copy state of the visit in progress: the same node in another copy is not a cycle */
 /* capacity of vis_print (and 3x for viz_txt).  Printing can ALLOCATE: node 0's
    LAM case calls net_read_int, whose readback peek asks the drivers to
    materialise a closure, and a driver does that with net_alloc_scott.  So
@@ -859,6 +860,7 @@ static size_t vis_cap = 0;
 static char *ob_buf = NULL; static size_t ob_len, ob_cap;
 static char **viz_txt = NULL;      /* memo: node*3+port -> rendered text */
 static int *viz_depth = NULL;      /* ... and the binder depth it was rendered at (see pp_push) */
+static uint64_t *viz_fan = NULL;   /* ... and the copies the walk was in (fan_hash: which copy a fan leaves by) */
 static int64_t qmarks = 0;            /* '?' (unexpressible sharing / over-depth) marks emitted so far */
 static int64_t dmarks = 0;            /* '_' marks emitted for a node the reduction DISCARDED */
 static int64_t ymarks = 0;            /* recursions printed as written: a function with no finite normal form */
@@ -883,6 +885,51 @@ static void binder_name(int depth, char *out, size_t outsz) {
    so a variable of it that reaches one of them got there through a fan shared with the unfolded copy -- see
    print_written. */
 static int pp_floor;
+/* WHICH COPY THE WALK IS IN.  A fan copies lazily: a shared lambda's two copies meet their body through one fan, and
+   its variable through another fan with the same label -- the pair the core's rule would annihilate.  A walk that
+   entered the copy fan by copy i is in copy i, so where it meets a fan with that label from the shared side it leaves
+   by i as well; always leaving by the first copy read the other copy's variable (inside `Y`, the outer function's,
+   printed as `?`).  The stack is the copies entered, innermost last; a fan with no entry is left by its first copy,
+   as before. */
+typedef struct { Scope lab; int side; } FanIn;
+static FanIn *fan_st; static int fan_top, fan_cap;
+static int fan_side(Scope lab, int *at) {
+  for (int i = fan_top - 1; i >= 0; i--) if (scope_eq(N, fan_st[i].lab, lab)) { *at = i; return fan_st[i].side; }
+  *at = -1; return 1;
+}
+static void fan_push(Scope lab, int side) {
+  if (fan_top == fan_cap) fan_st = realloc(fan_st, sizeof *fan_st * (size_t)(fan_cap = fan_cap ? fan_cap * 2 : 32));
+  fan_st[fan_top++] = (FanIn){lab, side};
+}
+/* The walks that look past fans (fhop) change the stack as they go, so what is printed below a hop is printed in
+   the state the hop left, and the caller's state is put back after: fan_save / fan_load around every hop whose
+   subterm is printed, and around every walk that only asks (fix_head). */
+typedef struct { FanIn *s; int n; } FanSnap;
+static FanSnap fan_save(void) {
+  FanSnap k = {NULL, fan_top};
+  if (fan_top) { k.s = malloc(sizeof *k.s * (size_t)fan_top); memcpy(k.s, fan_st, sizeof *k.s * (size_t)fan_top); }
+  return k;
+}
+static void fan_load(FanSnap *k) {
+  if (k->n > fan_cap) fan_st = realloc(fan_st, sizeof *fan_st * (size_t)(fan_cap = k->n));
+  if (k->n) memcpy(fan_st, k->s, sizeof *fan_st * (size_t)k->n);
+  fan_top = k->n; free(k->s); k->s = NULL;
+}
+static Port fhop(Port p) {                         /* net_dup_hop, choosing each copy by the walk's own (above) */
+  for (int64_t k = 0; k < N->nn; k++) {
+    if (p.node <= 0 || p.node >= N->nn || N->dead[p.node] || N->tag[p.node] != DUP) return p;
+    if (p.port != 0) { fan_push(N->scope[p.node], p.port); p = wire((Port){p.node, 0}); continue; }
+    int at, side = fan_side(N->scope[p.node], &at);
+    if (at >= 0) { memmove(fan_st + at, fan_st + at + 1, sizeof *fan_st * (size_t)(fan_top - at - 1)); fan_top--; }
+    p = wire((Port){p.node, side});
+  }
+  return p;
+}
+static uint64_t fan_hash(void) {                   /* (what the print memo is keyed by besides the binder depth) */
+  uint64_t h = 1469598103934665603ULL;
+  for (int i = 0; i < fan_top; i++) { h = (h ^ fan_st[i].lab) * 1099511628211ULL; h = (h ^ (uint64_t)fan_st[i].side) * 1099511628211ULL; }
+  return h;
+}
 static const char *pp_lookup(int node) {
   for (int i = pp_top - 1; i >= pp_floor; i--) if (pp_stack[i].node == node) return pp_stack[i].printed;
   return NULL;
@@ -942,21 +989,26 @@ static int ob_val(Val v) {
 /* A CALL OF AN OPERATOR'S DEFINITION: `(add x 1)` is `((\\a.\\b.<add's _op application>) x 1)` until it is reduced -- or,
    as the compiler leaves it, the redexes nested, `((\\a.((\\b.<...>) 1)) x)`.  Followed down through every redex to
    the operator's application, recording which argument each lambda on the way binds: the application's node, or -1. */
-typedef struct { int64_t *lam; Port *arg; int64_t n, cap; } OpBind;   /* (as long as the chain: op_free) */
-static void op_free(OpBind *bd) { free(bd->lam); free(bd->arg); bd->lam = NULL; bd->arg = NULL; bd->n = bd->cap = 0; }
+typedef struct { int64_t *lam; Port *arg; FanSnap *st; int64_t n, cap; } OpBind;   /* (as long as the chain: op_free) */
+static void op_free(OpBind *bd) {
+  for (int64_t i = 0; i < bd->n; i++) free(bd->st[i].s);
+  free(bd->lam); free(bd->arg); free(bd->st); bd->lam = NULL; bd->arg = NULL; bd->st = NULL; bd->n = bd->cap = 0;
+}
+/* Walked with fhop: each argument is kept with the copy state it hangs in (an operator's definition is shared by
+   every call of it, and its binders are reached through the copy this call entered). */
 static int64_t op_call(Port p, OpBind *bd) {
-  bd->n = bd->cap = 0; bd->lam = NULL; bd->arg = NULL;
-  Port *args = NULL; int64_t acap = 0, r = -1;
+  bd->n = bd->cap = 0; bd->lam = NULL; bd->arg = NULL; bd->st = NULL;
+  Port *args = NULL; FanSnap *ast = NULL; int64_t acap = 0, k = 0, r = -1;
+  FanSnap top = fan_save();
   while (bd->n <= N->nn) {                      /* (each pass binds a lambda at least: the net's size bounds the chain) */
-    Port q = net_dup_hop(N, p); int64_t k = 0;
+    Port q = fhop(p), first = q; k = 0;
     while (q.port == 1 && q.node > 0 && q.node < N->nn && !N->dead[q.node] && N->tag[q.node] == APP && k <= N->nn) {
-      if (k == acap) args = realloc(args, sizeof *args * (size_t)(acap = acap ? acap * 2 : 8));
-      args[k++] = wire((Port){q.node, 2}); q = net_dup_hop(N, wire((Port){q.node, 0}));
+      if (k == acap) { acap = acap ? acap * 2 : 8; args = realloc(args, sizeof *args * (size_t)acap); ast = realloc(ast, sizeof *ast * (size_t)acap); }
+      args[k] = wire((Port){q.node, 2}); ast[k++] = fan_save(); q = fhop(wire((Port){q.node, 0}));
     }
     if (q.port != 0 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != LAM || !k) break;
     if (lin_pat_op_head(N, q, NULL)) {           /* reached: the operator's own application */
-      Port a = net_dup_hop(N, p);
-      if (bd->n && lin_pat_op_code(N, a.node) >= 0) r = a.node;
+      if (bd->n && lin_pat_op_code(N, first.node) >= 0) r = first.node;
       break;
     }
     int ok = 1;
@@ -965,25 +1017,30 @@ static int64_t op_call(Port p, OpBind *bd) {
       if (bd->n == bd->cap) {
         bd->cap = bd->cap ? bd->cap * 2 : 8;
         bd->lam = realloc(bd->lam, sizeof *bd->lam * (size_t)bd->cap); bd->arg = realloc(bd->arg, sizeof *bd->arg * (size_t)bd->cap);
+        bd->st = realloc(bd->st, sizeof *bd->st * (size_t)bd->cap);
       }
-      bd->lam[bd->n] = q.node; bd->arg[bd->n++] = args[i];
+      bd->lam[bd->n] = q.node; bd->arg[bd->n] = args[i]; bd->st[bd->n++] = ast[i]; ast[i].s = NULL;
       p = wire((Port){q.node, 2});
-      if (i) q = net_dup_hop(N, p);
+      if (i) q = fhop(p);
     }
+    for (int64_t i = 0; i < k; i++) { free(ast[i].s); ast[i].s = NULL; }
+    k = 0;
     if (!ok) break;
   }
-  free(args);
-  if (r < 0) op_free(bd);
+  for (int64_t i = 0; i < k; i++) free(ast[i].s);
+  free(args); free(ast);
+  if (r < 0) { op_free(bd); fan_load(&top); }
+  else free(top.s);                              /* (found: the walk's state is the operator's -- the caller keeps it) */
   return r;
 }
-static int fix_head(Port p, Port *app) {          /* the operator or fixpoint heading p's application spine, or 0 */
-  Port q = net_dup_hop(N, p);
+static int fix_head_walk(Port p, Port *app) {
+  Port q = fhop(p);
   for (int64_t k = 0; k < N->nn; k++) {
     if (q.port != 1 || q.node <= 0 || q.node >= N->nn || N->dead[q.node] || N->tag[q.node] != APP) return 0;
     /* an operator's definition called (op_call), at any level of the spine -- `if` is `((c t) e)`, and reducing the
        call is the force this test exists to avoid */
-    { OpBind bd; if (op_call(q, &bd) >= 0) { op_free(&bd); *app = q; return 3; } }
-    Port f = net_dup_hop(N, wire((Port){q.node, 0}));
+    { OpBind bd; FanSnap k0 = fan_save(); if (op_call(q, &bd) >= 0) { op_free(&bd); free(k0.s); *app = q; return 3; } fan_load(&k0); }
+    Port f = fhop(wire((Port){q.node, 0}));
     if (f.port == 0 && f.node > 0 && f.node < N->nn && !N->dead[f.node] && N->tag[f.node] == LAM) {
       if (lin_pat_op_head(N, f, NULL) && lin_pat_op_code(N, q.node) >= 0) { *app = q; return 1; }
       if (lin_pat_y(N, f.node)) { *app = q; return 2; }
@@ -992,6 +1049,9 @@ static int fix_head(Port p, Port *app) {          /* the operator or fixpoint he
     q = f;
   }
   return 0;
+}
+static int fix_head(Port p, Port *app) {          /* the operator or fixpoint heading p's application spine, or 0 */
+  FanSnap k = fan_save(); int r = fix_head_walk(p, app); fan_load(&k); return r;   /* (asks: the walk's state is put back) */
 }
 static unsigned char *om_seen; static size_t om_cap;
 /* does the term at p name a binder on the print stack?  Walked DOWNWARD only -- into an application's function and
@@ -1019,20 +1079,32 @@ static int mentions_stacked(Port p) {
 static void print_port(Port p, int depth, int dom);
 static void print_written(Port app, int kind, int depth) {   /* an operator's or a fixpoint's application, as written */
   if (kind == 3) {   /* a call of an operator's definition: the operator, each operand the argument its binder names */
-    OpBind bd; int64_t b = op_call(app, &bd);
+    FanSnap k0 = fan_save();
+    OpBind bd; int64_t b = op_call(app, &bd);   /* (leaves the walk inside the definition, where its operands are) */
     const char *nm = lin_op_fn(lin_pat_op_code(N, b));
     if (nm && !strncmp(nm, "lin_", 4)) nm += 4;
     ob_putc('('); ob_puts(nm ? nm : "?");
     Port cur = lin_pat_op_args(N, b), x, rest;
     for (int64_t j = 0; j < N->nn && lin_pat_cell_at(N, cur, &x, &rest); j++) {
-      Port v = net_dup_hop(N, x), out = x;
+      FanSnap inside = fan_save();
+      Port v = fhop(x), out = x; int64_t from = -1;
       for (int64_t r = 0, hit = 1; hit && r < bd.n; r++) {   /* (an argument can itself be a variable the chain binds) */
         hit = 0;
-        for (int64_t i = 0; i < bd.n; i++) if (v.port == 1 && v.node == bd.lam[i]) { out = bd.arg[i]; v = net_dup_hop(N, out); hit = 1; break; }
+        for (int64_t i = 0; i < bd.n; i++) if (v.port == 1 && v.node == bd.lam[i]) {
+          out = bd.arg[i]; from = i; FanSnap t = {NULL, bd.st[i].n};
+          if (t.n) { t.s = malloc(sizeof *t.s * (size_t)t.n); memcpy(t.s, bd.st[i].s, sizeof *t.s * (size_t)t.n); }
+          fan_load(&t); v = fhop(out); hit = 1; break;
+        }
       }
+      if (from >= 0) {                               /* the argument, in the state it hangs in */
+        FanSnap t = {NULL, bd.st[from].n};
+        if (t.n) { t.s = malloc(sizeof *t.s * (size_t)t.n); memcpy(t.s, bd.st[from].s, sizeof *t.s * (size_t)t.n); }
+        fan_load(&t);
+      } else { FanSnap t = fan_save(); fan_load(&inside); inside = t; }   /* (the definition's own operand, where it is) */
       ob_putc(' '); print_port(out, depth + 1, -1); cur = rest;
+      fan_load(&inside);
     }
-    ob_putc(')'); op_free(&bd); return;
+    ob_putc(')'); op_free(&bd); fan_load(&k0); return;
   }
   if (kind == 1) {
     const char *nm = lin_op_fn(lin_pat_op_code(N, app.node));
@@ -1044,22 +1116,37 @@ static void print_written(Port app, int kind, int depth) {   /* an operator's or
   }
   /* the spine down to the fixpoint: each application written, the combinator itself as `Y` (its own body has no
      normal form either) */
-  Port f = net_dup_hop(N, wire((Port){app.node, 0}));
+  FanSnap k0 = fan_save();
+  Port f = fhop(wire((Port){app.node, 0}));
   ob_putc('(');
   if (f.port == 0 && N->tag[f.node] == LAM && lin_pat_y(N, f.node)) ob_putc('Y');
-  else { Port inner; int k2 = fix_head(wire((Port){app.node, 0}), &inner); if (k2 == 2) print_written(inner, 2, depth + 1); else print_port(wire((Port){app.node, 0}), depth + 1, -1); }
+  else {
+    fan_load(&k0); k0 = fan_save();
+    Port inner; int k2 = fix_head(wire((Port){app.node, 0}), &inner);
+    if (k2 == 2) { fhop(wire((Port){app.node, 0})); print_written(inner, 2, depth + 1); }   /* (in the state that reaches it) */
+    else print_port(wire((Port){app.node, 0}), depth + 1, -1);
+  }
+  fan_load(&k0);
   int fl = pp_floor; pp_floor = pp_top;             /* (the function: closed) */
   ob_putc(' '); print_port(wire((Port){app.node, 2}), depth + 1, -1); ob_putc(')');
   pp_floor = fl;
 }
 /* p's spine down to the application fix_head found at its head, each application above it written as it is */
 static void print_spine(Port p, Port app, int kind, int depth) {
-  Port q = net_dup_hop(N, p);
-  if (q.node == app.node || q.port != 1 || N->tag[q.node] != APP) { print_written(app, kind, depth); return; }
+  FanSnap k0 = fan_save();
+  Port q = fhop(p);
+  if (q.node == app.node || q.port != 1 || N->tag[q.node] != APP) { print_written(app, kind, depth); fan_load(&k0); return; }
+  FanSnap here = fan_save();
   ob_putc('('); print_spine(wire((Port){q.node, 0}), app, kind, depth + 1); ob_putc(' ');
+  fan_load(&here);
   print_port(wire((Port){q.node, 2}), depth + 1, -1); ob_putc(')');
+  fan_load(&k0);
 }
-static void print_port(Port p, int depth, int dom) {
+static void print_port_at(Port p, int depth, int dom);
+static void print_port(Port p, int depth, int dom) {   /* a subterm, printed in the copy state it is reached in */
+  FanSnap k = fan_save(); print_port_at(p, depth, dom); fan_load(&k);
+}
+static void print_port_at(Port p, int depth, int dom) {
   if (p.node < 0 || p.node >= N->nn) { ob_putc('?'); qmarks++; return; }
   { Port app; int k = fix_head(p, &app);
     /* an operator by its own call -- `if`'s branches can be open while its test is closed, and a closed test is decided
@@ -1090,14 +1177,29 @@ static void print_port(Port p, int depth, int dom) {
   }
   size_t key = (size_t)p.node * 3 + (size_t)p.port;
   int in_vis = (size_t)p.node < vis_cap, in_txt = key < vis_cap * 3;
-  if (viz_txt && in_txt && !pp_floor && viz_txt[key] && viz_depth[key] == pp_top) { ob_puts(viz_txt[key]); return; }   /* in_txt: printing FORCES, which grows the net, so a key can outrun the table */
-  if (vis_print && in_vis && vis_print[p.node]) { ob_putc('?'); qmarks++; return; }
-  if (vis_print && in_vis) vis_print[p.node] = 1;
+  uint64_t fh = fan_hash();
+  if (viz_txt && in_txt && !pp_floor && viz_txt[key] && viz_depth[key] == pp_top && viz_fan[key] == fh) { ob_puts(viz_txt[key]); return; }   /* in_txt: printing FORCES, which grows the net, so a key can outrun the table */
+  if (vis_print && in_vis && vis_print[p.node] && vis_fan[p.node] == fh) { ob_putc('?'); qmarks++; return; }
+  unsigned char vis_was = 0; uint64_t fan_was = 0;
+  if (vis_print && in_vis) { vis_was = vis_print[p.node]; fan_was = vis_fan[p.node]; vis_print[p.node] = 1; vis_fan[p.node] = fh; }
   int64_t q0 = qmarks; size_t o0 = ob_len;
   switch (N->tag[p.node]) {
   case ROOT: print_port(wire(p), depth + 1, dom); break;
   case ERA: ob_putc('_'); break;
-  case DUP: print_port(p.port == 0 ? wire((Port){p.node, 1}) : wire((Port){p.node, 0}), depth + 1, dom); break;
+  case DUP:
+    if (p.port != 0) {                                 /* into a copy: remembered for the fans of its label below */
+      fan_push(N->scope[p.node], p.port);
+      print_port(wire((Port){p.node, 0}), depth + 1, dom);
+      fan_top--;
+    } else {                                           /* out of the shared side: by the copy the walk is in */
+      int at, side = fan_side(N->scope[p.node], &at);
+      if (at < 0) { print_port(wire((Port){p.node, 1}), depth + 1, dom); break; }
+      FanIn e = fan_st[at];                            /* (spent while below: the pair has met) */
+      memmove(fan_st + at, fan_st + at + 1, sizeof *fan_st * (size_t)(fan_top - at - 1)); fan_top--;
+      print_port(wire((Port){p.node, side}), depth + 1, dom);
+      memmove(fan_st + at + 1, fan_st + at, sizeof *fan_st * (size_t)(fan_top - at)); fan_st[at] = e; fan_top++;
+    }
+    break;
   case APP:
     ob_putc('('); print_port(wire((Port){p.node, 0}), depth + 1, -1); ob_putc(' ');
     print_port(wire((Port){p.node, 2}), depth + 1, -1); ob_putc(')'); break;
@@ -1120,7 +1222,7 @@ static void print_port(Port p, int depth, int dom) {
     }
     print_port(wire(p), depth + 1, dom); break;
   }
-  if (vis_print && in_vis) vis_print[p.node] = 0;
+  if (vis_print && in_vis) { vis_print[p.node] = vis_was; vis_fan[p.node] = fan_was; }
   /* Memoise only context-free renders: a '?' on the way in means this text was shaped by an
      in-progress ancestor (a real cycle), so it must not be replayed -- and neither may a text
      whose binder names were generated for a DIFFERENT depth, which is why the depth is stored
@@ -1128,7 +1230,7 @@ static void print_port(Port p, int depth, int dom) {
   if (viz_txt && in_txt && !pp_floor && qmarks == q0) {   /* (not under a floor: what it may name is narrower there) */
     size_t k = ob_len - o0;
     char *t = malloc(k + 1);
-    if (t) { memcpy(t, ob_buf + o0, k); t[k] = 0; viz_txt[key] = t; viz_depth[key] = pp_top; }
+    if (t) { memcpy(t, ob_buf + o0, k); t[k] = 0; viz_txt[key] = t; viz_depth[key] = pp_top; viz_fan[key] = fh; }
   }
 }
 
@@ -1136,17 +1238,19 @@ static void print_port(Port p, int depth, int dom) {
    bookkeeping the walk needs (the sharing memo, the buffer) belongs to the RENDERER, not to the
    top-level readback, because `io_print` renders with it too. */
 static void print_struct(FILE *f, Port r, int domain) {
+  fan_top = 0; pp_floor = 0;
   vis_cap = (size_t)(N->nn + 1);
-  vis_print = calloc(vis_cap, 1);
+  vis_print = calloc(vis_cap, 1); vis_fan = calloc(vis_cap, sizeof *vis_fan);
   viz_txt = calloc(vis_cap * 3, sizeof *viz_txt);
   viz_depth = calloc(vis_cap * 3, sizeof *viz_depth);
+  viz_fan = calloc(vis_cap * 3, sizeof *viz_fan);
   ob_len = 0; qmarks = 0; dmarks = 0; ymarks = 0;
   print_port(r, 0, domain);
   fwrite(ob_buf, 1, ob_len, f);
   fflush(f);
   if (viz_txt) { for (size_t i = 0; i < vis_cap * 3; i++) free(viz_txt[i]); free(viz_txt); viz_txt = NULL; }
-  free(viz_depth); viz_depth = NULL;
-  free(vis_print); vis_print = NULL; vis_cap = 0;
+  free(viz_depth); viz_depth = NULL; free(viz_fan); viz_fan = NULL;
+  free(vis_print); vis_print = NULL; free(vis_fan); vis_fan = NULL; vis_cap = 0;
 }
 
 /* A DATATYPE'S VALUE, BY NAME.  A constructor states which it is (lin.h, the constructor registry): its body is

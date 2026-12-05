@@ -306,7 +306,7 @@ rm -f "$FM_LOG"
 # ----------------------------------------------------------------------------
 PF_LOG=$(mktemp)
 if bash test/print_functions.sh "$LIN_BIN" >"$PF_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 26)); echo "PASS test/print_functions.sh ($(tail -1 "$PF_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 46)); echo "PASS test/print_functions.sh ($(tail -1 "$PF_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/print_functions.sh"; cat "$PF_LOG"
 fi
