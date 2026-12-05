@@ -29,7 +29,9 @@ check twice     '=> (\a (add a a))'              '(\x (add x x))'
 check nested    '=> (\a (\b (mul (add a 1) b)))' '(\x (\y (mul (add x 1) y)))'
 check if        '=> (\a (((eq a 0) 1) 2))'       '(\n (if (eq n 0) 1 2))'
 check decided   '=> (\a (mul a 1))'              '(\a (if (eq 1 0) a (mul a 1)))'
-check rec       '=> (\a (((eq a 0) 0) ((Y (\b (\c (((eq ? 0) 0) ((Y ?) (sub ? 1)))))) (sub a 1))))' \
+# inside Y each variable is its own copy's: a walk leaves a fan by the copy it entered (std/drivers/readback.c,
+# WHICH COPY THE WALK IS IN) -- always leaving by the first read the outer copy's, printed as `?`
+check rec       '=> (\a (((eq a 0) 0) ((Y (\b (\c (((eq c 0) 0) (b (sub c 1)))))) (sub a 1))))' \
   '(define f (\n (if (eq n 0) 0 (f (sub n 1)))))
 f'
 # closed calls are still computed: the answer, not the call
@@ -52,6 +54,8 @@ check accsum    '=> (\a (add (add (add (add a 16) 9) 4) 1))' "$G
 (s 4)"
 check acctwo    '=> (\a (add (add a (add 1 a)) (add (add 1 a) (add a (add 1 a)))))' "$G
 (h 3 1)"
+check recacc    '=> (\a (\b ((((eq a 0) (\c c)) (\c (((Y (\d (\e (\f ((((eq e 0) (\g g)) (\g ((d (sub e 1)) (mul g e)))) f))))) (sub a 1)) (mul c a)))) b)))' "$G
+g"
 check accrec    '=> (\a (((Y (\b (\c (\d ((((eq c 0) (\e e)) (\e ((b (sub c 1)) (mul e c)))) d))))) a) 1))' "$G
 (\x (g x 1))"
 check accclosed '=> (\a (a 120))'                 "$G
