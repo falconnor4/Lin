@@ -328,7 +328,11 @@ static void chs_compact(const Net *n) {
   Choice *to = malloc((size_t)(cchs > 0 ? cchs : 1) * sizeof *to); int nto = 0;
   for (int a = 0; a < chain_cap; a++) if (app_chain[a] >= 0) { chain_prune(n, &app_chain[a]); app_chain[a] = chs_copy(to, &nto, app_chain[a]); }
   free(chs); chs = to; nchs = nto;
+  /* ...and it walks every node slot, so it waits for as many new choices as slots it walks: a net that has grown
+     while few choices stay live otherwise compacts every 256 splits at the net's full size (measured: `fib 15` on
+     the net spent 14% of its instructions in this loop, `fib 12` under 1%). */
   chs_live_at = nto * 2 > 256 ? nto * 2 : 256;
+  if (chs_live_at < nto + chain_cap / 4) chs_live_at = nto + chain_cap / 4;
 }
 static int chain_push(int parent, int fan, int port) {
   if (nchs >= cchs) chs = realloc(chs, (size_t)(cchs = cchs ? cchs * 2 : 256) * sizeof *chs);
