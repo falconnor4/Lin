@@ -5,6 +5,8 @@ CFLAGS  ?= -O2 -Wall -Wextra -std=c99
 SRCS    := $(wildcard src/*.c)
 DRIVERS := $(wildcard std/drivers/*.c)
 
+# (the default: it builds into ./result and leaves ./lin and the plugins as they were -- `make lin plugins`, or `make all`,
+# builds the working tree, and the test entry points refuse a ./lin older than its source: test/common.sh, lin_fresh)
 build:
 	nix build
 

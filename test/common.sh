@@ -33,5 +33,39 @@ lin_test_env() {
     echo "Error: Lin binary '$LIN_BIN' not executable (run 'make lin' first)" >&2
     return 1
   fi
+  lin_fresh || return 1
+  return 0
+}
+
+# A BINARY OLDER THAN ITS SOURCE IS NOT THE CODE UNDER TEST.  `make` with no target runs `nix build`, which leaves
+# ./lin and std/drivers/*.so as they were, so an edit to src/ was tested against the old engine -- and a plugin
+# built from the newer tree then failed to load against it (`undefined symbol`), which reads as a driver missing,
+# not as a stale build.  Only the checkout's own engine and plugins are compared: a packaged binary or std (Nix)
+# is whatever it was built from.
+lin_fresh() {
+  local bin src newer="" so c
+  bin="$(readlink -f "$LIN_BIN" 2>/dev/null)"
+  if [ "$bin" = "$ROOT/lin" ]; then
+    for src in "$ROOT"/src/*.c "$ROOT"/src/*.h; do
+      [ "$src" -nt "$bin" ] && { newer="$src"; break; }
+    done
+    if [ -n "$newer" ]; then
+      echo "Error: $LIN_BIN is older than ${newer#$ROOT/} -- it is not the code being tested (run 'make lin plugins'; plain 'make' runs nix build and leaves ./lin as it was)" >&2
+      return 1
+    fi
+  fi
+  if [ "$(readlink -f "$STD_DIR" 2>/dev/null)" = "$ROOT/std" ]; then
+    for c in "$ROOT"/std/drivers/*.c; do
+      so="${c%.c}.so"
+      [ -e "$so" ] || continue                       # (not built here: gpu without Vulkan headers is skipped by make)
+      for src in "$c" "$ROOT"/src/lin.h "$ROOT"/std/runtime/*.h; do
+        [ "$src" -nt "$so" ] && { newer="$src"; break; }
+      done
+      if [ -n "$newer" ]; then
+        echo "Error: ${so#$ROOT/} is older than ${newer#$ROOT/} -- it is not the code being tested (run 'make plugins')" >&2
+        return 1
+      fi
+    done
+  fi
   return 0
 }

@@ -418,6 +418,10 @@ def main():
     if len(sys.argv) < 2:
         print(__doc__.strip().splitlines()[-1]); sys.exit(2)
     lin = sys.argv[1]
+    # the engine and plugins must be built from this tree: the one check every shell entry point makes (test/common.sh)
+    here = os.path.dirname(os.path.abspath(__file__))
+    if subprocess.run(["bash", "-c", '. "$0/common.sh" && lin_test_env "$1"', here, os.path.abspath(lin)]).returncode:
+        sys.exit(2)
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 60
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     sys.setrecursionlimit(20000)
