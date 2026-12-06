@@ -1863,7 +1863,13 @@ static int pl_ok(int f) {
     for (const struct Drop *d = base->op == E_DROP ? base->drops : NULL; d; d = d->next) if (pl_m(d->p, f, acc)) bad = 1;
     const Expr *A = step->args[acc], *G = NULL, *Gname = NULL;
     for (int i = 0; i < nc && !G; i++)                /* G named by a let, read by A */
-      if (chain[i]->op == E_LET && chain[i]->a->op == E_CALL && chain[i]->a->k != f && pl_in(A, chain[i]->bind, NULL)) { G = chain[i]->a; Gname = chain[i]->bind; }
+      if (chain[i]->op == E_LET && chain[i]->a->op == E_CALL && chain[i]->a->k != f && pl_in(A, chain[i]->bind, NULL)) {
+        /* (and A reads no other name of the chain: an element computed from several -- a ray's hit, then its
+            light from the hit -- is the whole element, written in place, below) */
+        int other = 0;
+        for (int j = 0; j < nc && !other; j++) if (j != i && chain[j]->op == E_LET && pl_in(A, chain[j]->bind, NULL)) other = 1;
+        if (!other) { G = chain[i]->a; Gname = chain[i]->bind; }
+      }
     if (!G) { unsigned char *seen = calloc((size_t)eid + 1, 1); if (!pl_split(A, f, acc, &G, seen)) G = NULL; free(seen); }
     const Expr **in = NULL; int nin = 0;
     if (!G) {                                        /* (see AN ELEMENT WRITTEN IN PLACE) */
@@ -3810,8 +3816,18 @@ static void sh_need_num(const Expr *x) {
   else if (x->op == E_PARAM && x->nargs < 0 && x->k < nesh) sh_upd(&esh[x->k], (Shape){ 1, NULL });
   else if (x->op == E_PARAM && x->nargs >= 0 && x->nargs < nfun) sh_upd(&sh_par[x->nargs][x->k], (Shape){ 1, NULL });
 }
+static void sh_grow(void) {                           /* (the memo covers every node made so far) */
+  if (sh_cap >= eid) return;
+  int o = sh_cap; sh_cap = eid * 2 + 64;
+  sh_memo = realloc(sh_memo, sizeof *sh_memo * (size_t)sh_cap); sh_gen = realloc(sh_gen, sizeof *sh_gen * (size_t)sh_cap);
+  memset(sh_gen + o, 0, sizeof *sh_gen * (size_t)(sh_cap - o));
+}
 static Shape shape_of(const Expr *e) {
-  if (e->id < sh_cap && sh_gen[e->id] == sh_g) return sh_memo[e->id];
+  /* Memoised for every node: a node made after the memo was last sized (a version's body, a rewrite's) would
+     otherwise be walked again at every path to it -- exponential in a body whose values are shared, as a vertex
+     builder's are (Linden's cylinder: four nested calls of three vertices of eight pushes each). */
+  if (e->id >= sh_cap) sh_grow();
+  if (sh_gen[e->id] == sh_g) return sh_memo[e->id];
   Shape r = { 0, NULL };
   switch (e->op) {
   case E_LET: shape_of(e->a); r = shape_of(e->b); break;
@@ -3902,7 +3918,8 @@ static Shape shape_of(const Expr *e) {
     break; }
   default: r.k = 9; break;
   }
-  if (e->id < sh_cap) { sh_gen[e->id] = sh_g; sh_memo[e->id] = r; }
+  if (e->id >= sh_cap) sh_grow();
+  sh_gen[e->id] = sh_g; sh_memo[e->id] = r;
   return r;
 }
 /* The shapes of the unit, to a fixpoint; the entry's.  Tables stay for the result's reading (data_shapes). */
@@ -3926,7 +3943,7 @@ static Shape unit_shapes(const Expr *entry) {
       }
     }
   }
-  if (sh_cap < eid) { sh_cap = eid * 2 + 64; sh_memo = realloc(sh_memo, sizeof *sh_memo * (size_t)sh_cap); sh_gen = realloc(sh_gen, sizeof *sh_gen * (size_t)sh_cap); memset(sh_gen, 0, sizeof *sh_gen * (size_t)sh_cap); }
+  sh_grow();
   Shape res = { 0, NULL };
   Shape **fld0 = A(sizeof *fld0 * (size_t)(sh_nctor + 1));   /* (the declared start, for a second attempt) */
   for (int64_t k = 1; k <= sh_nctor; k++) { int nk = lin_ctor_info(k)->k + 1; fld0[k] = A(sizeof **fld0 * (size_t)nk); memcpy(fld0[k], sh_fld[k], sizeof **fld0 * (size_t)nk); }
@@ -4795,7 +4812,7 @@ static Compiled *compile_fn_ex(Net *n, int F, const Port *aports, const int *anu
   return r;
 }
 static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *anum) {
-  N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
+  N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
   kt_on = aports && lin_io_looping && !getenv("LIN_FN_NO_KT"); kt_n = 0;
   /* a one-time compile: the budget only stops an evaluation that does not end */
   DBG("compile F=%d (net %d nodes)%s%s\n", F, n->nn, aports ? " with its arguments" : "", kt_on ? " (in a loop: its constants a table)" : "");
@@ -5705,7 +5722,7 @@ static int const_tree(const Expr *e, int depth) {   /* constructors and numbers 
   return 1;
 }
 static int const_data(Net *n, Port p) {             /* does this value read as pure data? (a speculative read) */
-  N = n; failed = 0; fuel = 1000000; nfun = 0; eid = 0; hc_reset(); inp_on = 0;
+  N = n; failed = 0; fuel = 1000000; nfun = 0; eid = 0; sh_g++; hc_reset(); inp_on = 0;
   fail_quiet++; V *v = eval(p, NULL); Expr *x = v && !failed ? to_expr(v) : NULL; fail_quiet--;
   int ok = x && !failed && const_tree(x, 0);
   failed = 0; nfun = 0; arena_free(); hc_reset();

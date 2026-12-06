@@ -1,0 +1,128 @@
+; ==============================================================================
+; courtyard.lin -- a 3D Linden game: a sunlit courtyard, lit by a light field
+; ------------------------------------------------------------------------------
+; Walk the courtyard and gather the five glowing orbs.  Left/right turn, up/down
+; walk.  The red and blue walls throw their colour onto the sand and the pillars:
+; that is the light field, baked when the game starts (l3.bake, in linden3d.lin --
+; a Lin shader, run as a kernel), and the orbs light what is near them as they
+; bob.  The frame is the window's own size; LINDEN_RES=WxH picks one headless.
+;
+;   Run (from the repository root):  make linden && ./lin examples/linden/courtyard.lin
+;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_FRAMES=30 LINDEN_PPM=c.ppm LINDEN_STATS=1 ./lin ...
+; ==============================================================================
+(load "std/std.lin")
+(load "linden.lin")
+(load "linden3d.lin")
+
+; --- the light: the sun, the sky (the bake's and the frame's must agree) ---------
+(define SUN_X 0.45) (define SUN_Y 0.75) (define SUN_Z -0.35)
+(define SUN_R 2.6) (define SUN_G 2.4) (define SUN_B 2.1)
+
+; --- the world's static geometry: one builder each, used by the mesh and the bake --
+(define ground (\_ (l3.box (array 0 0.0) 0.0 -0.5 0.0 14.0 0.5 14.0)))
+(define red_walls (\_ (l3.box (array 0 0.0) -10.5 2.0 0.0 0.5 2.0 10.0)))
+(define blue_walls (\_ (l3.box (array 0 0.0) 10.5 2.0 0.0 0.5 2.0 10.0)))
+(define stone (\_
+  (l3.cylinder (l3.cylinder (l3.cylinder (l3.cylinder (l3.cylinder (l3.cylinder (l3.sphere
+  (l3.box (l3.box (l3.box (array 0 0.0)
+    -5.5 2.0 10.5 5.0 2.0 0.5)                           ; the north wall, a gate in the middle
+     5.5 2.0 10.5 5.0 2.0 0.5)
+     0.0 1.0 -10.5 10.0 1.0 0.5)                         ; the low south wall
+     0.0 1.9 0.0 0.55 8 12)                              ; the fountain's stone ball...
+     0.0 0.0 0.0 2.2 0.6 24)                             ; ...its basin
+     0.0 0.6 0.0 0.35 1.0 12)                            ; ...and its column
+    -5.0 0.0 5.0 0.45 4.0 12)                            ; four pillars
+     5.0 0.0 5.0 0.45 4.0 12)
+    -5.0 0.0 -5.0 0.45 4.0 12)
+     5.0 0.0 -5.0 0.45 4.0 12)))
+
+; the bake's scene: every static triangle with its colour
+(define scene (\_
+  (l3.add_tris (l3.add_tris (l3.add_tris (l3.add_tris (array 0 0.0)
+    (ground 0) 0.78 0.68 0.5 0.0 0.0 0.0)
+    (red_walls 0) 0.8 0.18 0.12 0.0 0.0 0.0)
+    (blue_walls 0) 0.15 0.3 0.8 0.0 0.0 0.0)
+    (stone 0) 0.82 0.8 0.72 0.0 0.0 0.0)))
+
+; the grid: 12 x 3 x 12 probes, 2 apart, over the courtyard; 96 rays a probe
+(define grid (\_ (l3.params -11.0 0.6 -11.0 2.0 12 3 12 96
+  SUN_X SUN_Y SUN_Z SUN_R SUN_G SUN_B
+  0.25 0.42 0.8  0.7 0.8 0.92  0.35 0.3 0.25)))
+
+; THE LIGHT FIELD, baked once (a top-level value: the bake runs when the program starts, and the setup hands the
+; result to the engine)
+(define LF (l3.bake (scene 0) (grid 0) 2))
+
+; a sandstone tile, 64 x 64, computed per texel (in linear-ish 0xRRGGBB)
+(define tile_px (\i
+  (let ((x (mod i 64)) (y (div i 64)))
+  (let ((edge (or (lt (mod x 32) 2) (lt (mod y 32) 2)))
+        (n (mod (add (mul x 7) (add (mul y 13) (mul (mul x y) 3))) 23)))
+    (if edge (linden.rgb 150 130 105) (linden.rgb (add 220 n) (add 200 n) (add 165 n)))))))
+(define tiles (\v (\i (if (eq i 4096) v (tiles (apush v (tile_px i)) (add i 1))))))
+
+(define setup (\k
+  (l3.texture 0 64 64 (tiles (array 0 0) 0) (\_
+  (l3.material 0 0.85 0.8 0.7 0 0.0 0.0 0.0 0.1 16.0 0.25 (\_       ; sand, tiled
+  (l3.material 1 0.8 0.18 0.12 -1 0.0 0.0 0.0 0.05 8.0 1.0 (\_      ; red plaster
+  (l3.material 2 0.15 0.3 0.8 -1 0.0 0.0 0.0 0.05 8.0 1.0 (\_       ; blue plaster
+  (l3.material 3 0.82 0.8 0.72 -1 0.0 0.0 0.0 0.2 24.0 1.0 (\_      ; stone
+  (l3.material 4 1.0 0.8 0.3 -1 2.2 1.4 0.35 0.0 1.0 1.0 (\_         ; an orb: it glows
+  (l3.material 5 0.15 0.55 0.5 -1 0.0 0.0 0.0 0.6 48.0 1.0 (\_      ; you
+  (l3.mesh 0 0 (ground 0) (\_
+  (l3.mesh 1 1 (red_walls 0) (\_
+  (l3.mesh 2 2 (blue_walls 0) (\_
+  (l3.mesh 3 3 (stone 0) (\_
+  (l3.mesh 4 4 (l3.sphere (array 0 0.0) 0.0 0.0 0.0 0.3 8 12) (\_
+  (l3.mesh 5 5 (l3.sphere (l3.cylinder (array 0 0.0) 0.0 0.0 0.0 0.35 1.1 12) 0.0 1.45 0.0 0.32 8 12) (\_
+  (l3.lightfield LF k)))))))))))))))))))))))))))))
+
+; --- the game --------------------------------------------------------------------
+; where you are, which way you face, the time, the orbs gathered (a bit each)
+(datatype Hero (hero (x float) (z float) (yaw float) (t num) (got num)))
+
+(define orb_x (\i (if (eq i 0) -7.5 (if (eq i 1) 7.5 (if (eq i 2) 0.0 (if (eq i 3) -3.0 3.5))))))
+(define orb_z (\i (if (eq i 0) 7.5 (if (eq i 1) 7.5 (if (eq i 2) -7.5 (if (eq i 3) -2.5 -3.0))))))
+(define orb_y (\i (\t (fadd 1.2 (fmul 0.25 (fsin (fadd (fmul (i2f t) 0.06) (i2f i))))))))
+(define has (\got (\i (not (eq (band got (shl 1 i)) 0)))))
+
+; the orbs not yet gathered, each a mesh and a light
+(define orbs (\got (\t (\i (\r (if (eq i 5) r
+  (if (has got i) (orbs got t (add i 1) r)
+    (orbs got t (add i 1)
+      (l3.draw 4 -1 (orb_x i) (orb_y i t) (orb_z i) 0.0 0.0 0.0 1.0
+      (l3.light (orb_x i) (orb_y i t) (orb_z i) 2.4 1.6 0.5 5.0 r))))))))))
+
+; gather what is within reach
+(define reach (\x (\z (\got (\i (if (eq i 5) got
+  (let ((dx (fsub x (orb_x i))) (dz (fsub z (orb_z i))))
+    (reach x z (if (flt (fadd (fmul dx dx) (fmul dz dz)) 1.0) (bor got (shl 1 i)) got) (add i 1)))))))))
+
+(define clampf (\v (\lo (\hi (fmin hi (fmax lo v))))))
+
+(define update (\h (\keys (match h ((hero x z yaw t got)
+  (let ((ny (fadd yaw (fsub (if (linden.down keys linden.key_right) 0.045 0.0) (if (linden.down keys linden.key_left) 0.045 0.0)))))
+  (let ((step (fsub (if (linden.down keys linden.key_up) 0.11 0.0) (if (linden.down keys linden.key_down) 0.08 0.0))))
+  (let ((nx (clampf (fadd x (fmul step (fsin ny))) -9.4 9.4)) (nz (clampf (fadd z (fmul step (fcos ny))) -9.4 9.4)))
+  (let ((free (flt 7.6 (fadd (fmul nx nx) (fmul nz nz)))))            ; (the fountain's basin is in the way)
+    (if free (hero nx nz ny (add t 1) (reach nx nz got 0))
+             (hero x z ny (add t 1) got)))))))))))
+
+(define draw (\h (match h ((hero x z yaw t got)
+  (let ((sn (fsin yaw)) (cs (fcos yaw)))
+  (linden.frame 0 0
+    (l3.sky 0.25 0.42 0.8 0.7 0.8 0.92 0.35 0.3 0.25
+    (l3.sun SUN_X SUN_Y SUN_Z SUN_R SUN_G SUN_B
+    (l3.fog 0.006 0.7 0.8 0.92
+    (l3.post 0.5 0.5
+    (l3.camera (fsub x (fmul 6.0 sn)) 3.6 (fsub z (fmul 6.0 cs)) yaw -0.32 60.0
+    (l3.draw_static 0 4
+    (l3.draw 5 -1 x 0.0 z yaw 0.0 0.0 1.0
+    (orbs got t 0
+    (l3.render 0 0 0 0
+    (linden.number 8 8 (popcount got) 3 16768088
+    (if (eq got 31) (linden.number 8 40 t 2 16777215 nil) nil)))))))))))))))))
+
+(define popcount (\n (if (eq n 0) 0 (add (band n 1) (popcount (shr n 1))))))
+
+(l3.game setup draw update (hero 0.0 -7.0 0.0 0 0))

@@ -202,6 +202,15 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_3d.sh"; cat "$L3_LOG"
 fi
 rm -f "$L3_LOG"
+# Linden's 3D engine: the courtyard bakes its light field in Lin, uploads its world and renders at LINDEN_RES; the
+# light field carries the walls' colours onto the sand (test/linden_courtyard.sh).
+LC_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/linden_courtyard.sh >"$LC_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/linden_courtyard.sh ($(tail -1 "$LC_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_courtyard.sh"; cat "$LC_LOG"
+fi
+rm -f "$LC_LOG"
 
 # Tier 2.797: a game's frame compiled whole -- a turn that waits, its parts compiled once and run around the
 # frame's call -- draws what the net draws (test/linden_turn.sh).

@@ -1,0 +1,363 @@
+; ==============================================================================
+; linden3d.lin -- Linden's 3D engine, the Lin side (the renderer: linden3d.c)
+; ------------------------------------------------------------------------------
+; A 3D GAME is a 2D game whose frame renders a view.  The world is described to the
+; engine ONCE, when the game starts -- materials, meshes, textures, the light field --
+; and then every frame says only what is where now:
+;
+;     (l3.game setup draw update start)
+;
+;     setup:  (\k <effects, then k>)   materials, meshes, textures, the light field
+;     draw:   (\s <a frame>)           (linden.frame 0 0 ...): 0 0 is the window's own size
+;     update: (\s (\keys <next state>))
+;
+; A FRAME'S 3D COMMANDS, each onto the rest of the frame (r) as linden.lin's are.
+; Positions, angles, colours are FLOATS (write 1.0, not 1); ids are numbers.
+;
+;     (l3.camera x y z yaw pitch fov r)       yaw 0 looks along +z; fov vertical, degrees
+;     (l3.sun dx dy dz cr cg cb r)            the direction TO the sun; its light (HDR: 3.0 is bright)
+;     (l3.sky zr zg zb hr hg hb gr gg gb r)   overhead, horizon, ground
+;     (l3.fog density cr cg cb r)
+;     (l3.post exposure bloom r)
+;     (l3.light x y z cr cg cb radius r)      a point light this frame
+;     (l3.draw mesh mat x y z yaw pitch roll scale r)   a mesh (mat -1: its own)
+;     (l3.render x y w h r)                   render the view into the frame there (w 0: all of it)
+;
+; The view (camera, sun, sky, fog, post) is kept from frame to frame until stated again; the
+; meshes drawn and the lights belong to the render that follows them.  2D commands after the
+; render draw over it (a HUD).
+;
+; GEOMETRY is built here, in Lin, as a vector of triangles -- 8 floats a vertex (x y z, its
+; normal, u v), three vertices a triangle -- by the builders below (box, cylinder, sphere,
+; quad, tri), and handed over once with (l3.mesh id mat geometry k).  A triangle's front is
+; the side cross(b - a, c - a) faces; the builders face everything outward.
+;
+; THE LIGHT FIELD (see linden3d.c): light that bounces is baked when the game starts into a
+; grid of probes, each the light arriving there from every direction as spherical harmonics.
+; The bake is below, in Lin -- it is a shader: every probe-and-ray is independent, so the
+; function compiler runs it as one kernel on the GPU, or across the CPU's threads.  Its
+; scene is a vector of triangles with their colours (l3.add_tris), and it bounces twice:
+; sunlight and sky, then the light of the first bounce.
+;
+; WRITING IT SO IT COMPILES.  What the function compiler cannot see through runs on the net, a node at a
+; time -- correct, and a thousand times slower.  Three habits keep a world's setup compiled:
+;   * the bake is a top-level value -- (define LF (l3.bake (scene 0) (grid 0) 2)) -- and setup hands LF
+;     to l3.lightfield: it is computed once, as one unit, when the program starts;
+;   * geometry is built by a function of the scene, called where it is needed -- (l3.mesh 0 0 (ground 0) k)
+;     -- and a vector is passed on once, not used twice where the net would share it;
+;   * a builder is a loop over its vertices by number (as box, cylinder and sphere are), not a function
+;     handed a closure, and not hundreds of pushes written out in a row.
+; ==============================================================================
+
+(namespace l3)
+
+; --- frame commands -----------------------------------------------------------------
+; (a float goes into the frame's list of numbers as its bits: the engine reads them back)
+(define fc (\x (\r (cons (bits x) r))))
+(define render (\x (\y (\w (\h (\r (cons 16 (cons x (cons y (cons w (cons h r)))))))))))
+(define camera (\x (\y (\z (\yaw (\pitch (\fov (\r (cons 17 (l3.fc x (l3.fc y (l3.fc z (l3.fc yaw (l3.fc pitch (l3.fc fov r)))))))))))))))
+(define sun (\dx (\dy (\dz (\cr (\cg (\cb (\r (cons 18 (l3.fc dx (l3.fc dy (l3.fc dz (l3.fc cr (l3.fc cg (l3.fc cb r)))))))))))))))
+(define sky (\zr (\zg (\zb (\hr (\hg (\hb (\gr (\gg (\gb (\r
+  (cons 19 (l3.fc zr (l3.fc zg (l3.fc zb (l3.fc hr (l3.fc hg (l3.fc hb (l3.fc gr (l3.fc gg (l3.fc gb r)))))))))))))))))))))
+(define fog (\d (\cr (\cg (\cb (\r (cons 20 (l3.fc d (l3.fc cr (l3.fc cg (l3.fc cb r)))))))))))
+(define light (\x (\y (\z (\cr (\cg (\cb (\rad (\r (cons 21 (l3.fc x (l3.fc y (l3.fc z (l3.fc cr (l3.fc cg (l3.fc cb (l3.fc rad r)))))))))))))))))
+(define draw (\m (\mat (\x (\y (\z (\yaw (\pitch (\roll (\s (\r
+  (cons 22 (cons m (cons mat (l3.fc x (l3.fc y (l3.fc z (l3.fc yaw (l3.fc pitch (l3.fc roll (l3.fc s r)))))))))))))))))))))
+(define post (\e (\b (\r (cons 23 (l3.fc e (l3.fc b r)))))))
+; the meshes 0 .. n-1 where they were built (a level's static parts)
+(define draw_static (\i (\n (\r (if (geq i n) r (l3.draw i -1 0.0 0.0 0.0 0.0 0.0 0.0 1.0 (l3.draw_static (add i 1) n r)))))))
+; a vector of floats, as its bits, onto r
+(define fpixels (\v (\i (\r (if (eq i 0) r (l3.fpixels v (sub i 1) (cons (bits (aget v (sub i 1))) r)))))))
+
+; --- setup: what the world is made of, once ----------------------------------------
+; a material: albedo, a texture (-1: none), emission, highlight strength and sharpness, texture repeats a unit
+(define material (\id (\r (\g (\b (\tex (\er (\eg (\eb (\spec (\shin (\uvs (\k
+  (io_wait (ccall "linden_material" (cons id (l3.fc r (l3.fc g (l3.fc b (cons tex (l3.fc er (l3.fc eg (l3.fc eb (l3.fc spec (l3.fc shin (l3.fc uvs nil)))))))))))) k))))))))))))))
+; (the vertices are handed over as a list built from the front, the vector read once: a vector used twice here
+;  would be shared on the net, where the compiler cannot read it; the engine counts them)
+(define flist (\v (\i (if (geq i (alen v)) nil (cons (bits (aget v i)) (l3.flist v (add i 1)))))))
+(define mesh (\id (\mat (\g (\k (io_wait (ccall "linden_mesh" (cons id (cons -1 (cons 0 (cons mat (l3.flist g 0)))))) k))))))
+; a texture: w*h colours 0xRRGGBB, row by row (a vector -- see l3.tex_gen for one computed per texel)
+(define texture (\id (\w (\h (\px (\k
+  (io_wait (ccall "linden_texture" (cons id (cons w (cons h (linden.pixels px (alen px) nil))))) k)))))))
+; the light field, as l3.baked gives it: the grid (pv, below), then the probes' 28 floats each
+(define lightfield (\lf (\k (io_wait (ccall "linden_lightfield" (l3.flist lf 0)) k))))
+
+; the loop: the plugin, the setup, then a frame a turn
+(define game (\setup (\draw (\update (\s
+  (io_wait (load_lib linden.plugin) (\_ (setup (\_ (io_loop s (\w (linden.play (draw w) (\keys
+    (if (linden.down keys linden.key_quit) io_done (io_next (update w keys))))))))))))))))
+
+; --- geometry: triangles, 8 floats a vertex ------------------------------------------
+(define vtx (\g (\x (\y (\z (\nx (\ny (\nz (\u (\v
+  (apush (apush (apush (apush (apush (apush (apush (apush g x) y) z) nx) ny) nz) u) v)))))))))))
+(define empty (array 0 0))
+
+; a quad a b c d (counter-clockwise seen from its front), flat, uv over uw by vh
+(define quad (\g (\ax (\ay (\az (\bx (\by (\bz (\cx (\cy (\cz (\dx (\dy (\dz (\uw (\vh
+  (let ((e1x (fsub bx ax)) (e1y (fsub by ay)) (e1z (fsub bz az)) (e2x (fsub dx ax)) (e2y (fsub dy ay)) (e2z (fsub dz az)))
+  (let ((nx (fsub (fmul e1y e2z) (fmul e1z e2y))) (ny (fsub (fmul e1z e2x) (fmul e1x e2z))) (nz (fsub (fmul e1x e2y) (fmul e1y e2x))))
+  (let ((il (fdiv 1.0 (fmax 0.000000001 (fsqrt (fadd (fmul nx nx) (fadd (fmul ny ny) (fmul nz nz))))))))
+  (let ((nx (fmul nx il)) (ny (fmul ny il)) (nz (fmul nz il)))
+    (l3.vtx (l3.vtx (l3.vtx (l3.vtx (l3.vtx (l3.vtx g
+      ax ay az nx ny nz 0.0 0.0) bx by bz nx ny nz uw 0.0) cx cy cz nx ny nz uw vh)
+      ax ay az nx ny nz 0.0 0.0) cx cy cz nx ny nz uw vh) dx dy dz nx ny nz 0.0 vh)))))))))))))))))))))
+
+; a face: centre c, half-extents along u and v (cross(u, v) is its front)
+(define face (\g (\cx (\cy (\cz (\ux (\uy (\uz (\vx (\vy (\vz
+  (let ((ul (fmul 2.0 (fsqrt (fadd (fmul ux ux) (fadd (fmul uy uy) (fmul uz uz))))))
+        (vl (fmul 2.0 (fsqrt (fadd (fmul vx vx) (fadd (fmul vy vy) (fmul vz vz)))))))
+    (l3.quad g
+      (fsub (fsub cx ux) vx) (fsub (fsub cy uy) vy) (fsub (fsub cz uz) vz)
+      (fsub (fadd cx ux) vx) (fsub (fadd cy uy) vy) (fsub (fadd cz uz) vz)
+      (fadd (fadd cx ux) vx) (fadd (fadd cy uy) vy) (fadd (fadd cz uz) vz)
+      (fadd (fsub cx ux) vx) (fadd (fsub cy uy) vy) (fadd (fsub cz uz) vz)
+      ul vl)))))))))))))
+
+; an axis-aligned box: centre, half sizes; uv in world units.  Built as the other solids are (below): vertex k
+; of 36, face k/6 (+x -x +y -y +z -z), each a quad of two triangles -- a loop, where six l3.face calls would be
+; 288 pushes written out in a line (and a C compiler's minute to read).
+(define box_attr (\cx (\cy (\cz (\hx (\hy (\hz (\k (\c
+  (let ((f (div k 6)) (m (mod k 6)))
+  (let ((s (if (or (eq m 1) (or (eq m 2) (eq m 4))) 1 0)) (t (if (or (eq m 2) (or (eq m 4) (eq m 5))) 1 0))
+        (a (div f 2)) (sg (if (eq (mod f 2) 0) 1.0 -1.0))
+        (ua (if (eq f 0) 1 (if (eq f 1) 2 (if (eq f 2) 2 (if (eq f 3) 0 (if (eq f 4) 0 1))))))
+        (va (if (eq f 0) 2 (if (eq f 1) 1 (if (eq f 2) 0 (if (eq f 3) 2 (if (eq f 4) 1 0)))))))
+    (if (lt c 3)
+      (fadd (if (eq c 0) cx (if (eq c 1) cy cz))
+            (fmul (if (eq c 0) hx (if (eq c 1) hy hz))
+                  (if (eq c a) sg (if (eq c ua) (i2f (sub (mul 2 s) 1)) (i2f (sub (mul 2 t) 1))))))
+    (if (lt c 6) (if (eq (sub c 3) a) sg 0.0)
+    (if (eq c 6) (fmul (i2f s) (fmul 2.0 (if (eq ua 0) hx (if (eq ua 1) hy hz))))
+      (fmul (i2f t) (fmul 2.0 (if (eq va 0) hx (if (eq va 1) hy hz))))))))))))))))))
+(define box_at (\g (\cx (\cy (\cz (\hx (\hy (\hz (\k (if (geq k 36) g
+  (l3.box_at (l3.vtx g (l3.box_attr cx cy cz hx hy hz k 0) (l3.box_attr cx cy cz hx hy hz k 1) (l3.box_attr cx cy cz hx hy hz k 2)
+    (l3.box_attr cx cy cz hx hy hz k 3) (l3.box_attr cx cy cz hx hy hz k 4) (l3.box_attr cx cy cz hx hy hz k 5)
+    (l3.box_attr cx cy cz hx hy hz k 6) (l3.box_attr cx cy cz hx hy hz k 7)) cx cy cz hx hy hz (add k 1))))))))))))
+(define box (\g (\cx (\cy (\cz (\hx (\hy (\hz (l3.box_at g cx cy cz hx hy hz 0)))))))))
+
+; one triangle, with a normal at each corner
+(define tri (\g (\ax (\ay (\az (\anx (\any (\anz (\au (\av
+               (\bx (\by (\bz (\bnx (\bny (\bnz (\bu (\bv
+               (\cx (\cy (\cz (\cnx (\cny (\cnz (\cu (\cv
+  (l3.vtx (l3.vtx (l3.vtx g ax ay az anx any anz au av) bx by bz bnx bny bnz bu bv) cx cy cz cnx cny cnz cu cv)))))))))))))))))))))))))))
+
+(define TAU 6.283185307179586)
+; Each builder below walks its vertices by number, computing every attribute of vertex k (0-7: x y z nx ny nz u v)
+; from k alone -- a plain loop of numbers, so it compiles (a loop handed its attribute function as a closure would
+; not: fn declines closures, and the net would run it).
+; a vertical cylinder: the centre of its base, radius, height, sides; smooth sides, flat caps.
+; Twelve vertices a side: two triangles of wall, one of each cap.
+(define cyl_attr (\cx (\cy (\cz (\rd (\h (\n (\k (\c
+  (let ((j (div k 12)) (m (mod k 12)))
+  (let ((s (if (or (eq m 2) (or (eq m 4) (or (eq m 5) (or (eq m 7) (eq m 11))))) 1 0))
+        (top (if (or (eq m 1) (or (eq m 2) (or (eq m 4) (or (eq m 6) (or (eq m 7) (eq m 8)))))) 1 0))
+        (centre (or (eq m 6) (eq m 9)))
+        (wall (lt m 6)))
+  (let ((a (fdiv (fmul l3.TAU (i2f (add j s))) (i2f n))))
+  (let ((ca (fcos a)) (sa (fsin a)) (y (if (eq top 1) (fadd cy h) cy)))
+    (if (eq c 0) (if centre cx (fadd cx (fmul rd ca)))
+    (if (eq c 1) y
+    (if (eq c 2) (if centre cz (fadd cz (fmul rd sa)))
+    (if (eq c 3) (if wall ca 0.0)
+    (if (eq c 4) (if wall 0.0 (if (eq top 1) 1.0 -1.0))
+    (if (eq c 5) (if wall sa 0.0)
+    (if (eq c 6) (if wall (fdiv (i2f (add j s)) (i2f n)) (if centre 0.5 (fadd 0.5 (fmul 0.5 ca))))
+      (if wall (if (eq top 1) h 0.0) (if centre 0.5 (fadd 0.5 (fmul 0.5 sa))))))))))))))))))))))))
+(define cyl_at (\g (\cx (\cy (\cz (\rd (\h (\n (\k (if (geq k (mul n 12)) g
+  (l3.cyl_at (l3.vtx g (l3.cyl_attr cx cy cz rd h n k 0) (l3.cyl_attr cx cy cz rd h n k 1) (l3.cyl_attr cx cy cz rd h n k 2)
+    (l3.cyl_attr cx cy cz rd h n k 3) (l3.cyl_attr cx cy cz rd h n k 4) (l3.cyl_attr cx cy cz rd h n k 5)
+    (l3.cyl_attr cx cy cz rd h n k 6) (l3.cyl_attr cx cy cz rd h n k 7)) cx cy cz rd h n (add k 1))))))))))))
+(define cylinder (\g (\cx (\cy (\cz (\rd (\h (\n (l3.cyl_at g cx cy cz rd h n 0)))))))))
+
+; a sphere: centre, radius, rings and segments; smooth.  Six vertices a patch.
+(define sph_attr (\cx (\cy (\cz (\rd (\rings (\segs (\k (\c
+  (let ((q (div k 6)) (m (mod k 6)))
+  (let ((di (if (or (eq m 2) (or (eq m 4) (eq m 5))) 1 0)) (dj (if (or (eq m 1) (or (eq m 2) (eq m 4))) 1 0)))
+  (let ((i (add (div q segs) di)) (j (add (mod q segs) dj)))
+  (let ((th (fdiv (fmul 3.141592653589793 (i2f i)) (i2f rings))) (ph (fdiv (fmul l3.TAU (i2f j)) (i2f segs))))
+  (let ((nx (fmul (fsin th) (fcos ph))) (ny (fcos th)) (nz (fmul (fsin th) (fsin ph))))
+    (if (eq c 0) (fadd cx (fmul rd nx)) (if (eq c 1) (fadd cy (fmul rd ny)) (if (eq c 2) (fadd cz (fmul rd nz))
+    (if (eq c 3) nx (if (eq c 4) ny (if (eq c 5) nz
+    (if (eq c 6) (fdiv (i2f j) (i2f segs)) (fdiv (i2f i) (i2f rings)))))))))))))))))))))))
+(define sph_at (\g (\cx (\cy (\cz (\rd (\rings (\segs (\k (if (geq k (mul (mul rings segs) 6)) g
+  (l3.sph_at (l3.vtx g (l3.sph_attr cx cy cz rd rings segs k 0) (l3.sph_attr cx cy cz rd rings segs k 1) (l3.sph_attr cx cy cz rd rings segs k 2)
+    (l3.sph_attr cx cy cz rd rings segs k 3) (l3.sph_attr cx cy cz rd rings segs k 4) (l3.sph_attr cx cy cz rd rings segs k 5)
+    (l3.sph_attr cx cy cz rd rings segs k 6) (l3.sph_attr cx cy cz rd rings segs k 7)) cx cy cz rd rings segs (add k 1))))))))))))
+(define sphere (\g (\cx (\cy (\cz (\rd (\rings (\segs (l3.sph_at g cx cy cz rd rings segs 0)))))))))
+
+; --- textures, computed per texel ----------------------------------------------------------
+; (l3.tex_gen f w h): the colour f gives each texel (f x y), a w*h vector.  Every texel is
+; independent of the others, so this is a kernel too: a texture is a shader run once.
+(define tex_loop (\f (\w (\i (\n (\acc (if (eq i n) acc (l3.tex_loop f w (add i 1) n (apush acc (f (mod i w) (div i w)))))))))))
+(define tex_gen (\f (\w (\h (l3.tex_loop f w 0 (mul w h) (array 0 0))))))
+
+; --- the light field: the bake --------------------------------------------------------------
+; pv, the bake's parameters (floats): 0-2 the grid's first probe, 3 the spacing, 4-6 probes along
+; x y z, 7 rays a probe, 8-10 the direction to the sun, 11-13 its light, 14-16 the sky overhead,
+; 17-19 at the horizon, 20-22 the ground
+(define params (\ox (\oy (\oz (\sp (\nx (\ny (\nz (\rays (\sdx (\sdy (\sdz (\scr (\scg (\scb
+               (\zr (\zg (\zb (\hr (\hg (\hb (\gr (\gg (\gb
+  (let ((il (fdiv 1.0 (fsqrt (fadd (fmul sdx sdx) (fadd (fmul sdy sdy) (fmul sdz sdz)))))))
+  (l3.pv_push (l3.pv_push (l3.pv_push (l3.pv_push (l3.pv_push (l3.pv_push (l3.pv_push (l3.pv_push (array 0 0.0)
+    ox oy oz) sp (i2f nx) (i2f ny)) (i2f nz) (i2f rays) (fmul sdx il)) (fmul sdy il) (fmul sdz il) scr) scg scb zr) zg zb hr) hg hb gr) gg gb 0.0))))))))))))))))))))))))))
+(define pv_push (\v (\a (\b (\c (apush (apush (apush v a) b) c))))))
+
+; the scene: 15 floats a triangle -- its corners, its albedo, its emission
+(define add_tris (\tv (\g (\ar (\ag (\ab (\er (\eg (\eb (l3.add_tris_at tv g 0 ar ag ab er eg eb))))))))))
+(define add_tris_at (\tv (\g (\j (\ar (\ag (\ab (\er (\eg (\eb
+  (if (geq (add j 23) (alen g)) tv
+    (l3.add_tris_at
+      (apush (apush (apush (apush (apush (apush
+        (apush (apush (apush (apush (apush (apush (apush (apush (apush tv
+          (aget g j)) (aget g (add j 1))) (aget g (add j 2)))
+          (aget g (add j 8))) (aget g (add j 9))) (aget g (add j 10)))
+          (aget g (add j 16))) (aget g (add j 17))) (aget g (add j 18)))
+        ar) ag) ab) er) eg) eb)
+      g (add j 24) ar ag ab er eg eb))))))))))))
+
+; the distance along a ray to triangle j (at 15 j-floats in), or 1000000000.0: Moller and Trumbore's test
+(define tdist (\tv (\j (\ox (\oy (\oz (\dx (\dy (\dz
+  (let ((ax (aget tv j)) (ay (aget tv (add j 1))) (az (aget tv (add j 2))))
+  (let ((e1x (fsub (aget tv (add j 3)) ax)) (e1y (fsub (aget tv (add j 4)) ay)) (e1z (fsub (aget tv (add j 5)) az))
+        (e2x (fsub (aget tv (add j 6)) ax)) (e2y (fsub (aget tv (add j 7)) ay)) (e2z (fsub (aget tv (add j 8)) az)))
+  (let ((px (fsub (fmul dy e2z) (fmul dz e2y))) (py (fsub (fmul dz e2x) (fmul dx e2z))) (pz (fsub (fmul dx e2y) (fmul dy e2x))))
+  (let ((det (fadd (fmul e1x px) (fadd (fmul e1y py) (fmul e1z pz)))))
+    (if (flt (fabs det) 0.000000000001) 1000000000.0
+    (let ((inv (fdiv 1.0 det)) (sx (fsub ox ax)) (sy (fsub oy ay)) (sz (fsub oz az)))
+    (let ((u (fmul inv (fadd (fmul sx px) (fadd (fmul sy py) (fmul sz pz))))))
+    (if (or (flt u 0.0) (flt 1.0 u)) 1000000000.0
+    (let ((qx (fsub (fmul sy e1z) (fmul sz e1y))) (qy (fsub (fmul sz e1x) (fmul sx e1z))) (qz (fsub (fmul sx e1y) (fmul sy e1x))))
+    (let ((w (fmul inv (fadd (fmul dx qx) (fadd (fmul dy qy) (fmul dz qz))))))
+    (if (or (flt w 0.0) (flt 1.0 (fadd u w))) 1000000000.0
+    (let ((t (fmul inv (fadd (fmul e2x qx) (fadd (fmul e2y qy) (fmul e2z qz))))))
+      (if (flt t 0.0001) 1000000000.0 t))))))))))))))))))))))
+; the nearest triangle a ray meets (its offset in tv), or -1
+(define nearest (\tv (\j (\ox (\oy (\oz (\dx (\dy (\dz (\bt (\bj
+  (if (geq j (alen tv)) bj
+  (let ((t (l3.tdist tv j ox oy oz dx dy dz)))
+    (if (flt t bt) (l3.nearest tv (add j 15) ox oy oz dx dy dz t j)
+                   (l3.nearest tv (add j 15) ox oy oz dx dy dz bt bj)))))))))))))))
+; does anything lie along the ray?
+(define blocked (\tv (\j (\ox (\oy (\oz (\dx (\dy (\dz
+  (if (geq j (alen tv)) 0
+  (if (flt (l3.tdist tv j ox oy oz dx dy dz) 100000000.0) 1
+    (l3.blocked tv (add j 15) ox oy oz dx dy dz))))))))))))
+
+; ray r of R: a spherical Fibonacci set, near-even over the sphere
+(define ray_y (\r (\rays (fsub 1.0 (fdiv (i2f (add (mul 2 r) 1)) (i2f rays))))))
+(define ray_c (\r (\rays (\k
+  (let ((y (l3.ray_y r rays)))
+  (let ((s (fsqrt (fmax 0.0 (fsub 1.0 (fmul y y))))) (ph (fmul (i2f r) 2.399963229728653)))
+    (if (eq k 0) (fmul s (fcos ph)) (if (eq k 1) y (fmul s (fsin ph))))))))))
+
+; the SH polynomials (their constants are the renderer's: linden3d.c, SH_Y)
+(define shp (\b (\x (\y (\z
+  (if (eq b 0) 1.0 (if (eq b 1) y (if (eq b 2) z (if (eq b 3) x (if (eq b 4) (fmul x y) (if (eq b 5) (fmul y z)
+  (if (eq b 6) (fsub (fmul 3.0 (fmul z z)) 1.0) (if (eq b 7) (fmul x z) (fsub (fmul x x) (fmul y y)))))))))))))))
+; a band's weight in irradiance over pi, with its constant squared: A_l Y_b^2 / pi
+(define shk (\b (if (eq b 0) 0.07957753 (if (lt b 4) 0.15915508 (if (eq b 6) 0.024867984 (if (eq b 8) 0.074603967 0.29842135))))))
+
+; the irradiance (over pi) a baked field gives at a point, one channel: the probes around it, the
+; ones inside walls not counted
+(define lf_probe (\lf (\pi (\ch (\nx (\ny (\nz (\b (\acc
+  (if (eq b 9) acc
+    (l3.lf_probe lf pi ch nx ny nz (add b 1)
+      (fadd acc (fmul (fmul (aget lf (add (mul pi 28) (add (mul ch 9) b))) (l3.shk b)) (l3.shp b nx ny nz))))))))))))))
+(define lf_corner (\lf (\pv (\k (\ix (\iy (\iz (\tx (\ty (\tz (\nx (\ny (\nz (\nr (\ng (\nb (\den
+  (if (or (eq (alen lf) 0) (eq k 8))
+    (if (flt den 0.000001) 0 (add (l3.q20 (fdiv nr den)) (add (mul (l3.q20 (fdiv ng den)) 1048576) (mul (l3.q20 (fdiv nb den)) 1099511627776))))
+  (let ((dx (band k 1)) (dy (band (shr k 1) 1)) (dz (band (shr k 2) 1)))
+  (let ((gx (min (add ix dx) (sub (f2i (aget pv 4)) 1))) (gy (min (add iy dy) (sub (f2i (aget pv 5)) 1))) (gz (min (add iz dz) (sub (f2i (aget pv 6)) 1))))
+  (let ((pi (add gx (mul (f2i (aget pv 4)) (add gy (mul (f2i (aget pv 5)) gz))))))
+  (let ((w (fmul (fmul (if (eq dx 1) tx (fsub 1.0 tx)) (if (eq dy 1) ty (fsub 1.0 ty))) (if (eq dz 1) tz (fsub 1.0 tz)))))
+  (let ((w (fmul w (aget lf (add (mul pi 28) 27)))))
+    (l3.lf_corner lf pv (add k 1) ix iy iz tx ty tz nx ny nz
+      (fadd nr (fmul w (l3.lf_probe lf pi 0 nx ny nz 0 0.0)))
+      (fadd ng (fmul w (l3.lf_probe lf pi 1 nx ny nz 0 0.0)))
+      (fadd nb (fmul w (l3.lf_probe lf pi 2 nx ny nz 0 0.0))) (fadd den w)))))))))))))))))))))))))
+; ...all three channels at once, packed as l3.q20 packs them (0 when the field is empty)
+(define lf_at (\lf (\pv (\px (\py (\pz (\nx (\ny (\nz
+  (let ((sp (aget pv 3)))
+  (let ((fx (fmin (fmax (fdiv (fsub (fadd px (fmul nx (fmul sp 0.25))) (aget pv 0)) sp) 0.0) (fsub (aget pv 4) 1.001)))
+        (fy (fmin (fmax (fdiv (fsub (fadd py (fmul ny (fmul sp 0.25))) (aget pv 1)) sp) 0.0) (fsub (aget pv 5) 1.001)))
+        (fz (fmin (fmax (fdiv (fsub (fadd pz (fmul nz (fmul sp 0.25))) (aget pv 2)) sp) 0.0) (fsub (aget pv 6) 1.001))))
+  (let ((ix (f2i fx)) (iy (f2i fy)) (iz (f2i fz)))
+    (l3.lf_corner lf pv 0 ix iy iz (fsub fx (i2f ix)) (fsub fy (i2f iy)) (fsub fz (i2f iz)) nx ny nz 0.0 0.0 0.0 0.0)))))))))))))
+; channel ch of a packed light
+(define unq (\w (\ch (fdiv (i2f (band (shr w (mul 20 ch)) 1048575)) 4096.0))))
+
+; the sky a ray that meets nothing sees (as linden3d.c draws it, less the sun)
+(define sky_c (\pv (\dy (\ch
+  (if (fleq 0.0 dy)
+    (let ((t (fsqrt (fmin 1.0 dy)))) (fadd (fmul (aget pv (add 17 ch)) (fsub 1.0 t)) (fmul (aget pv (add 14 ch)) t)))
+    (let ((t (fmin 1.0 (fmul -4.0 dy)))) (fadd (fmul (aget pv (add 17 ch)) (fsub 1.0 t)) (fmul (aget pv (add 20 ch)) t))))))))
+
+; a channel's light, packed: 20 bits, 1/4096ths, up to 256
+(define q20 (\x (f2i (fmul (fmin 255.99 (fmax 0.0 x)) 4096.0))))
+
+; THE BAKE'S FIRST SHADER: the light along ray r of probe p -- the sky, or the surface it meets, lit
+; by the sun (if the sun sees it) and by the field so far (lf; empty on the first bounce).  Packed
+; three channels a word; -1 when it meets a surface from behind (the probe is inside something).
+(define probe_ray (\tv (\pv (\lf (\i
+  (let ((rays (f2i (aget pv 7))) (gx (f2i (aget pv 4))) (gy (f2i (aget pv 5))))
+  (let ((p (div i rays)) (r (mod i rays)))
+  (let ((ox (fadd (aget pv 0) (fmul (aget pv 3) (i2f (mod p gx)))))
+        (oy (fadd (aget pv 1) (fmul (aget pv 3) (i2f (mod (div p gx) gy)))))
+        (oz (fadd (aget pv 2) (fmul (aget pv 3) (i2f (div p (mul gx gy))))))
+        (dx (l3.ray_c r rays 0)) (dy (l3.ray_c r rays 1)) (dz (l3.ray_c r rays 2)))
+  (let ((j (l3.nearest tv 0 ox oy oz dx dy dz 1000000000.0 -1)))
+    (if (lt j 0)
+      (add (l3.q20 (l3.sky_c pv dy 0)) (add (mul (l3.q20 (l3.sky_c pv dy 1)) 1048576) (mul (l3.q20 (l3.sky_c pv dy 2)) 1099511627776)))
+    (let ((t (l3.tdist tv j ox oy oz dx dy dz)))
+    (let ((e1x (fsub (aget tv (add j 3)) (aget tv j))) (e1y (fsub (aget tv (add j 4)) (aget tv (add j 1)))) (e1z (fsub (aget tv (add j 5)) (aget tv (add j 2))))
+          (e2x (fsub (aget tv (add j 6)) (aget tv j))) (e2y (fsub (aget tv (add j 7)) (aget tv (add j 1)))) (e2z (fsub (aget tv (add j 8)) (aget tv (add j 2)))))
+    (let ((nx (fsub (fmul e1y e2z) (fmul e1z e2y))) (ny (fsub (fmul e1z e2x) (fmul e1x e2z))) (nz (fsub (fmul e1x e2y) (fmul e1y e2x))))
+    (let ((il (fdiv 1.0 (fmax 0.000000001 (fsqrt (fadd (fmul nx nx) (fadd (fmul ny ny) (fmul nz nz))))))))
+    (let ((nx (fmul nx il)) (ny (fmul ny il)) (nz (fmul nz il)))
+    (if (flt 0.0 (fadd (fmul nx dx) (fadd (fmul ny dy) (fmul nz dz)))) -1
+    (let ((hx (fadd ox (fmul dx t))) (hy (fadd oy (fmul dy t))) (hz (fadd oz (fmul dz t))))
+    (let ((ndl (fadd (fmul nx (aget pv 8)) (fadd (fmul ny (aget pv 9)) (fmul nz (aget pv 10))))))
+    (let ((sunv (if (fleq ndl 0.0) 0.0
+                  (if (eq (l3.blocked tv 0 (fadd hx (fmul nx 0.002)) (fadd hy (fmul ny 0.002)) (fadd hz (fmul nz 0.002)) (aget pv 8) (aget pv 9) (aget pv 10)) 1) 0.0 ndl))))
+    (let ((e (l3.lf_at lf pv hx hy hz nx ny nz)))
+    (let ((lr (fadd (aget tv (add j 12)) (fmul (aget tv (add j 9)) (fadd (fmul (aget pv 11) sunv) (l3.unq e 0)))))
+          (lg (fadd (aget tv (add j 13)) (fmul (aget tv (add j 10)) (fadd (fmul (aget pv 12) sunv) (l3.unq e 1)))))
+          (lb (fadd (aget tv (add j 14)) (fmul (aget tv (add j 11)) (fadd (fmul (aget pv 13) sunv) (l3.unq e 2))))))
+      (add (l3.q20 lr) (add (mul (l3.q20 lg) 1048576) (mul (l3.q20 lb) 1099511627776))))))))))))))))))))))))
+(define rays_loop (\tv (\pv (\lf (\i (\n (\acc
+  (if (eq i n) acc (l3.rays_loop tv pv lf (add i 1) n (apush acc (l3.probe_ray tv pv lf i)))))))))))
+
+; THE SECOND: coefficient k of probe p (k 0-26: 9 a channel; 27: whether the probe is in the open),
+; summed over its rays
+(define backs (\av (\base (\r (\rays (\c (if (eq r rays) c (l3.backs av base (add r 1) rays (if (lt (aget av (add base r)) 0) (add c 1) c)))))))))
+(define proj (\av (\base (\r (\rays (\ch (\b (\acc
+  (if (eq r rays) acc
+  (let ((w (aget av (add base r))))
+    (l3.proj av base (add r 1) rays ch b
+      (if (lt w 0) acc
+        (fadd acc (fmul (fdiv (i2f (band (shr w (mul 20 ch)) 1048575)) 4096.0)
+                        (l3.shp b (l3.ray_c r rays 0) (l3.ray_c r rays 1) (l3.ray_c r rays 2))))))))))))))))
+(define coef (\pv (\av (\i
+  (let ((rays (f2i (aget pv 7))) (p (div i 28)) (k (mod i 28)))
+  (let ((nb (l3.backs av (mul p rays) 0 rays 0)))
+    (if (eq k 27)
+      (let ((fr (fdiv (i2f nb) (i2f rays)))) (if (flt fr 0.1) 1.0 (fmax 0.0 (fsub 1.0 (fmul 5.0 (fsub fr 0.1))))))
+      (if (geq nb rays) 0.0
+        (fmul (fdiv 12.566370614359172 (i2f (sub rays nb))) (l3.proj av (mul p rays) 0 rays (div k 9) (mod k 9) 0.0))))))))))
+(define coef_loop (\pv (\av (\i (\n (\acc
+  (if (eq i n) acc (l3.coef_loop pv av (add i 1) n (apush acc (l3.coef pv av i))))))))))
+
+(define nprobes (\pv (mul (f2i (aget pv 4)) (mul (f2i (aget pv 5)) (f2i (aget pv 6))))))
+(define bounce (\tv (\pv (\lf
+  (let ((np (l3.nprobes pv)))
+    (l3.coef_loop pv (l3.rays_loop tv pv lf 0 (mul np (f2i (aget pv 7))) (array 0 0)) 0 (mul np 28) (array 0 0.0)))))))
+; THE BAKE: the light field of the triangles tv under the light pv describes, after n bounces (each gathers the
+; last: one copy of the bounce, however many), its grid in front for l3.lightfield.  (Every argument is used once
+; where the net could see it twice: a value the net shares is one the compiler cannot read.)
+(define cat (\a (\b (\i (if (geq i (alen b)) a (l3.cat (apush a (aget b i)) b (add i 1)))))))
+(define bounces (\tv (\pv (\lf (\n (if (eq n 0) (l3.cat (l3.cat (array 0 0.0) pv 0) lf 0)
+  (l3.bounces tv pv (l3.bounce tv pv lf) (sub n 1))))))))
+(define bake (\tv (\pv (\n (l3.bounces tv pv (array 0 0.0) n)))))
+
+(namespace _)

@@ -38,9 +38,9 @@ pkgs.stdenv.mkDerivation {
     # Linden, the game engine: a window where X11 is, headless (PPM frames, scripted keys) where not --
     # the Makefile's own probe, so the two builds decide alike.
     if printf '#include <X11/Xlib.h>\nint main(void){return 0;}\n' | $CC -x c - -o /dev/null -lX11 2>/dev/null; then
-      $CC -O2 -Wall -Wextra -std=c99 -fPIC -shared -I src -o examples/linden/linden.so examples/linden/linden.c -lm -lX11
+      $CC -O2 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -o examples/linden/linden.so examples/linden/linden.c examples/linden/linden3d.c -lm -lpthread -lX11
     else
-      $CC -O2 -Wall -Wextra -std=c99 -fPIC -shared -I src -DLINDEN_NO_X11 -o examples/linden/linden.so examples/linden/linden.c -lm
+      $CC -O2 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -DLINDEN_NO_X11 -o examples/linden/linden.so examples/linden/linden.c examples/linden/linden3d.c -lm -lpthread
     fi
     runHook postBuild
   '';
@@ -64,7 +64,7 @@ pkgs.stdenv.mkDerivation {
       --prefix PATH : ${pkgs.stdenv.cc}/bin \
       --suffix PATH : ${pkgs.glslang}/bin \
       --suffix LD_LIBRARY_PATH : ${pkgs.vulkan-loader}/lib
-    # `lin-linden [wisps|leaves|three]`: a game, run from where its plugin path resolves.
+    # `lin-linden [wisps|leaves|three|courtyard]`: a game, run from where its plugin path resolves.
     cat > $out/bin/lin-linden <<EOF
     #!${pkgs.runtimeShell}
     cd $out/share/lin && exec $out/bin/lin "examples/linden/\''${1:-wisps}.lin"
