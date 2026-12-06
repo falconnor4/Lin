@@ -71,6 +71,7 @@ LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/
 | `LINDEN_STATS=1` | Print what each frame cost, stage by stage |
 | `LINDEN_THREADS=n` | The 3D renderer's threads (default: the CPU's) |
 | `LINDEN_SHADOW=n` | The sun's shadow map, `n` x `n` texels (default 2048) |
+| `LINDEN_SHADOW_NOKEEP=1` | Draw the whole shadow map every frame instead of keeping what stands still (a check: the frames are the same) |
 | `LINDEN_SCALE=n` | Window pixels per frame pixel |
 | `LINDEN_WAV=path` | Headless: write everything the game played as a WAV file |
 | `LINDEN_AUDIO=0` | In a window: play no sound (sound goes through ALSA, loaded when a game first plays one) |
@@ -218,13 +219,14 @@ A game describes its world once and then, each frame, only what is where:
 (define LF (l3.bake (l3.add_tris (array 0 0.0) (ground 0) 0.7 0.7 0.7 0.0 0.0 0.0)
                     (l3.params ...grid, sun, sky...) 2))
 
-(define setup (\k
-  (l3.material 0 0.7 0.7 0.7 -1 0.0 0.0 0.0 0.1 16.0 1.0 (\_
-  (l3.mesh 0 0 (ground 0) (\_
-  (l3.lightfield LF k)))))))
+(define setup (l3.seq                       ; effects in order, each without its continuation
+  (cons (l3.material 0 0.7 0.7 0.7 -1 0.0 0.0 0.0 0.1 16.0 1.0)
+  (cons (l3.mesh 0 0 (ground 0))
+  (cons (l3.lightfield LF)
+  nil)))))
 
 (define draw (\s (linden.frame 0 0
-  (l3.camera 0.0 2.0 -6.0 0.0 -0.2 60.0
+  (l3.camera 0.0 2.0 -6.0 0.0 -0.2 60.0     ; or l3.follow: a camera behind a point
   (l3.sun 0.4 0.8 -0.3 2.6 2.4 2.1
   (l3.draw 0 -1 0.0 0.0 0.0 0.0 0.0 0.0 1.0
   (l3.render 0 0 0 0 nil))))))))
@@ -243,7 +245,21 @@ rasterises a G-buffer (depth, normal, uv, material), and renders the sun's shado
 map. Each pixel is then shaded by the light field's irradiance for its normal,
 the sun through a 3x3 PCF of the shadow map, the point lights and a Blinn-Phong
 highlight, and fogged toward the sun. Bloom and the tone curve follow, then sRGB.
-At 640x360 the courtyard renders in about 10 ms a frame.
+At 640x360 the courtyard renders in about 10.5 ms a frame on four cores (it was 14):
+
+* **The shadow map keeps what stands still.** The draws that are where they were
+  last frame are drawn into a kept map once; each frame copies back only what
+  last frame's moving draws covered and draws the moving ones over it. The map is
+  drawn again only when the sun's box moves (it is snapped to a sixteenth of its
+  size), a mesh is uploaded, or a different set of draws stands still. That stage
+  went from 2.3 ms to 0.5. `LINDEN_SHADOW_NOKEEP=1` draws it all every frame, and
+  the test checks that the frames are the same, frame by frame.
+* **The light field is read at half the columns.** Its light is soft, so the even
+  pixels look it up, and an odd pixel between two of the same surface (material,
+  depth and normal) takes their mean. At an edge, it looks the field up itself.
+* **The threads are kept.** Making and joining them for each of a frame's ten or
+  so parallel loops cost most of a millisecond. (In a page they are still made per
+  loop: they are workers of the pool that compiled units draw on too.)
 
 **The bake is a shader written in Lin** (`l3.bake`). It works per probe and ray:
 it finds the nearest triangle, then the sun's light on it (with a shadow ray), its
@@ -254,6 +270,21 @@ probe whose rays mostly meet backfaces (one inside a wall) is marked and not
 used. Two bounces are a recursion, so the bounce is compiled once. Write it as
 `linden3d.lin`'s header says (WRITING IT SO IT COMPILES): the bake as a top-level
 value, and geometry built by loops.
+
+The courtyard starts in about 1.3 s (it was 5.5): the bake takes about 0.3 s to
+compile from the cache and 0.5 s to run. Four things made the difference:
+
+* Each builder (`box`, `cylinder`, `sphere`) loops over its vertices' numbers, not
+  their 8 attributes written out. Every builder is expanded where it is used, and
+  the setup's expansion went from 377k terms to 60k.
+* The function compiler reads a numeral the net already holds from its structure.
+  Before, it applied the numeral to the cell markers bit by bit, and every
+  operator's index was read that way. One compile attempt allocated 1.5 GB.
+* The bake hands over fixed-point integers (the value times 1024). A top-level
+  value lives in the net, where a float's bits are a chain of 64 cells and these
+  numbers need about 17. The light field went from 6.1M nodes to 1.0M.
+* The light field reaches the plugin flat, as the rest of a list after a leading
+  word (the scale).
 
 Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
 a compiled kernel), dynamic objects as meshes and the static world as Gaussian
