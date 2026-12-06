@@ -30,6 +30,12 @@
  *     9 x y id flags s        sprite `id` (see SPRITES); flags 1 mirror left-right, 2 top-bottom; s pixels a pixel
  *    10 wave f0 f1 ms vol     a sound starts (see SOUND): 0 square 1 triangle 2 saw 3 noise, Hz, ms, percent
  *
+ *    16..24                  the 3D view: a camera, a sun, lights, meshes drawn, and where to render it (linden3d.c)
+ *
+ * A FRAME OF SIZE 0 0 IS THE WINDOW'S OWN SIZE: no resolution but the screen's.  The window starts at LINDEN_RES
+ * (WxH, default 1280x720; headless 640x360) and a frame of size 0 0 follows it as it is resized, a pixel a pixel.
+ * A frame that states a size is drawn at that size and scaled up to the window, as before.
+ *
  * Colours are 0xRRGGBB.  A command cut short by the end of the list is ignored, as is an unknown op
  * (which ends the frame: its length is not known, so nothing after it can be read).
  *
@@ -51,6 +57,7 @@
  *                      its turn after each frame (lin_io_yield), resuming on the next animation frame.
  */
 #include "../../src/lin.h"
+#include "linden3d.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +84,15 @@ static int held, prev_held;      /* buttons */
 static int mouse_x, mouse_y, mouse_b;
 static int64_t nframes;
 static double t_start;
+static int native, native_w, native_h;   /* frames of size 0 0: the window's size (follows a resize) */
+static int stats = -1; static double t_frame0, t_lin;
+static void native_size(void) {
+  if (native_w) return;
+  const char *r = getenv("LINDEN_RES"), *h = getenv("LINDEN_HEADLESS");
+  int hl = (h && *h && strcmp(h, "0")) || !getenv("DISPLAY");
+  native_w = hl ? 640 : 1280; native_h = hl ? 360 : 720;
+  if (r && *r) { int w = 0, hh = 0; if (sscanf(r, "%dx%d", &w, &hh) == 2 && w > 0 && hh > 0 && w <= 16384 && hh <= 16384) { native_w = w; native_h = hh; } }
+}
 
 static double now_ms(void) {
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -423,11 +439,14 @@ static void sound_mix(int16_t *out, int n) {
 
 /* Run a frame's commands.  0: the list does not even state a size. */
 static int render(int argc, const int64_t *a) {
-  if (argc < 2 || a[0] <= 0 || a[1] <= 0) return 0;
-  if (a[0] != W || a[1] != H || !fb) {
-    uint32_t *nb = realloc(fb, (size_t)a[0] * (size_t)a[1] * sizeof *fb);
+  if (argc < 2 || a[0] < 0 || a[1] < 0) return 0;
+  int64_t fw = a[0], fh = a[1];
+  native = fw == 0 || fh == 0;
+  if (native) { native_size(); fw = native_w; fh = native_h; }
+  if (fw != W || fh != H || !fb) {
+    uint32_t *nb = realloc(fb, (size_t)fw * (size_t)fh * sizeof *fb);
     if (!nb) return 0;
-    fb = nb; W = (int)a[0]; H = (int)a[1];
+    fb = nb; W = (int)fw; H = (int)fh;
     memset(fb, 0, (size_t)W * H * sizeof *fb);
   }
   static const int len[] = { 1, 5, 5, 4, 7, 5, 5, 5, 0, 5, 5 };
@@ -443,6 +462,11 @@ static int render(int argc, const int64_t *a) {
         for (int64_t x = 0; x < w; x++) { int64_t xx = x0 + x; if (xx >= 0 && xx < W) fb[yy * W + xx] = (uint32_t)a[i + y * w + x]; }
       }
       i += (int)(w * h); continue;
+    }
+    if (op >= 16) {                                 /* the 3D view (linden3d.c) */
+      int n3 = r3d_len(op);
+      if (n3 < 0 || i + n3 > argc) break;
+      r3d_cmd(op, a + i, fb, W, H); i += n3; continue;
     }
     if (op < 0 || op >= (int64_t)(sizeof len / sizeof *len)) break;
     if (i + len[op] > argc) break;
@@ -592,6 +616,7 @@ static int x_open(void) {
   const char *sc = getenv("LINDEN_SCALE");
   scale = sc ? atoi(sc) : 0;
   if (scale < 1) { scale = 960 / W; if (scale < 1) scale = 1; }
+  if (native) scale = 1;
   PW = W * scale; PH = H * scale;
   int s = DefaultScreen(dpy);
   win = XCreateSimpleWindow(dpy, RootWindow(dpy, s), 0, 0, (unsigned)PW, (unsigned)PH, 0, BlackPixel(dpy, s), BlackPixel(dpy, s));
@@ -606,9 +631,9 @@ static int x_open(void) {
   return img != NULL;
 }
 static void x_present(void) {
-  if (W * scale != PW || H * scale != PH) {    /* the program changed its size: the window follows */
+  if (W * scale != PW || H * scale != PH) {    /* the program changed its size: the window follows (a native frame: the window led) */
     PW = W * scale; PH = H * scale;
-    XResizeWindow(dpy, win, (unsigned)PW, (unsigned)PH);
+    if (!native) XResizeWindow(dpy, win, (unsigned)PW, (unsigned)PH);
     XDestroyImage(img);
     int s = DefaultScreen(dpy);
     img = XCreateImage(dpy, DefaultVisual(dpy, s), (unsigned)DefaultDepth(dpy, s), ZPixmap, 0, malloc((size_t)PW * PH * 4), (unsigned)PW, (unsigned)PH, 32, 0);
@@ -630,6 +655,9 @@ static void x_present(void) {
       case ButtonRelease: mouse_b &= ~(1 << (ev.xbutton.button - 1)); break;
       case ClientMessage: if ((Atom)ev.xclient.data.l[0] == wm_delete) held |= K_QUIT; break;
       case DestroyNotify: held |= K_QUIT; break;
+      case ConfigureNotify:                     /* resized: a native frame takes the window's new size next */
+        if (native && ev.xconfigure.width > 0 && ev.xconfigure.height > 0) { native_w = ev.xconfigure.width; native_h = ev.xconfigure.height; }
+        break;
     }
   }
 }
@@ -657,17 +685,18 @@ static int present(void) {
     snprintf(path, n, ppm_path, (int)nframes);
     write_ppm(path);
   }
-  const char *fps = getenv("LINDEN_FPS"); double rate = fps && atof(fps) > 0 ? atof(fps) : 60.0;
-  if (headless) { held = scripted_keys(nframes); if (wav_path) wav_frame(rate); else if (sound_used) nvoices = 0; }
+  const char *fps = getenv("LINDEN_FPS"); double rate = fps && *fps ? atof(fps) : 60.0;   /* (0: as fast as it goes) */
+  if (rate < 0) rate = 60.0;
+  if (headless) { held = scripted_keys(nframes); if (wav_path) wav_frame(rate > 0 ? rate : 60.0); else if (sound_used) nvoices = 0; }
 #ifndef LINDEN_NO_X11
   else {
     x_present();
     alsa_frame();
     static double next;
-    double period = 1000.0 / rate, t = now_ms();
+    double period = rate > 0 ? 1000.0 / rate : 0, t = now_ms();
     if (next == 0 || t > next + period) next = t;      /* (late: do not try to catch up) */
     next += period;
-    if (next > t) usleep((useconds_t)((next - t) * 1000));
+    if (period > 0 && next > t) usleep((useconds_t)((next - t) * 1000));
   }
 #endif
   if (frame_budget >= 0 && nframes + 1 >= frame_budget) held |= K_QUIT;
@@ -682,12 +711,20 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
   fn += 7;
   *outkind = 1;
   if (!strcmp(fn, "frame")) {
-    if (!t_start) t_start = now_ms();
+    double t0 = now_ms();
+    if (!t_start) t_start = t0;
+    if (stats < 0) { const char *e = getenv("LINDEN_STATS"); stats = e && *e && strcmp(e, "0"); }
+    if (t_frame0 > 0) t_lin = t0 - t_frame0;                 /* (the game's own time: since the last frame was shown) */
     if (!render(argc, args)) { *out = K_QUIT; return 1; }
+    double t1 = now_ms();
     *out = present();
+    if (stats) { char b[256]; r3d_stats(b, sizeof b); fprintf(stderr, "linden: frame %lld %dx%d  lin %.1f  draw %.1f ms | %s\n", (long long)nframes, W, H, t_lin, t1 - t0, b); }
+    t_frame0 = now_ms();
     nframes++;
     return 1;
   }
+  if (!strcmp(fn, "size")) { native_size(); *out = (int64_t)native_w + 65536 * (int64_t)native_h; return 1; }
+  if (r3d_call(fn, argc, args, out)) return 1;
   if (!strcmp(fn, "mouse")) { *out = (int64_t)mouse_x + 65536 * (int64_t)mouse_y + ((int64_t)mouse_b << 32); return 1; }
   if (!strcmp(fn, "sprite")) {
     /* kind, string, kind, string, ...: every sprite of the game in one call (a string reaches a call as one C

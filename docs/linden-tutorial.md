@@ -252,4 +252,9 @@ To publish your game with the repository's GitHub Pages site, add it to the
   in Lin.
 - `examples/linden/three.lin` renders a 3D scene per pixel; on a machine with a GPU,
   its shader runs there.
-- `examples/linden/linden.lin` lists every drawing command, sound and input.
+- `examples/linden/courtyard.lin` is a 3D game on Linden's 3D engine: meshes, a
+  sun with shadows, glowing orbs that light what is near them, and a light field
+  baked by a shader written in Lin. The engine's section of
+  `examples/linden/README.md` explains how it fits together.
+- `examples/linden/linden.lin` lists every drawing command, sound and input, and
+  `examples/linden/linden3d.lin` every 3D one.

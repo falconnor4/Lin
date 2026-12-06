@@ -33,6 +33,9 @@ file: start there for your first game.
 | `garden.lin` | The tutorial game: sprites, a PNG, sound, lives and a score |
 | `assets/` | Images the games load (`hive.png`); the browser build packs them in |
 | `three.lin` | The 3D example: a camera, a sky, a ground and Gaussian splats, its shader in Lin |
+| `linden3d.lin` | The 3D engine, Lin side (`l3.`): scene commands, mesh builders, the light-field bake |
+| `linden3d.c` | The 3D renderer: a threaded rasteriser, shadows, the light field, fog, bloom, tone mapping |
+| `courtyard.lin` | The 3D game: a sunlit courtyard lit by a baked light field, orbs to gather |
 
 ## Running
 
@@ -63,7 +66,11 @@ LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/
 | `LINDEN_FRAMES=n` | Quit after `n` frames |
 | `LINDEN_KEYS=m0,m1,...` | The keys of frame 0, 1, ...; the last one repeats |
 | `LINDEN_PPM=path` | Write the last frame (`%d` in the path writes every frame) |
-| `LINDEN_FPS=n` | The window's frame rate (default 60) |
+| `LINDEN_FPS=n` | The window's frame rate (default 60; `0`: uncapped) |
+| `LINDEN_RES=WxH` | The size a frame of size `0 0` takes: the window's starting size, or a headless run's (default 1280x720 in a window, 640x360 headless) |
+| `LINDEN_STATS=1` | Print what each frame cost, stage by stage |
+| `LINDEN_THREADS=n` | The 3D renderer's threads (default: the CPU's) |
+| `LINDEN_SHADOW=n` | The sun's shadow map, `n` x `n` texels (default 2048) |
 | `LINDEN_SCALE=n` | Window pixels per frame pixel |
 | `LINDEN_WAV=path` | Headless: write everything the game played as a WAV file |
 | `LINDEN_AUDIO=0` | In a window: play no sound (sound goes through ALSA, loaded when a game first plays one) |
@@ -188,6 +195,69 @@ other C functions between frames:
   (if (down keys key_quit) io_done (io_print (score s) (io_next (update s keys))))))))
 (run turn start)
 ```
+
+## The 3D engine
+
+`linden3d.lin` and `linden3d.c` make Linden a 3D engine in the manner of the early
+2000s: meshes with materials and textures, a sun with soft shadows, point lights,
+sky, fog, bloom and a filmic tone curve, at whatever size the window is. Its
+indirect light is a **light field**: a grid of probes over the level, each holding
+the light arriving there from every direction as spherical harmonics, baked once
+and read by every pixel, static or moving. Hedgehog-style lighting, in short: the
+bounce of a red wall reaches the sand in front of it, and a character walking past
+picks it up too.
+
+A game describes its world once and then, each frame, only what is where:
+
+```scheme
+(load "std/std.lin")
+(load "linden.lin")
+(load "linden3d.lin")
+
+(define ground (\_ (l3.box (array 0 0.0) 0.0 -0.5 0.0 10.0 0.5 10.0)))
+(define LF (l3.bake (l3.add_tris (array 0 0.0) (ground 0) 0.7 0.7 0.7 0.0 0.0 0.0)
+                    (l3.params ...grid, sun, sky...) 2))
+
+(define setup (\k
+  (l3.material 0 0.7 0.7 0.7 -1 0.0 0.0 0.0 0.1 16.0 1.0 (\_
+  (l3.mesh 0 0 (ground 0) (\_
+  (l3.lightfield LF k)))))))
+
+(define draw (\s (linden.frame 0 0
+  (l3.camera 0.0 2.0 -6.0 0.0 -0.2 60.0
+  (l3.sun 0.4 0.8 -0.3 2.6 2.4 2.1
+  (l3.draw 0 -1 0.0 0.0 0.0 0.0 0.0 0.0 1.0
+  (l3.render 0 0 0 0 nil))))))))
+
+(l3.game setup draw (\s (\keys s)) 0)
+```
+
+A frame of size `0 0` is the window's own size: there is no internal resolution,
+and resizing the window resizes the render. Commands after `l3.render` draw over
+it, so a HUD is ordinary 2D drawing. `examples/linden/courtyard.lin` is a whole
+game; `linden3d.lin`'s header lists every command.
+
+**The renderer** (`linden3d.c`) runs on the CPU's threads, in bands of rows. Each
+render transforms and culls the meshes drawn, clips them at the near plane,
+rasterises a G-buffer (depth, normal, uv, material), and renders the sun's shadow
+map. Each pixel is then shaded by the light field's irradiance for its normal,
+the sun through a 3x3 PCF of the shadow map, the point lights and a Blinn-Phong
+highlight, and fogged toward the sun. Bloom and the tone curve follow, then sRGB.
+At 640x360 the courtyard renders in about 10 ms a frame.
+
+**The bake is a shader written in Lin** (`l3.bake`). It works per probe and ray:
+it finds the nearest triangle, then the sun's light on it (with a shadow ray), its
+colour and the field so far. Each probe-and-ray is independent, so the function
+compiler runs the loop as one kernel on the GPU, or across the threads. A second
+loop projects each probe's rays onto nine SH coefficients a channel, and a
+probe whose rays mostly meet backfaces (one inside a wall) is marked and not
+used. Two bounces are a recursion, so the bounce is compiled once. Write it as
+`linden3d.lin`'s header says (WRITING IT SO IT COMPILES): the bake as a top-level
+value, and geometry built by loops.
+
+Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
+a compiled kernel), dynamic objects as meshes and the static world as Gaussian
+splats, and the engine moving into Lin's standard library.
 
 ## 3D, and the GPU
 

@@ -37,11 +37,12 @@ all: lin plugins
 # Linden, the game engine (examples/linden): its plugin, loaded by path from the repository root.
 # With the X11 headers it opens a window; without them it builds headless (PPM frames, scripted keys).
 linden: lin examples/linden/linden.so
-examples/linden/linden.so: examples/linden/linden.c src/lin.h
+LINDEN_SRC = examples/linden/linden.c examples/linden/linden3d.c
+examples/linden/linden.so: $(LINDEN_SRC) examples/linden/linden3d.h src/lin.h
 	@if printf '#include <X11/Xlib.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lX11 2>/dev/null; then \
-	  $(CC) -O2 -Wall -Wextra -std=c99 -fPIC -shared -I src -o $@ $< -lm -lX11; \
+	  $(CC) -O3 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -o $@ $(LINDEN_SRC) -lm -lpthread -lX11; \
 	else echo "linden: no X11 headers, building headless"; \
-	  $(CC) -O2 -Wall -Wextra -std=c99 -fPIC -shared -I src -DLINDEN_NO_X11 -o $@ $< -lm; fi
+	  $(CC) -O3 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -DLINDEN_NO_X11 -o $@ $(LINDEN_SRC) -lm -lpthread; fi
 
 # Build ./lin from the WORKING TREE and run the full suite against it.
 # This is the trusted dev path: unlike `nix flake check`/`nix run .#test`
