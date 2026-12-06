@@ -48,8 +48,15 @@
    done (its interactions) and holds (its nodes) -- which any value it offers was built from -- less what declined
    walks have already spent.  A walk that would overspend stops and declines; the value goes to the rule, as any
    declined one does.  All the wasted walking together then stays within the net's own work: linear, whatever the
-   values' sizes, with no size past which a value is refused.  A walk that copies costs what the copy costs. */
+   values' sizes, with no size past which a value is refused.  A walk that copies costs what the copy costs.
+   WHAT THE NET HAS DONE COUNTS THE COPIES' NODES.  A whole copy is one interaction however large the value, so a
+   net whose work is mostly copying numbers did far more than its interactions say -- and the credit, counted in
+   interactions alone, ran dry: each walk then spent what was left and declined, every number went to the rule a
+   node at a time, and the walks those nodes were offered spent the credit again.  Measured, a loop that forces its
+   accumulator each call: 667 interactions a call with the credit empty for good, 102 counting the nodes the copies
+   build (which is also what the walks wasted come to, 140 nodes a call -- the credit's own bound, met). */
 static int64_t walk_spent;   /* nodes walked by walks that declined */
+static int64_t copy_built;   /* nodes the copies built: the work a whole copy does in one interaction */
 
 static int *seen, *copy_of, seen_cap;   /* node -> stamp of the walk that reached it; node -> its copy */
 static unsigned stamp;
@@ -92,7 +99,7 @@ static int value_nodes(Net *n, int lam, int dup) {
   grow(n->nn);
   if (++stamp == 0) { memset(seen, 0, (size_t)seen_cap * sizeof *seen); stamp = 1; }
   int cnt = 0;
-  int64_t credit = n->steps + n->nn - walk_spent;
+  int64_t credit = n->steps + n->nn + copy_built - walk_spent;
   if (!ncap) { ncap = 1; nodes = malloc(sizeof *nodes); }
   nodes[cnt++] = lam; seen[lam] = (int)stamp;
   for (int i = 0; i < cnt; i++) {
@@ -180,6 +187,7 @@ static int copy_reduce(Net *n, Port *rx, int nred, int64_t limit, int *changed) 
     net_retire_pair(n, lam, dup);
     for (int k = 1; k < cnt; k++) net_retire_pair(n, vs[k], vs[k]);   /* (vs[0] is the lambda) */
     free(vs);
+    copy_built += 2 * (int64_t)cnt;
     copied++; done++; (*changed)++; n->steps++;
   }
   return done;

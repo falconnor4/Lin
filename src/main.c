@@ -921,6 +921,164 @@ static void process_datatype(Term *t) {
   }
 }
 
+/* ---------------- NEEDED ARGUMENTS, FORCED ON ENTRY ----------------
+   Needed order reduces an argument only when something observes it, and a recursion that carries a number it
+   only looks at once it ends -- an accumulator -- leaves every call's step pending until then: the net holds one
+   unevaluated `(add acc ...)` per call, each with the numbers it reads, and grows with the calls (measured, a
+   counting loop with the compiler off: 1.4M nodes after 1000 calls, 3.1M after 2000, where the same loop comparing
+   its accumulator each call stays at 3.5k).  But when every way the body can reach its value needs that argument,
+   evaluating it as the call begins changes no result -- the work is needed either way, so it is done once, just
+   earlier -- and each call's step then folds against the previous call's number instead of piling up.
+
+   STRICT, precisely: S(e), the parameters the weak head normal form of e certainly needs.  A parameter itself; an
+   operator of the arithmetic (an `_op` closure, num.lin) applied to all its operands: every operand; an `if`: its
+   test, and what BOTH branches need; a `match`: its scrutinee, and what EVERY branch needs (less the fields it
+   binds); a `let` (or a lambda applied on the spot): its body, and its value when the body needs the name; the
+   definition calling itself with all its arguments: the arguments in the positions found strict, which is a
+   greatest fixpoint (every position at first, dropped until none drops); any other application: its head.  A
+   lambda needs nothing.  A NUMBER, precisely: a parameter given directly to an operator's `num` parameter (a
+   parameter has one type in its body, and the type checker holds the program to it).
+   A parameter the body needs WITHOUT its recursive call (the counter of `(if (eq n 0) ..)`) is forced by every
+   call already, and never piles up; only one needed through the recursion alone is the case, and only those are
+   forced, by `((if (eq p 0) I I) body)`: the `if` takes the call's place, its test reads p, and
+   either branch hands the body on -- nothing of the body is copied.  Not in the file that defines `eq` itself (the
+   operators' pure meanings recurse through it). */
+typedef unsigned long long StMask;                  /* one bit per name below: a parameter, or a binder inside */
+#define ST_BITS ((int)(sizeof(StMask) * 8))
+static const char *st_nm[sizeof(StMask) * 8]; static int st_n, st_k; static const char *st_self; static StMask st_cur;
+static int st_ix(const char *v) { for (int i = st_n - 1; i >= 0; i--) if (!strcmp(st_nm[i], v)) return i; return -1; }   /* (the innermost binder) */
+/* an operator of the arithmetic: a typed definition whose body is an `_op` closure; its arity in *k */
+static Def *st_op(const char *name, int *k) {
+  Def *d = def_find(name);
+  for (int i = 0; d && d->term && d->term->type == TVAR && i < ndefs; i++) d = def_find(d->term->name);   /* (an alias: `(export num)` makes `eq` name `num.eq`) */
+  if (!d || !d->typed || !d->term) return NULL;
+  Term *b = d->term; int a = 0;
+  while (b && b->type == TLAM) { b = b->l; a++; }
+  if (!b || b->type != TAPP || !b->l || b->l->type != TLAM || strcmp(b->l->name, "_op")) return NULL;
+  *k = a; return d;
+}
+static int st_num_param(const Def *d, int i) {   /* is the operator's parameter i a `num`? */
+  Type *t = d->sch.t;
+  for (int j = 0; t; j++) {
+    while (t && t->kind == TLINK) t = t->a;
+    if (!t || t->kind != TARROW) return 0;
+    if (j == i) { Type *a = t->a; while (a && a->kind == TLINK) a = a->a; return a && a->kind == TNOM && a->name && !strcmp(a->name, "num"); }
+    t = t->b;
+  }
+  return 0;
+}
+static StMask st_needs(Term *e);
+/* what `body` needs with `x` bound around it (x's own bit in *xn, removed from the result); with no bit left for
+   x, x is not tracked: a parameter of its name is shadowed, so its bit is dropped and x counts as not needed */
+static StMask st_under(const char *x, Term *body, int *xn) {
+  int j = st_ix(x);
+  if (st_n == ST_BITS) { *xn = 0; StMask m = st_needs(body); return j >= 0 ? m & ~(1ull << j) : m; }
+  st_nm[st_n++] = x; StMask m = st_needs(body); st_n--;
+  *xn = (int)(m >> st_n & 1);
+  return m & ~(1ull << st_n);
+}
+static StMask st_fields(Term *b, int k) {   /* \f1..fk. body: what body needs, less the fields */
+  if (!k) return st_needs(b);
+  if (!b || b->type != TLAM) return 0;
+  int j = st_ix(b->name);
+  if (st_n == ST_BITS) { StMask m = st_fields(b->l, k - 1); return j >= 0 ? m & ~(1ull << j) : m; }
+  st_nm[st_n++] = b->name; StMask m = st_fields(b->l, k - 1); st_n--;
+  return m & ~(1ull << st_n);
+}
+/* a declared constructor's branch, `((\_m (\f1..fk. body)) cid)`, k its fields; any other (a match the program
+   encodes itself, its fields unknown): nothing */
+static StMask st_branch(Term *b) {
+  if (!b || b->type != TAPP || !b->l || b->l->type != TLAM || strcmp(b->l->name, "_m") || !b->r || b->r->type != TNUM) return 0;
+  const LinCtor *ci = lin_ctor_info(strtoll(b->r->name, NULL, 10));
+  return ci ? st_fields(b->l->l, ci->k) : 0;
+}
+static StMask st_needs(Term *e) {
+  if (!e) return 0;
+  switch (e->type) {
+  case TVAR: { int i = st_ix(e->name); return i >= 0 ? 1ull << i : 0; }
+  case TLAM: case TNUM: case TFLOAT: return 0;
+  case TLET: {                                       /* (let ((x v)) b): b, and v when b needs x */
+    int xn; StMask m = st_under(e->name, e->r, &xn);
+    if (xn) { int vn; m |= st_under(e->name, e->l, &vn); }   /* (v sees x too: a recursive let) */
+    return m;
+  }
+  case TAPP: break;
+  default: return 0;
+  }
+  if (e->name && !strcmp(e->name, "if") && e->l && e->l->type == TAPP)   /* ((c a) b) */
+    return st_needs(e->l->l) | (st_needs(e->l->r) & st_needs(e->r));
+  if (e->name && !strncmp(e->name, "match:", 6)) {   /* its scrutinee, and what every branch needs */
+    StMask all = ~0ull; Term *t = e;
+    while (t && t->type == TAPP && t->name && !strncmp(t->name, "match:", 6)) { all &= st_branch(t->r); t = t->l; }
+    return st_needs(t) | all;
+  }
+  if (e->l && e->l->type == TLAM) {                  /* ((\x b) v): a let */
+    int xn; StMask m = st_under(e->l->name, e->l->l, &xn);
+    return xn ? m | st_needs(e->r) : m;
+  }
+  int na = 0; Term *h = e;
+  while (h && h->type == TAPP) { na++; h = h->l; }
+  Term *args[na]; h = e;
+  for (int j = na - 1; j >= 0; j--) { args[j] = h->r; h = h->l; }   /* (args[0] the first) */
+  if (h && h->type == TVAR && st_ix(h->name) < 0) {
+    if (st_self && !strcmp(h->name, st_self)) {      /* the definition calling itself */
+      StMask m = 0;
+      if (na >= st_k) for (int j = 0; j < st_k; j++) if (st_cur >> j & 1) m |= st_needs(args[j]);
+      return m;
+    }
+    int k;
+    if (st_op(h->name, &k) && na == k) {             /* an operator, saturated */
+      StMask m = 0; for (int j = 0; j < na; j++) m |= st_needs(args[j]); return m;
+    }
+  }
+  return st_needs(h);
+}
+/* parameters given directly to an operator's `num` parameter, anywhere in e */
+static StMask st_nums(Term *e) {
+  if (!e) return 0;
+  StMask m = 0;
+  if (e->type == TAPP) {
+    int na = 0; Term *h = e;
+    while (h && h->type == TAPP) { na++; h = h->l; }
+    int k; Def *d;
+    if (h && h->type == TVAR && st_ix(h->name) < 0 && (d = st_op(h->name, &k)) && na == k) {
+      Term *t = e;
+      for (int j = na - 1; j >= 0; j--, t = t->l) { Term *a = t->r; int i = a->type == TVAR ? st_ix(a->name) : -1; if (i >= 0 && i < st_k && st_num_param(d, j)) m |= 1ull << i; }
+    }
+  }
+  if (e->type == TLAM || e->type == TLET) {           /* (below a binder of a parameter's name, the name is the binder's) */
+    int j = st_ix(e->name);
+    StMask in = st_nums(e->l) | (e->type == TLET ? st_nums(e->r) : 0);
+    return m | (j >= 0 ? in & ~(1ull << j) : in);
+  }
+  return m | st_nums(e->l) | st_nums(e->r);
+}
+static Term *strict_entry(const char *self, Term *def) {
+  int k; Def *eq = st_op("eq", &k);
+  if (!eq || k != 2 || !st_num_param(eq, 0) || !eq->file || (lin_parse_file && !strcmp(eq->file, lin_parse_file))) return def;
+  int np = 0; Term *b = def;
+  while (b && b->type == TLAM) { np++; b = b->l; }
+  if (!np || np > ST_BITS) return def;               /* (more parameters than bits: left lazy) */
+  b = def;
+  for (int i = 0; i < np; i++) { for (int j = 0; j < i; j++) if (!strcmp(b->name, st_nm[j])) return def;   /* (a repeated binder: left lazy) */
+                                  st_nm[i] = b->name; b = b->l; }
+  st_n = st_k = np; st_self = self;
+  StMask cur = np == ST_BITS ? ~0ull : (1ull << np) - 1, nx;
+  for (;;) { st_cur = cur; nx = st_needs(b) & cur; if (nx == cur) break; cur = nx; }
+  st_cur = 0; StMask own = st_needs(b);             /* (what a call needs without its recursive call: forced by the call itself) */
+  StMask force = cur & ~own & st_nums(b);
+  st_n = st_k = 0; st_self = NULL;
+  if (!force) return def;
+  Term **at = &def; for (int i = 0; i < np; i++) at = &(*at)->l;
+  Term *p = def;
+  for (int i = 0; i < np; i++, p = p->l) if (force >> i & 1) {
+    Term *test = term_new(TAPP, "", term_new(TAPP, "", term_new(TVAR, eq->name, NULL, NULL), term_new(TVAR, p->name, NULL, NULL)), term_new(TNUM, "0", NULL, NULL));
+    Term *id1 = term_new(TLAM, " u", term_new(TVAR, " u", NULL, NULL), NULL), *id2 = term_new(TLAM, " u", term_new(TVAR, " u", NULL, NULL), NULL);
+    *at = term_new(TAPP, "", term_new(TAPP, "if", term_new(TAPP, "", test, id1), id2), *at);
+  }
+  return def;
+}
+
 static void process_def(Term *t) {
   if (ndefs >= defcap) defs = realloc(defs, (size_t)(defcap = defcap ? defcap * 2 : 128) * sizeof(Def));
   Scheme sch; sch.nq = 0; sch.t = NULL;   /* TDEF's scheme is inferred on first reference; TDEFX's IS the annotation */
@@ -951,7 +1109,7 @@ static void process_def(Term *t) {
   /* A self-referential body becomes the standard fixpoint `Y (\name. body)`.  The binder carries
      `t->name` and NOT the namespace-qualified `d->name`: qualify_free runs before this def exists,
      so the body's self-references are still spelled the unqualified way. */
-  if (rec) { d->raw = t->l; d->term = term_fix(t->name, t->l); }   /* the fix consumes nothing: the unfixed body stays for the deferred check */
+  if (rec) { d->raw = t->l; d->term = term_fix(t->name, strict_entry(t->name, t->l)); }   /* the fix consumes nothing: the unfixed body stays for the deferred check */
   else d->term = t->l;
   t->l = NULL;
   d->expanded = NULL; d->expanded_sh = NULL; d->compiled = NULL; d->comp_tried = 0; d->typing = 0;

@@ -135,10 +135,43 @@ kinds:
 Measured with the compiler off, against the combinator alone, on a counting loop:
 the net stays at about 2,500 nodes however many calls are made (the combinator's
 grows to 3.4 million after 12,800 calls), and 12,800 calls take 2.1 s instead of
-98 s, with the time growing in proportion to the calls. The steps are the combinator's: the fan does the same copying, lazily. A
-loop whose accumulator is never forced keeps every call's world alive, because
-the unevaluated sums are still needed; that is the cost of laziness, not of the
-rewrite. `LIN_Y_OFF=1` turns the rewrite off.
+98 s, with the time growing in proportion to the calls. The steps are the combinator's: the fan does the same copying, lazily.
+`LIN_Y_OFF=1` turns the rewrite off.
+
+### Numbers a recursion needs on every path
+
+A lazy accumulator is a pending sum per call: `(go (sub i 1) (add acc 1))` hands
+the next call `add acc 1` unevaluated, and the loop's last call reads a chain as
+long as the loop. On the net that chain is every call's world kept alive.
+Measured with the compiler off, a counting loop held 1.4 million nodes after
+1,000 calls and 3.1 million after 2,000.
+
+So before a recursive definition becomes its fixpoint, `src/main.c` asks which
+parameters every path through the body needs. A path needs a parameter it tests,
+gives to an operator, or passes to the recursive call in a position the call
+needs. That is a greatest fixpoint, solved over the parameters: an `if` needs
+its test and what both branches need, and a `match` needs its scrutinee and what
+every branch needs. A parameter that is only needed through the recursion, and is
+given directly to an operator on a number, is forced as each call begins. The
+body becomes `(if (eq x 0) id id) body`, which is the body whatever `x` is, but
+needs `x` to decide. A parameter some path does not need stays lazy, so a program
+that passes a value that never finishes, and never reads it, still ends
+(`test/net_strict.sh`). Forcing is safe because the parameter would be forced
+anyway; it only moves when.
+
+The same counting loop now stays at about 2,400 nodes after 1,000 calls and after
+2,000. An accumulator that never reaches an operator (passed through and
+returned) is not forced: its type is not known to be a number.
+
+The printer leaves the force out: under a binder the test cannot decide, and
+`(((eq x 0) id) id) body` is printed as `body`, which it is for either answer.
+
+The `copy` driver copies a value whole when that is cheaper than the core's
+fan-by-fan copy, within a budget of walking it may spend on values it then
+declines. The budget grows with the work the net has done, and that work counts
+the nodes the copies built, so a loop that copies its forced number each call
+does not run its budget dry. Without that, the forced loop above took eight
+times the steps.
 
 ### Memory in compiled code
 

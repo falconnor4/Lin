@@ -328,7 +328,11 @@ static void chs_compact(const Net *n) {
   Choice *to = malloc((size_t)(cchs > 0 ? cchs : 1) * sizeof *to); int nto = 0;
   for (int a = 0; a < chain_cap; a++) if (app_chain[a] >= 0) { chain_prune(n, &app_chain[a]); app_chain[a] = chs_copy(to, &nto, app_chain[a]); }
   free(chs); chs = to; nchs = nto;
+  /* ...and it walks every node slot, so it waits for as many new choices as slots it walks: a net that has grown
+     while few choices stay live otherwise compacts every 256 splits at the net's full size (measured: `fib 15` on
+     the net spent 14% of its instructions in this loop, `fib 12` under 1%). */
   chs_live_at = nto * 2 > 256 ? nto * 2 : 256;
+  if (chs_live_at < nto + chain_cap / 4) chs_live_at = nto + chain_cap / 4;
 }
 static int chain_push(int parent, int fan, int port) {
   if (nchs >= cchs) chs = realloc(chs, (size_t)(cchs = cchs ? cchs * 2 : 256) * sizeof *chs);
@@ -642,6 +646,7 @@ static void op_split(Net *n, int lam, int app, int f) {
    Such a redex is LEFT, re-queued: when the application binds the variable, demand reaches it again with a
    value.  "Open" = the operand's producers, followed through applications and fans, reach a binder. */
 static unsigned *op_seen; static int op_seen_cap; static unsigned op_stamp;
+static int list_open(Net *n, Port argp);
 static int producer_open(Net *n, Port p) {
   for (;;) {
     if (!IN_NET(n, p.node) || n->dead[p.node]) return 0;
@@ -652,11 +657,26 @@ static int producer_open(Net *n, Port p) {
     if (t == LAM) return p.port == 1;                      /* a value (port 0), or a variable (port 1) */
     if (t == DUP) { p = wire_at(n, p.node, 0); continue; } /* a copy: of what the fan's principal carries */
     if (t == APP && p.port == 1) {
-      if (producer_open(n, wire_at(n, p.node, 0))) return 1;
+      /* another operator's call, left waiting itself: open when ITS operands are (`(mul (mul a 2) 1)`) */
+      Port f = wire_at(n, p.node, 0);
+      if (IN_NET(n, f.node) && !n->dead[f.node] && n->tag[f.node] == LAM && f.port == 0 && lin_pat_op_head(n, f, NULL))
+        return list_open(n, wire_at(n, p.node, 2));
+      if (producer_open(n, f)) return 1;
       p = wire_at(n, p.node, 2); continue;
     }
     return 0;
   }
+}
+static int list_open(Net *n, Port argp) {             /* a slot of the operand list is open (under the caller's stamp) */
+  int slots = net_spine_slots(n, argp);
+  Port cur = net_dhop(n, argp);
+  for (int k = 0; k < slots; k++) {
+    Port head, next;
+    if (!net_read_cell(n, cur, &head, &next)) break;
+    if (producer_open(n, head)) return 1;                  /* (net_read_cell gives the slot's PRODUCER) */
+    cur = next;
+  }
+  return 0;
 }
 /* the steps count each deferred redex was last left at: deferring again needs the net to have moved */
 static int64_t *op_defer_at; static int op_defer_cap;
@@ -677,23 +697,23 @@ static int operands_open(Net *n, Port argp) {
     memset(op_seen, 0, (size_t)op_seen_cap * sizeof *op_seen);
   }
   op_stamp++;
-  int slots = net_spine_slots(n, argp);
-  Port cur = net_dhop(n, argp);
-  for (int k = 0; k < slots; k++) {
-    Port head, next;
-    if (!net_read_cell(n, cur, &head, &next)) break;
-    if (producer_open(n, head)) return 1;                  /* (net_read_cell gives the slot's PRODUCER) */
-    cur = next;
-  }
-  return 0;
+  return list_open(n, argp);
 }
 
 /* reduce: fold each claimed redex.  The ABI hands a slice of PAIRS: `nred` counts pairs,
    `redexes` holds 2*nred ports.  Every claimed pair is consumed one way or another: forced
    and folded, or handed back to the core's β, which is always correct (just slower) -- a
    claimed-but-unhandled pair would be dropped from the wave and stranded. */
+/* THE CALLS FOUND OPEN WHILE PRINTING.  Under the printer a call whose operand is the printed function's variable stays
+   open (see arith_reduce), and it is offered again every time anything forces it -- each operand of an accumulator,
+   each read the printer makes -- and forcing its operands again forces the calls they are, so the work grew by a
+   factor at every level of nesting (an accumulator of depth 6 printed in 6 s, depth 8 never).  A call found open is
+   marked, and offered again it is held at once, its operands re-checked by structure only.  The marks are
+   cleared when the print ends; a slot reused by another call meanwhile is re-checked all the same. */
+static unsigned char *op_held; static int op_held_cap, op_held_any;
 static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *changed) {
   int done = 0;
+  if (!lin_readback_depth && op_held_any) { memset(op_held, 0, (size_t)op_held_cap); op_held_any = 0; }
   for (int i = 0; i < nred; i++) {
     if (limit > 0 && (int64_t)n->steps >= limit) break;
     Port pa = redexes[2 * i], pb = redexes[2 * i + 1];
@@ -713,6 +733,10 @@ static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *cha
        each slot, and never the slots' own structure) leaves a net that does not move under the walk.
        Not while a def is being precompiled: its operands are FREE variables, and forcing those is
        what walks a knot that never becomes a value. */
+    if (!ffi && lin_readback_depth && app < op_held_cap && op_held[app] && operands_open(n, wire_at(n, app, 2))) {
+      net_link(n, (Port){lam, 0}, (Port){app, 0}, 1);   /* held, as found before */
+      continue;
+    }
     if (!ffi && lin_precompile_depth == 0 && lin_pat_op_head(n, (Port){lam, 0}, NULL)) {
       Port list = wire_at(n, app, 2);
       if (IN_NET(n, list.node)) force_spine(n, list);
@@ -731,7 +755,10 @@ static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *cha
        re-enqueued into this reduction; the shipped net carries the closure. */
     if (ev == EV_NOTFFI) { ffi = 0; ev = EV_NO; }    /* a cell, not a call: reduced like any redex, build or not */
     else if (ev != EV_READY && (lin_precompile_depth > 0 || lin_build_depth > 0)) continue;
-    if (ev == EV_WAIT) {
+    /* (while printing, an operand open on the printed function's variable stays open however hard it is forced -- and
+       forcing it again forces the call it is, twice per level of nesting: an accumulator of depth 5 never printed) */
+    int open_print = ev == EV_WAIT && !ffi && lin_readback_depth && operands_open(n, wire_at(n, app, 2));
+    if (ev == EV_WAIT && !open_print) {
       /* The operands are not concrete yet.  Under needed order that is the normal state -- nothing
          had a reason to reduce them -- so ask for them and try again. */
       Port argp = ffi ? (Port){-1, 0} : wire_at(n, app, 2);
@@ -748,8 +775,19 @@ static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *cha
     }
     /* re-queued, not stranded (see operands_open) -- while the net is still moving.  A wave that
        moved nothing else will move nothing the next time either: then the variable is not getting bound
-       (a function returned as the answer, say), and beta is all that is left. */
-    if (ev == EV_WAIT && !ffi && operands_open(n, wire_at(n, app, 2)) && op_defer(n, app)) {
+       (a function returned as the answer, say), and beta is all that is left -- except while the answer is
+       being PRINTED (lin_readback_depth): the variable is then the printed function's own, beta's body is a
+       recursion stuck on it whose normal form is infinite, and the printer writes the call as it is instead.
+       Measured: `(\a ((\x (if (eq 0 0) x x)) (mul a 2)))` -- the call reached through the copy of `x` --
+       and every accumulator recursion applied to a number never printed. */
+    if (open_print) {
+      if (op_held_cap < n->nn) {
+        int c = n->nn * 2 + 64;
+        op_held = realloc(op_held, (size_t)c); memset(op_held + op_held_cap, 0, (size_t)(c - op_held_cap)); op_held_cap = c;
+      }
+      op_held[app] = 1; op_held_any = 1;
+    }
+    if (open_print || (ev == EV_WAIT && !ffi && operands_open(n, wire_at(n, app, 2)) && op_defer(n, app))) {
       net_link(n, (Port){lam, 0}, (Port){app, 0}, 1);
       continue;
     }

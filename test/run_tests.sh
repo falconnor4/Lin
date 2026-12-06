@@ -306,7 +306,7 @@ rm -f "$FM_LOG"
 # ----------------------------------------------------------------------------
 PF_LOG=$(mktemp)
 if bash test/print_functions.sh "$LIN_BIN" >"$PF_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 26)); echo "PASS test/print_functions.sh ($(tail -1 "$PF_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 46)); echo "PASS test/print_functions.sh ($(tail -1 "$PF_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/print_functions.sh"; cat "$PF_LOG"
 fi
@@ -322,6 +322,16 @@ else
   fail=$((fail+1)); echo "FAIL test/y_refs.sh"; cat "$YR_LOG"
 fi
 rm -f "$YR_LOG"
+# ----------------------------------------------------------------------------
+# Tier 2.82: a number a recursion needs on every path is forced on entry, nothing else (test/net_strict.sh).
+# ----------------------------------------------------------------------------
+NS_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/net_strict.sh >"$NS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 11)); echo "PASS test/net_strict.sh ($(tail -1 "$NS_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/net_strict.sh"; cat "$NS_LOG"
+fi
+rm -f "$NS_LOG"
 
 # ----------------------------------------------------------------------------
 # Tier 2.85: a datatype's constructor type describes EVERY field.
