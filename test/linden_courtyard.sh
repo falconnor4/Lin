@@ -30,17 +30,17 @@ printf '%s\n' "$out" | grep -q 'linden: frame 5 320x180 .*raster.*shade.*tris' |
 read -r r g b <<< "$(ppm_px "$TMP/c.ppm" 160 4)"
 [ "$b" -gt "$r" ] || fail "the sky at the top of the frame is not blue: $r $g $b"
 
-# 2. the bounce alone: the sun's direct light off, looking along the courtyard from the south, the red wall on the
-#    left (x -10), the blue on the right (x 10)
+# 2. the bounce alone: the sun's direct light off, and the orbs (whose lights are not baked) already gathered;
+#    looking along the courtyard from the south, the red wall on the left (x -10), the blue on the right (x 10)
 sed -e 's/(l3.sun SUN_X SUN_Y SUN_Z SUN_R SUN_G SUN_B/(l3.sun SUN_X SUN_Y SUN_Z 0.0 0.0 0.0/' \
     -e 's/(l3.fog 0.006 0.7 0.8 0.92/(l3.fog 0.0 0.7 0.8 0.92/' \
-    -e 's/(hero 0.0 -7.0 0.0 0 0))$/(hero 0.0 -3.0 0.0 0 0))/' examples/linden/courtyard.lin > examples/linden/.courtyard_test.lin
+    -e 's/(hero 0.0 -7.0 0.0 0 0))$/(hero 0.0 -7.0 0.0 0 31))/' examples/linden/courtyard.lin > examples/linden/.courtyard_test.lin
 trap 'rm -rf "$TMP" examples/linden/.courtyard_test.lin' EXIT
 LINDEN_HEADLESS=1 LINDEN_RES=320x180 LINDEN_FRAMES=1 LINDEN_PPM="$TMP/b.ppm" \
    timeout 300 "$LIN_BIN" examples/linden/.courtyard_test.lin >/dev/null 2>&1
 [ -f "$TMP/b.ppm" ] || fail "the bounce-only frame was not written"
-read -r lr lg lb <<< "$(ppm_px "$TMP/b.ppm" 40 150)"
-read -r rr rg rb <<< "$(ppm_px "$TMP/b.ppm" 280 150)"
+read -r lr lg lb <<< "$(ppm_px "$TMP/b.ppm" 30 105)"
+read -r rr rg rb <<< "$(ppm_px "$TMP/b.ppm" 290 105)"
 # (left: sand by the red wall; right: sand by the blue one -- each pixel's red share against its blue)
 [ $((lr * rb)) -gt $((lb * rr)) ] || fail "the sand by the red wall is not redder than by the blue: left $lr $lg $lb, right $rr $rg $rb"
 echo "linden_courtyard: OK (the game baked, uploaded and rendered 6 frames at 320x180; with the sun's direct light off the sand reads $lr/$lb red/blue by the red wall, $rr/$rb by the blue -- the walls' colour, carried by the light field)"
