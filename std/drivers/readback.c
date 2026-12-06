@@ -955,6 +955,47 @@ static void ob_printf(const char *f, ...) {
   int k = vsnprintf(tmp, sizeof tmp, f, ap); va_end(ap);
   if (k > 0) ob_puts(tmp);
 }
+/* A FORCE ON ENTRY IS NOT PART OF THE VALUE.  A recursion that needs a number on every path forces it as each call
+   begins (src/main.c, NEEDED ARGUMENTS, FORCED ON ENTRY): its body becomes `(if (eq x 0) (\u u) (\u u)) body`.
+   Under a binder that number is a variable, the test cannot decide, and the print showed the force, once per call
+   it unfolded.  For either answer of the test the application IS the body, so the body is what is printed: the
+   text just written from `at` is checked for exactly `((((eq X 0) (\v v)) (\v v)) Y)`, and becomes `Y`. */
+static size_t ob_group(size_t i) {                 /* the end of the balanced text starting at i, or 0 */
+  if (i >= ob_len) return 0;
+  if (ob_buf[i] != '(') {                          /* an atom: up to a space or a close */
+    while (i < ob_len && ob_buf[i] != ' ' && ob_buf[i] != ')' && ob_buf[i] != '(') i++;
+    return i;
+  }
+  int d = 0;
+  for (; i < ob_len; i++) {
+    if (ob_buf[i] == '(') d++;
+    else if (ob_buf[i] == ')' && --d == 0) return i + 1;
+  }
+  return 0;
+}
+static int ob_lit(size_t *i, const char *s) {
+  size_t k = strlen(s);
+  if (*i + k > ob_len || memcmp(ob_buf + *i, s, k)) return 0;
+  *i += k; return 1;
+}
+static int ob_ident(size_t *i, size_t *b, size_t *n) {  /* a binder's name, its text at *b of length *n */
+  *b = *i;
+  while (*i < ob_len && ((ob_buf[*i] >= 'a' && ob_buf[*i] <= 'z') || (ob_buf[*i] >= '0' && ob_buf[*i] <= '9'))) (*i)++;
+  *n = *i - *b; return *n > 0;
+}
+static int ob_id_fn(size_t *i) {                        /* `(\v v)` */
+  size_t b, n, b2, n2;
+  return ob_lit(i, "(\\") && ob_ident(i, &b, &n) && ob_lit(i, " ") && ob_ident(i, &b2, &n2) && n == n2 &&
+         !memcmp(ob_buf + b, ob_buf + b2, n) && ob_lit(i, ")");
+}
+static void elide_force(size_t at) {
+  size_t i = at, x, y, ye;
+  if (!ob_lit(&i, "((((eq ")) return;
+  x = i; if (!(i = ob_group(x)) || i == x) return;
+  if (!ob_lit(&i, " 0) ") || !ob_id_fn(&i) || !ob_lit(&i, ") ") || !ob_id_fn(&i) || !ob_lit(&i, ") ")) return;
+  y = i; if (!(ye = ob_group(y)) || ye + 1 != ob_len || ob_buf[ye] != ')') return;
+  memmove(ob_buf + at, ob_buf + y, ye - y); ob_len = at + (ye - y);
+}
 /* render a decoded value into the output buffer; 1 when it rendered */
 static int ob_val(Val v) {
   if (v.kind == 1) ob_printf("%" PRId64 "", v.iv);
@@ -1137,9 +1178,10 @@ static void print_spine(Port p, Port app, int kind, int depth) {
   Port q = fhop(p);
   if (q.node == app.node || q.port != 1 || N->tag[q.node] != APP) { print_written(app, kind, depth); fan_load(&k0); return; }
   FanSnap here = fan_save();
+  size_t at = ob_len;
   ob_putc('('); print_spine(wire((Port){q.node, 0}), app, kind, depth + 1); ob_putc(' ');
   fan_load(&here);
-  print_port(wire((Port){q.node, 2}), depth + 1, -1); ob_putc(')');
+  print_port(wire((Port){q.node, 2}), depth + 1, -1); ob_putc(')'); elide_force(at);
   fan_load(&k0);
 }
 static void print_port_at(Port p, int depth, int dom);
@@ -1202,7 +1244,7 @@ static void print_port_at(Port p, int depth, int dom) {
     break;
   case APP:
     ob_putc('('); print_port(wire((Port){p.node, 0}), depth + 1, -1); ob_putc(' ');
-    print_port(wire((Port){p.node, 2}), depth + 1, -1); ob_putc(')'); break;
+    print_port(wire((Port){p.node, 2}), depth + 1, -1); ob_putc(')'); elide_force(o0); break;
   case LAM:
     if (p.port == 0) {
       /* AN `_FFI` CLOSURE'S VALUE IS WHAT DISPATCHING IT PRODUCES, and that is true of a closure
