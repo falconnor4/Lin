@@ -35,10 +35,11 @@ builds the engine, its drivers and Linden, then runs the whole suite. The `bench
 job runs `bench/coverage.sh` and `bench/run.sh`, writes both tables to the job
 summary, and gates the change with `bench/gate.py`:
 
-- **Time.** The gate uses Lin's one-core time as a ratio to C's, both measured on
-  the same runner, because the ratio is far steadier across machines than raw
-  times. A benchmark fails if its ratio grew by more than 2x over
-  `bench/baseline.tsv` and Lin takes over 50 ms. A row whose output differs from
+- **Time.** The gate compares Lin's one-core time with `bench/baseline.tsv` in
+  two ways: as an absolute time, and as a ratio to C's time on the same runner.
+  Neither is steady across machines on its own. A benchmark fails only if both
+  grew by more than 2x and Lin takes over 50 ms, because a real regression moves
+  both. A row whose output differs from
   C's always fails.
 - **Coverage.** This check is exact. A benchmark fails if the function compiler
   declines more calls on it than `bench/coverage.baseline.tsv` records.

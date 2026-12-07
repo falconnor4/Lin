@@ -5,10 +5,12 @@
 
 Two checks, built to be stable on a shared CI machine:
 
-* TIME, as a ratio to C on one core.  Absolute times move with the machine; the ratio
-  (Lin -t 1) / (C -O3), both measured on the same machine in the same job, moves far less.
-  A benchmark fails when its ratio grew by more than the tolerance (default 2x) and Lin's
-  one-core time is over 50 ms (below that, process start-up is most of what is measured).
+* TIME, on one core.  Neither measure alone is steady across machines: absolute times move
+  with the runner, and the ratio (Lin -t 1) / (C -O3) moves when one C program happens to
+  suit the runner's CPU (pidigits' C ran 2.5x faster on CI's than here, Lin's time the same).
+  So a benchmark fails only when BOTH grew by more than the tolerance (default 2x) -- a real
+  regression moves both -- and Lin's one-core time is over 50 ms (below that, process
+  start-up is most of what is measured).
   A MISMATCH row -- Lin's output differs from C's -- always fails.
 * COVERAGE, which is exact: per program, the calls the function compiler declined
   (bench/coverage.sh).  More declines than the baseline fails; fewer is reported, so the
@@ -54,8 +56,9 @@ def main(argv):
             print(f"| {name} | {c} | {l1} | {r:.2f} | (none) | |"); continue
         rb = int(b[3]) / max(int(b[0]), 1)
         verdict = ""
-        if l1 > 50 and r > rb * tol:
-            verdict = f"SLOWER ({r / rb:.1f}x)"; bad.append(f"{name}: Lin/C {rb:.2f} -> {r:.2f}")
+        lb = int(b[3])
+        if l1 > 50 and r > rb * tol and l1 > lb * tol:
+            verdict = f"SLOWER ({r / rb:.1f}x)"; bad.append(f"{name}: Lin/C {rb:.2f} -> {r:.2f}, Lin -t 1 {lb} -> {l1} ms")
         elif r < rb / tol:
             verdict = "faster: lower the baseline"
         print(f"| {name} | {c} | {l1} | {r:.2f} | {rb:.2f} | {verdict} |")
