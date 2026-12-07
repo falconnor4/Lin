@@ -56,7 +56,7 @@ A driver that is not part of the standard library can be loaded by path with
 | `readback` | `std/drivers/readback.c` | Turns a reduced net into a printed value according to its type, runs I/O effects, and dispatches FFI calls |
 | `native` | `std/drivers/native.c` | Compiles a tree of arithmetic operations to one C expression |
 | `simd` | `std/drivers/simd.c` | Evaluates arithmetic in batches |
-| `gpu` | `std/drivers/gpu.c` | Runs compiled loops as Vulkan compute kernels; with `LIN_GPU_DEVICE=1`, also reduces beta and annihilation redexes on the device (`LIN_GPU_SELFTEST=1` checks each op against the host). Falls back to the CPU when no device is available |
+| `gpu` | `std/drivers/gpu.c` | Runs compiled loops as Vulkan compute kernels; with `LIN_GPU_DEVICE=1`, also reduces beta and annihilation redexes on the device (`LIN_GPU_SELFTEST=1` checks each op against the host). Falls back to the CPU when no device is available. A software device (Mesa's llvmpipe) is passed over for the CPU threads, which are faster, unless `LIN_GPU=1` asks for it; what a machine has is kept in the native cache, so a later run does not load the driver to find out (`std/runtime/gpuprobe.h`) |
 | `text` | `std/drivers/text.c` | Constant-time indexing into strings, for text-heavy programs |
 
 The integer and float semantics shared by every driver, and by the code the
@@ -383,11 +383,24 @@ call, loads another source file, or has an expression the compiler did not
 answer with a single number or boolean. A run with a diagnostic setting
 (`LIN_FN_DEBUG`, `LIN_TRACE`, and so on) is always made in full.
 
+### Tiered compilation
+
+A unit not yet in the native cache is needed at once, and `-O3` is most of a
+program's first run (1.1 s of `bench/fasta.lin`'s, against 0.46 s at `-O1`). So
+the first run compiles the unit at `-O1`, puts that object in the cache and runs
+it, and a detached process compiles `-O3` and renames it over the `-O1` object
+when it is done; every later run loads the `-O3` one. The two levels compute the
+same values: arithmetic wraps by definition (`std/runtime/i64.h`) and floats are
+strict IEEE with contraction off. An object is always written beside its name and
+renamed into place, so a run that loads it meanwhile gets the old object or the
+whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
+
 ### Controls
 
 | Variable | Effect |
 |----------|--------|
 | `LIN_FN_OFF=1` | Disable the function compiler |
+| `LIN_FN_TIER=0` | Compile a new unit at `-O3` before running it, instead of `-O1` now and `-O3` in the background |
 | `LIN_FN_DEBUG=1` | Print decisions and timings; `2` also prints the generated C |
 | `LIN_FN_NOFUSE=1` | Do not fuse loops (for comparison) |
 | `LIN_Y_OFF=1` | Leave declined recursive calls to the Y combinator's own copying (for comparison) |

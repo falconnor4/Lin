@@ -10,98 +10,112 @@ bench/run.sh ./lin       # or: nix run .#bench
 ## Method
 
 - **Same algorithm, natural code.** No memoisation or restructuring on the Lin
-  side; no hand-written threads on the C side. Where Lin is faster, it is because
-  of what Lin does without being asked.
-- **C is built with `cc -O3 -march=native -ffp-contract=off`.** Lin's float
-  arithmetic is strict IEEE, so the C is held to the same; with contraction
-  enabled the two programs compute different answers and cannot be compared.
+  side.  Where Lin is faster, it is because of what Lin does without being asked.
+- **Two C programs.** `name.c` is the sequential C a programmer writes first.
+  Where Lin's time comes from using several cores, `par/name.c` is the same
+  algorithm parallelised with OpenMP the way one reaches for first (`parallel for`
+  with a reduction, or tasks down to a cutoff): see [`par/`](par/README.md).
+- **C is built with `cc -O3 -march=native -ffp-contract=off`** (and `-fopenmp`).
+  Lin's float arithmetic is strict IEEE, so the C is held to the same; with
+  contraction enabled the two programs compute different answers and cannot be
+  compared.
 - **Times are wall clock for the whole process, best of three.** For Lin that
-  includes start-up and reading the library. The first Lin run of each program
-  compiles it and fills the caches, and is not timed, just as the C compile is
-  not. On later runs an unchanged program runs its compiled code directly
-  (see [the program cache](../docs/drivers.md#the-program-cache)).
+  includes start-up and reading the library.  On later runs an unchanged program
+  runs its compiled code directly (see [the program cache](../docs/drivers.md#the-program-cache)).
+- **The first run is reported on its own** (`Lin cold`): an empty native cache, so
+  the C compile of the program's units is in it.
 - **Outputs must match**, or the row reports a mismatch instead of a time.
-- **`Lin -t 1` is reported** so the single-threaded comparison is visible.
+- **Two ratios**, above 1 when Lin is faster.  *1 core*: `Lin -t 1` against the
+  sequential C.  *All cores*: Lin against the faster of the two C programs.
 
 ## Results
 
-4-core x86-64, gcc 15. `C / Lin` above 1 means Lin is faster. Nine of the programs follow the
+4-core x86-64, gcc 13, a shared machine (expect about 15% between runs; re-run
+before quoting a number).  Nine of the programs follow the
 [Computer Language Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/)
 definitions, at reduced sizes, and generate their own input so each is a single file.
 
-| Benchmark | C -O3 | Lin | Lin -t 1 | C / Lin | What it exercises |
-|-----------|-------|-----|----------|---------|-------------------|
-| seqs | 91 ms | 4 ms | 5 ms | 22.75× | `std/seq.lin`: map, filter and fold over a million-element list |
-| binarytrees | 172 ms | 19 ms | 24 ms | 9.05× | Benchmarks Game *binary-trees*, depth 16 |
-| bintree | 32 ms | 4 ms | 6 ms | 8.00× | Constructors and `match`: a depth-20 tree (2M nodes) built and counted |
-| mandel | 97 ms | 26 ms | 88 ms | 3.73× | Floats; three nested loops over a 1000 × 800 grid |
-| collatz | 202 ms | 56 ms | 190 ms | 3.61× | A loop calling a helper loop; a max-reduction |
-| loop | 87 ms | 27 ms | 91 ms | 3.22× | A tail-recursive sum over 100 million iterations |
-| tak | 76 ms | 32 ms | 84 ms | 2.38× | Calls whose arguments are calls |
-| fib | 137 ms | 62 ms | 153 ms | 2.21× | Tree recursion: `fib 40` |
-| spectralnorm | 54 ms | 35 ms | 65 ms | 1.54× | Benchmarks Game *spectral-norm*, n = 1000 |
-| omap | 144 ms | 101 ms | 121 ms | 1.43× | `std/omap.lin`, a red-black tree: 200,000 inserts and lookups |
-| regexredux | 81 ms | 64 ms | 82 ms | 1.27× | Benchmarks Game *regex-redux*: nine patterns counted and five substitutions over 200,000 letters, with `std/regex.lin` |
-| nqueens | 197 ms | 163 ms | 164 ms | 1.21× | Bitmask backtracking for n = 14; an unbalanced search tree |
-| bst | 39 ms | 37 ms | 39 ms | 1.05× | A search tree: 200,000 inserts, then a weighted walk |
-| fasta | 17 ms | 18 ms | 18 ms | 0.94× | Benchmarks Game *fasta*, n = 100,000: a repeated and two random sequences, checksummed |
-| array | 10 ms | 11 ms | 12 ms | 0.91× | `std/array.lin`: 1M strided writes, then 1M reads |
-| revcomp | 16 ms | 23 ms | 23 ms | 0.70× | Benchmarks Game *reverse-complement*: 1,000,000 letters reversed and complemented |
-| nbody | 16 ms | 27 ms | 26 ms | 0.59× | Benchmarks Game *n-body*: five bodies, 200,000 steps, in floats |
-| fannkuch | 16 ms | 28 ms | 75 ms | 0.57× | Benchmarks Game *fannkuch-redux*, n = 9: every permutation, by prefix reversals |
-| pidigits | 493 ms | 873 ms | 863 ms | 0.56× | Benchmarks Game *pidigits*: 2,000 digits of pi on `std/big.lin` |
-| knucleotide | 41 ms | 90 ms | 67 ms | 0.46× | Benchmarks Game *k-nucleotide*: fragment counts in 250,000 letters, with `std/hmap.lin` |
-| words | 4 ms | 18 ms | 22 ms | 0.22× | Text: a 1M-character string built and its words counted |
+| Benchmark | C -O3 | C par | Lin | Lin -t 1 | Lin cold | 1 core | all cores | What it exercises |
+|-----------|-------|-------|-----|----------|----------|--------|-----------|-------------------|
+| seqs | 68 ms | | 3 ms | 4 ms | 75 ms | 17.00× | 22.67× | `std/seq.lin`: map, filter and fold over a million-element list |
+| binarytrees | 167 ms | 122 ms | 18 ms | 30 ms | 180 ms | 5.57× | 6.78× | Benchmarks Game *binary-trees*, depth 16, as written: equal subtrees, which Lin builds once |
+| bintree | 32 ms | 16 ms | 5 ms | 5 ms | 119 ms | 6.40× | 3.20× | A depth-20 tree with equal subtrees, built and counted |
+| binarytrees_distinct | 198 ms | 143 ms | 89 ms | 102 ms | 277 ms | 1.94× | 1.61× | *binary-trees* with every node built: each leaf holds its own index |
+| bintree_distinct | 60 ms | 36 ms | 44 ms | 52 ms | 148 ms | 1.15× | 0.82× | The depth-20 tree with every node built |
+| fib | 135 ms | 66 ms | 45 ms | 134 ms | 218 ms | 1.01× | 1.47× | Tree recursion: `fib 40` |
+| loop | 77 ms | 31 ms | 21 ms | 77 ms | 94 ms | 1.00× | 1.48× | A tail-recursive sum over 100 million iterations |
+| tak | 61 ms | 32 ms | 23 ms | 64 ms | 123 ms | 0.95× | 1.39× | Calls whose arguments are calls |
+| omap | 124 ms | | 104 ms | 141 ms | 1096 ms | 0.88× | 1.19× | `std/omap.lin`, a red-black tree: 200,000 inserts and lookups |
+| mandel | 100 ms | 28 ms | 26 ms | 90 ms | 121 ms | 1.11× | 1.08× | Floats; three nested loops over a 1000 × 800 grid |
+| bst | 30 ms | | 30 ms | 31 ms | 146 ms | 0.97× | 1.00× | A search tree: 200,000 inserts, then a weighted walk |
+| fasta | 13 ms | | 14 ms | 16 ms | 522 ms | 0.81× | 0.93× | Benchmarks Game *fasta*, n = 100,000 |
+| revcomp | 17 ms | | 18 ms | 22 ms | 136 ms | 0.77× | 0.94× | Benchmarks Game *reverse-complement*: 1,000,000 letters |
+| pidigits | 460 ms | | 523 ms | 524 ms | 1590 ms | 0.88× | 0.88× | Benchmarks Game *pidigits*: 2,000 digits of pi on `std/big.lin` |
+| collatz | 171 ms | 44 ms | 51 ms | 189 ms | 176 ms | 0.90× | 0.86× | A loop calling a helper loop; a max-reduction |
+| regexredux | 67 ms | | 79 ms | 116 ms | 1423 ms | 0.58× | 0.85× | Benchmarks Game *regex-redux*, with `std/regex.lin` |
+| array | 9 ms | | 12 ms | 14 ms | 223 ms | 0.64× | 0.75× | `std/array.lin`: 1M strided writes, then 1M reads |
+| nbody | 18 ms | | 25 ms | 27 ms | 235 ms | 0.67× | 0.72× | Benchmarks Game *n-body*: five bodies, 200,000 steps |
+| knucleotide | 37 ms | | 63 ms | 89 ms | 2734 ms | 0.42× | 0.59× | Benchmarks Game *k-nucleotide*, with `std/hmap.lin` |
+| nqueens | 158 ms | 45 ms | 114 ms | 158 ms | 203 ms | 1.00× | 0.39× | Bitmask backtracking for n = 14; an unbalanced search tree |
+| fannkuch | 15 ms | | 33 ms | 60 ms | 191 ms | 0.25× | 0.45× | Benchmarks Game *fannkuch-redux*, n = 9 |
+| spectralnorm | 24 ms | 9 ms | 39 ms | 57 ms | 339 ms | 0.42× | 0.23× | Benchmarks Game *spectral-norm*, n = 1000 |
+| words | 3 ms | | 25 ms | 16 ms | 209 ms | 0.19× | 0.12× | Text: a 1M-character string built and its words counted |
 
-The machine these were measured on is shared and noisy; expect variation of
-about 15% between runs. Re-run before quoting a number.
+`bench/coverage.sh` reports, for the same programs, which calls the function
+compiler took and which it declined, and why: the work list for the rows below.
 
 ## Reading the results
 
-**Parallelism.** The function compiler runs independent recursive calls on
-separate threads (`fib`, `tak`, `bintree`, `nqueens`), splits loops that fold an
-associative operation (`loop`, `collatz`, `mandel`), maps a list in stretches
-when each element takes a call to compute (`spectralnorm`), runs the independent
-loops of one expression side by side (`knucleotide`'s seven maps, `regexredux`'s
-nine counts), and computes the steps of a loop whose steps do not depend on one
-another together (`fannkuch`'s permutations). With one thread (`Lin -t 1`) these
-run at about the speed of the C or slower.
+**On one core, numbers run level with C.** `fib`, `loop`, `tak`, `mandel`,
+`nqueens` and `bst` are within a few percent of the sequential C: the function
+compiler turns them into the loops and calls the C would have.
 
-**Memory.** `seqs`, `bst` and `omap` are ahead on one thread too: compiled code
-allocates from an arena, rebuilds structures in place when nothing else holds
-them, and frees everything at once, where the C calls `malloc` and `free` per
-node. In `seqs` and `revcomp` the intermediate lists are never built at all: a
-loop that builds a list and the loop that takes it apart are fused into one.
+**Parallelism, against parallel C.** The function compiler runs independent
+recursive calls on separate threads, splits loops that fold an associative
+operation, maps a list in stretches, and runs independent loops of one expression
+side by side.  Against hand-written OpenMP that is ahead on tree recursion (`fib`,
+`tak`: ahead of these OpenMP versions, whose tasks cost more than its forks) and on `loop`, level on
+`mandel`, and behind where the work is uneven (`nqueens`: Lin forks to a fixed
+depth, a thread per fork, where OpenMP's task scheduler balances the search) or
+where the C's inner loop is vectorised over an array and Lin's walks a list
+(`spectralnorm`, `collatz`).
+
+**Memory.** `seqs`, `binarytrees_distinct`, `omap` and `bst` are ahead or level
+on one core: compiled code allocates from an arena, rebuilds structures in place
+when nothing else holds them, and frees everything at once, where the C calls
+`malloc` and `free` per node.  In `seqs` and `revcomp` the intermediate lists are
+never built at all: a loop that builds a list and the loop that takes it apart are
+fused into one.
 
 **Sharing.** In `binarytrees` and `bintree` the two subtrees of a node are the
-same expression, `(make (sub d 1))` written twice. Lin evaluates a shared
+same expression, `(make (sub d 1))` written twice.  Lin evaluates a shared
 expression once, so each level of a tree is built once and both children are the
-same value; the C builds every node. This is the language's semantics rather
-than an optimisation applied to these programs, and it is why Lin's time barely
-depends on the tree's size. A version that forced the two subtrees to be
-different values would measure allocation instead, as `bst` and `omap` do.
+same value; the C builds every node.  This is the language's semantics rather than
+an optimisation applied to these programs, but it is not the program the C runs,
+so `binarytrees_distinct` and `bintree_distinct` build every node (each leaf holds
+its own index): Lin is still 1.9× and 1.15× the sequential C on one core there.
+
+**The first run** compiles the program's units with the system C compiler: at
+`-O1`, so that run is not kept waiting, while `-O3` is compiled into the cache in
+the background for every later run (see [tiered compilation](../docs/drivers.md#tiered-compilation)).
 
 ## Where Lin is behind
 
-- **`pidigits` (about 1.8×).** Arbitrary-precision numbers are vectors of limbs
-  in `std/big.lin`, written in place where nothing else holds them, as the C's
-  arrays are; the step is sequential. Every vector it builds is freed again
-  (177K built, 177K freed). What remains is a copy wherever a number is still
-  shared when it is rewritten (`nu2`, `de2` are each read several times), and
-  the loop of the spigot itself.
-- **`words` (about 4×), `knucleotide` (about 2×).** A list of characters, and a
-  hash trie, against flat C memory: each cell carries a count word, and each
-  step takes and releases counts. `words` is also short enough (4 ms) that
-  process start matters.
-- **`fannkuch` (about 2×).** Permutations are lists, and each prefix reversal
-  builds a new one; the C flips nine bytes in place. Its permutations run in
-  parallel, which is most of what closes the gap from 6×.
-- **`nbody` (about 1.5×).** Five bodies are a list of records; the C's loop over
-  an array of five structs is unrolled and vectorised. The steps are sequential,
-  so there is no parallelism to use.
-- **`array`, `fasta` are level** with the C. An array is one flat block in
-  compiled code (`vec a`, see [owned vectors](../docs/drivers.md#owned-vectors)),
-  set in place when nothing else holds it.
+- **`spectralnorm`, `collatz` against parallel C.** The C's inner loop runs over
+  a flat array and is vectorised; Lin's walks a list.
+- **`nqueens` against parallel C.** Lin forks to a fixed depth with a thread per
+  fork; an uneven search tree needs a work-stealing scheduler (measured: deeper
+  fixed forking helps `nqueens` by 20% and costs `tak` and the tree builders more).
+- **`words` (about 5×), `knucleotide` (about 2×).** A list of characters, and a
+  hash trie, against flat C memory.  `words` is also short enough (3 ms) that
+  process start is most of Lin's time.
+- **`fannkuch` (about 2–4×).** Permutations are lists, and each prefix reversal
+  builds a new one; the C flips nine bytes in place.
+- **`nbody` (about 1.4×).** Five bodies are a list of records; the C's loop over
+  an array of five structs is unrolled and vectorised.
+- **`pidigits` (about 1.1×).** Big numbers are vectors of limbs, written in place
+  where nothing else holds them; what remains is a copy wherever a number is still
+  shared when it is rewritten.
 
 ## Programs not in the suite
 
