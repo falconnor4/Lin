@@ -2830,8 +2830,9 @@ static Compiled *compile_src(const char *src, int ar, int kind, Shape res) {
     if (f) {
       fputs(src, f); fclose(f); rename(tmp, c);
       if (tier_on()) {                               /* (TIERED COMPILATION, above) */
-        char fast[4300]; snprintf(fast, sizeof fast, "%s.%d.O1", so, (int)getpid());
-        if (run_cc(c, fast, "-O1")) { hnd = dlopen(fast, RTLD_NOW | RTLD_LOCAL); unlink(fast); }
+        /* (the -O1 object is the cache's at once, so the next run -- the program cache included -- finds a unit
+           whether or not the -O3 one has replaced it yet; the replacement is a rename, never a partial file) */
+        if (run_cc(c, so, "-O1")) hnd = dlopen(so, RTLD_NOW | RTLD_LOCAL);
         if (hnd) run_cc_detached(c, so);
       }
       if (!hnd && run_cc(c, so, "-O3")) hnd = dlopen(so, RTLD_NOW | RTLD_LOCAL);

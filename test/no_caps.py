@@ -111,7 +111,7 @@ DECLARED = {
 PATTERNS = [
     (r"\.c$", r"^(fn|sfx)\[\d+\]$", "symbol name buffer: a longer FFI name is truncated before dlsym"),
     (r"\.c$", r"^sym\[\d+\]$", "symbol name buffer, as above"),
-    (r"\.(c|h)$", r"^(path|tmp|dir|full|so|c|self_path|out|fast|pp|p)\[\d+\]$", "path buffer: a longer path is mishandled (known limit)"),
+    (r"\.(c|h)$", r"^(path|tmp|dir|full|so|c|self_path|out|pp|p)\[\d+\]$", "path buffer: a longer path is mishandled (known limit)"),
     (r"\.c$", r"^skip\[\d+\]$", "artifact-format skip buffer while scanning back from a wire (known limit)"),
     (r"\.(c|h)$", r"^\w*\[PATH_MAX\]$", "path buffer at the OS's own limit, not one of ours"),
     (r"\.(c|h)$", r"^<< 1[046]$", "initial net capacity: grows on demand, so not a ceiling"),
