@@ -34,6 +34,7 @@ the games are in [`examples/linden/`](../../examples/linden).
 | `linden.c` | The plugin: a rasteriser into a `0xRRGGBB` buffer, shown in a window, a PPM file or a canvas |
 | `linden3d.lin` | The 3D engine, Lin side (`l3.`): scene commands, mesh builders, the light-field bake |
 | `linden3d.c` | The 3D renderer: a threaded rasteriser, shadows, the light field, fog, bloom, tone mapping |
+| `dev.sh` | The development loop: edit a running game and keep its world (below) |
 
 A game loads `std/linden/linden.lin` (and `std/linden/linden3d.lin` for 3D). Both
 paths, and the plugin `std/linden/linden.so`, are found in the configured
@@ -76,6 +77,45 @@ LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/
 | `LINDEN_SCALE=n` | Window pixels per frame pixel |
 | `LINDEN_WAV=path` | Headless: write everything the game played as a WAV file |
 | `LINDEN_AUDIO=0` | In a window: play no sound (sound goes through ALSA, loaded when a game first plays one) |
+| `LINDEN_RECORD=file` | Write the game's input, a line a frame (below) |
+| `LINDEN_REPLAY=file` | Play a recorded input back, at full speed |
+| `LINDEN_WATCH=file` | End the game (exit status 75) when the file changes |
+
+## Record, replay, reload
+
+Everything a game learns from outside is its input: the buttons, the mouse and
+the clock. `LINDEN_RECORD=file` writes them down, one line a frame
+(`keys mouse_x mouse_y mouse_buttons ms`), and `LINDEN_REPLAY=file` reads them
+back in place of the window's input and the clock. A game is a pure function of
+what it is told, so a replay draws the same frames, bit for bit
+(`test/linden_tape.sh` checks it). A bug report can be a tape.
+
+A replay runs as fast as the game can. Where the tape ends, a window carries on
+with the player's input; headless, the game ends there. So a tape is also a way
+back to a moment in a game: play to it once, and every replay returns there.
+
+That is what the development loop is built on:
+
+```bash
+std/linden/dev.sh examples/linden/garden.lin
+```
+
+Edit the game while it runs and save. The game ends, the new code starts, the
+tape replays, and the controls come back where they were. The world is the one
+the old code had, built again by the new code from the same input, so a changed
+rule applies from the first frame and a changed picture shows at once. An error
+in the edit is printed, and the loop waits for the next save. `LINDEN_TAPE=file`
+keeps the session's tape.
+
+A replay costs the time to compute every frame again. For the garden that is
+about 0.3 ms a frame, so ten minutes of play (36,000 frames) replays in about
+ten seconds.
+
+(Rewinding *inside* a game, by keeping its past worlds in its state, works, but
+it is slow today. The compiled loop reads the whole state in from the net and
+writes it back every frame, so each world kept costs about 0.7 ms a frame. Making
+that cheap means keeping the state in compiled memory between frames, which is
+work in the function compiler, not in Linden.)
 
 ## In the browser
 

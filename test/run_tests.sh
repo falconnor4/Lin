@@ -222,6 +222,16 @@ else
 fi
 rm -f "$LT_LOG"
 
+# Tier 2.7971: a game recorded (LINDEN_RECORD) and replayed (LINDEN_REPLAY) draws the same frames, bit for bit
+# (test/linden_tape.sh).
+LTP_LOG=$(mktemp)
+if bash test/linden_tape.sh "$LIN_BIN" >"$LTP_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/linden_tape.sh ($(tail -1 "$LTP_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_tape.sh"; cat "$LTP_LOG"
+fi
+rm -f "$LTP_LOG"
+
 # Tier 2.798: Linden's sprites (pixel art, PNG files) and sound, and the tutorial game that uses them: the same
 # picture and sound compiled on one thread or four and on the net (test/linden_assets.sh).
 LA_LOG=$(mktemp)

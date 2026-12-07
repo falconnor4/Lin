@@ -44,7 +44,7 @@
  * `quit` is the window closing or Escape -- or, headless, the frame budget running out.
  *
  *     linden_mouse   x + 65536*y + 2^32*buttons, in frame pixels
- *     linden_ticks   milliseconds since the first frame
+ *     linden_ticks   milliseconds since the first frame, as of this frame's input (a replay: the tape's)
  *     linden_sprite  sprites, each 0 and a string of pixel art or 1 and a PNG file's path: how many there are
  *
  * THREE PLACES A FRAME CAN GO, one rasteriser (a 0xRRGGBB buffer of W*H):
@@ -83,7 +83,7 @@ static uint32_t *fb;             /* W*H, 0xRRGGBB */
 static int held, prev_held;      /* buttons */
 static int mouse_x, mouse_y, mouse_b;
 static int64_t nframes;
-static double t_start;
+
 static int native, native_w, native_h;   /* frames of size 0 0: the window's size (follows a resize) */
 static int stats = -1; static double t_frame0, t_lin;
 static void native_size(void) {
@@ -488,7 +488,66 @@ static int render(int argc, const int64_t *a) {
   return 1;
 }
 
+/* ---------------- the tape: a game played again exactly ----------------
+   Everything a game learns from outside is its input -- buttons, mouse -- and the clock.  LINDEN_RECORD=file
+   writes one line a frame, "keys mouse_x mouse_y mouse_buttons ms"; LINDEN_REPLAY=file reads them back in
+   place of the window's input and the clock.  The game is a pure function of what it is told, so a replay
+   draws the same frames: a bug report is a tape.  A replay runs as fast as it can; where it ends, a window
+   carries on with the player's input (headless, the game ends there).  So a tape is also a way BACK: play to
+   a moment, and every replay of the tape returns there -- with a changed game, too (THE DEVELOPMENT LOOP below).
+   LINDEN_WATCH=file: when the file changes, the game ends (exit status 75) with its tape written, so a loop
+   (std/linden/dev.sh) runs the new code from the same tape: the edit applied to the world as it was. */
+static int headless = -1;
+static int64_t frame_budget = -1;
+static FILE *tape_out, *tape_in;
+static int tape_open = -1;
+static int64_t frame_ms = -1;          /* (ticks during a frame: the time it was answered, the same on a replay) */
+static double t_begin;
+#ifndef __EMSCRIPTEN__
+#include <sys/stat.h>
+static const char *watch_path; static struct timespec watch_t;
+static int watch_changed(void) {
+  struct stat st;
+  if (!watch_path || stat(watch_path, &st)) return 0;
+  return st.st_mtim.tv_sec != watch_t.tv_sec || st.st_mtim.tv_nsec != watch_t.tv_nsec;
+}
+#endif
+static void tape(void) {
+  if (tape_open < 0) {
+    const char *r = getenv("LINDEN_RECORD"), *p = getenv("LINDEN_REPLAY");
+    if (p && *p && !(tape_in = fopen(p, "r"))) fprintf(stderr, "linden: cannot read the tape %s\n", p);
+    if (r && *r && !(tape_out = fopen(r, "w"))) fprintf(stderr, "linden: cannot write the tape %s\n", r);
+#ifndef __EMSCRIPTEN__
+    const char *w = getenv("LINDEN_WATCH"); struct stat st;
+    if (w && *w && !stat(w, &st)) { watch_path = w; watch_t = st.st_mtim; }
+#endif
+    tape_open = 1;
+    t_begin = now_ms();
+  }
+  frame_ms = (int64_t)(now_ms() - t_begin);
+  if (tape_in) {
+    long long k, x, y, b, ms;
+    if (fscanf(tape_in, "%lld %lld %lld %lld %lld", &k, &x, &y, &b, &ms) == 5) {
+      held = (int)k | (held & K_QUIT); mouse_x = (int)x; mouse_y = (int)y; mouse_b = (int)b; frame_ms = ms;
+      t_begin = now_ms() - (double)ms;                      /* (live time goes on from the tape's) */
+    } else {
+      fclose(tape_in); tape_in = NULL;                       /* the tape is over: the player's turn */
+      if (headless) held = K_QUIT;                           /* (or, with no player, the game's end) */
+      else fprintf(stderr, "linden: the tape is over at frame %lld: playing live\n", (long long)nframes);
+    }
+  }
+  if (tape_out) { fprintf(tape_out, "%d %d %d %d %lld\n", held, mouse_x, mouse_y, mouse_b, (long long)frame_ms); fflush(tape_out); }
+#ifndef __EMSCRIPTEN__
+  if (watch_changed()) {
+    if (tape_out) fclose(tape_out);
+    fprintf(stderr, "linden: %s changed at frame %lld\n", watch_path, (long long)nframes);
+    exit(75);
+  }
+#endif
+}
+
 static int answer(void) {
+  tape();
   int pressed = held & ~prev_held;
   prev_held = held;
   return held | pressed << 8;
@@ -513,8 +572,6 @@ static int present(void) { lin_io_yield = 1; return answer(); }   /* the page's 
 #else
 
 /* ---------------- headless ---------------- */
-static int headless = -1;
-static int64_t frame_budget = -1;
 static const char *ppm_path;
 
 static void write_ppm(const char *path) {
@@ -696,7 +753,7 @@ static int present(void) {
     double period = rate > 0 ? 1000.0 / rate : 0, t = now_ms();
     if (next == 0 || t > next + period) next = t;      /* (late: do not try to catch up) */
     next += period;
-    if (period > 0 && next > t) usleep((useconds_t)((next - t) * 1000));
+    if (period > 0 && next > t && !tape_in) usleep((useconds_t)((next - t) * 1000));
   }
 #endif
   if (frame_budget >= 0 && nframes + 1 >= frame_budget) held |= K_QUIT;
@@ -712,7 +769,6 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
   *outkind = 1;
   if (!strcmp(fn, "frame")) {
     double t0 = now_ms();
-    if (!t_start) t_start = t0;
     if (stats < 0) { const char *e = getenv("LINDEN_STATS"); stats = e && *e && strcmp(e, "0"); }
     if (t_frame0 > 0) t_lin = t0 - t_frame0;                 /* (the game's own time: since the last frame was shown) */
     if (!render(argc, args)) { *out = K_QUIT; return 1; }
@@ -737,7 +793,7 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
     *out = nsprites;
     return 1;
   }
-  if (!strcmp(fn, "ticks")) { *out = t_start ? (int64_t)(now_ms() - t_start) : 0; return 1; }
+  if (!strcmp(fn, "ticks")) { *out = frame_ms >= 0 ? frame_ms : 0; return 1; }
   return 0;
 }
 
