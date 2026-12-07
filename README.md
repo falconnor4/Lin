@@ -158,7 +158,7 @@ docs/           documentation
 ## Status
 
 Lin is under active development and its interfaces may change. The test suite
-(111 suites, about 1,700 assertions) passes on Linux x86-64. Known gaps are listed
+(111 suites, about 1,800 assertions) passes on Linux x86-64. Known gaps are listed
 in the [language reference](docs/language.md#limitations) and the
 [benchmarks](bench/README.md#where-lin-is-behind).
 
