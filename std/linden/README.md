@@ -80,7 +80,7 @@ LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/
 | `LINDEN_RECORD=file` | Write the game's input, a line a frame (below) |
 | `LINDEN_REPLAY=file` | Play a recorded input back, at full speed |
 | `LINDEN_WATCH=file` | End the game (exit status 75) when the file changes |
-| `LINDEN_REWIND=n` | `game_with` games: hold Backspace (or R) to step back up to `n` frames (slow: see below) |
+| `LINDEN_REWIND=n` | `game_with` games: hold Backspace (or R) to step back up to `n` frames |
 
 ## Record, replay, reload
 
@@ -137,16 +137,11 @@ runs its own loop. The past is kept in two runs of `n` worlds that replace each
 other, so between `n` and `2n` worlds are held and a frame never copies the
 history.
 
-It is slow when on. Each world kept adds about 1 ms of frame time with the
-garden's world: about 47 ms a frame with `n` = 30, and about 190 ms with
-`n` = 120. Two things in the function compiler cause it, not Linden:
-
-- The compiled loop reads its whole state in from the net and writes it back
-  every frame.
-- The history's type parameter (`History w`) keeps parts of the step on the net.
-
-Keep `n` small, or go back through a recording instead (`LINDEN_REPLAY`,
-`dev.sh`), which costs nothing while playing.
+Its cost does not grow with `n`. The game's state, history included, stays in
+the compiled step's memory between frames (`docs/drivers.md`, Loops), and a
+frame copies only the world it adds. The garden's step takes about 0.1 ms a
+frame with `n` = 120, as without rewind. (It used to be about 190 ms: the state
+was read in from the net and written back every frame.)
 
 ## In the browser
 

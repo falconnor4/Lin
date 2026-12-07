@@ -340,6 +340,19 @@ count word itself, which makes a two-word cell three.
   as a single loop over the integers. A cell field the consumer never reads is
   never computed. A consumer whose every step runs a loop of its own (a matrix
   row per cell) keeps its list, so its cells can still be mapped in parallel.
+- **A loop's step** (`io_loop s step`, `std/io.lin`). Each turn runs `step s`
+  compiled. A turn that waits on a foreign call (`io_wait`) is compiled as its
+  parts: the code before the call, the call's arguments, and what follows it.
+- **A loop's state stays in compiled memory.** When a turn ends in
+  `(io_next s2)` and the state's type is known (any datatype, with its
+  parameters, such as `History w` or a record holding lists), the next state is
+  kept in the step's own memory and the net holds only a token for it. The next
+  turn reads it from there, so a frame does not read the state in from the net
+  or write it back. Only blocks the turn built are copied into the kept memory;
+  blocks it kept from the previous state are shared. The kept state goes back to
+  the net only when something other than the step needs it, such as a turn the
+  compiler declines or the program's result. A state holding vectors is not
+  kept. `LIN_STEP_KEEP_OFF=1` turns this off.
 
 ### Sharing
 
@@ -453,6 +466,7 @@ whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
 | `LIN_FN_REPORT=1` | At exit, summarise declined calls (place, count, reason) and C compile time; the same as `lin --explain` |
 | `LIN_FN_NO_KT=1` | Always write a call's constants as literals, building a unit per value (for comparison) |
 | `LIN_FN_NOFUSE=1` | Do not fuse loops (for comparison) |
+| `LIN_STEP_KEEP_OFF=1` | Read a loop's state in from the net every turn instead of keeping it in compiled memory (for comparison) |
 | `LIN_Y_OFF=1` | Leave declined recursive calls to the Y combinator's own copying (for comparison) |
 | `LIN_FN_POISON=1` | Fill freed blocks with an invalid address, so that memory read after it is freed fails instead of working by chance. The whole test suite and every benchmark pass under it |
 | `LIN_FN_STATS=1` | Report the blocks each unit built and freed, per size |

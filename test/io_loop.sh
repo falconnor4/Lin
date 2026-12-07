@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Effects that loop (`io_loop s step`, `io_next`, `io_done`): the runner hands each turn a fresh copy of the step
+# (each program is run three ways: compiled, with the compiled step's state kept between turns (A LOOP'S STATE,
+# KEPT HERE, std/drivers/fn.c); compiled with it written out every turn (LIN_STEP_KEEP_OFF); and on the net)
 # and forces the state as data between turns (std/drivers/readback.c).  The state is any value -- a number, a
 # list of records, a record holding a list -- and the compiled units read it in every turn: each program must
 # print the same compiled as on the net alone.  The record whose list starts empty is the case that once read the
@@ -21,8 +23,12 @@ WORLD='(datatype World (world (px num) (leaves list Leaf) (t num)))
 n=0; fail=0
 check() {   # name, program, expected output
   n=$((n+1)); printf '%s\n' "$2" > "$TMP/p$n.lin"
-  for mode in compiled net; do
-    if [ "$mode" = net ]; then got=$(LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/p$n.lin" 2>&1 | grep -v '^=>'); else got=$(timeout 120 "$LIN_BIN" "$TMP/p$n.lin" 2>&1 | grep -v '^=>'); fi
+  for mode in compiled net unkept; do
+    case $mode in
+      net) got=$(LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/p$n.lin" 2>&1 | grep -v '^=>') ;;
+      unkept) got=$(LIN_STEP_KEEP_OFF=1 timeout 120 "$LIN_BIN" "$TMP/p$n.lin" 2>&1 | grep -v '^=>') ;;
+      *) got=$(timeout 120 "$LIN_BIN" "$TMP/p$n.lin" 2>&1 | grep -v '^=>') ;;
+    esac
     if [ "$got" != "$3" ]; then echo "io_loop: $1 ($mode): got '$got', want '$3'"; fail=1; fi
   done
 }
@@ -65,5 +71,14 @@ check "a float stepped by a table read" '(load "std/std.lin")
 (datatype G (g (x float) (t num)))
 (io_loop (g (i2f 3) 0) (\w (match w ((g x t)
   (io_print (f2i x) (if (eq t 6) io_done (io_next (g (fadd x (i2f (aget MAP 3))) (add t 1)))))))))' '36912151821'
+check "a polymorphic state, read through a function's result" '(load "std/std.lin")
+(datatype (Hist w) (hist (now w) (past list w) (n num)))
+(datatype P (p (x num) (y num)))
+(define upd (\w (match w ((p x y) (p (add x 1) (add y x))))))
+(define hstep (\update (\h (match h ((hist w ps n) (hist (update w) (cons w ps) (add n 1)))))))
+(define hnow (\h (match h ((hist w ps n) w))))
+(define total (\w (match w ((p x y) y))))
+(define run (\update (\s (io_loop (hist s nil 0) (\h (if (gt (total (hnow h)) 40) (io_print (total (hnow h)) io_done) (io_print (total (hnow h)) (io_next (hstep update h)))))))))
+(run upd (p 0 0))' '00136101521283645'
 [ "$fail" = 0 ] && echo "io_loop: OK ($n loops, from a counter to records holding lists, compiled and on the net)"
 exit $fail

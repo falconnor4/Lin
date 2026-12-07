@@ -54,12 +54,16 @@ rewind_run() {   # dir, env...
   env "$@" LINDEN_HEADLESS=1 LINDEN_FPS=0 LINDEN_FRAMES=31 LINDEN_KEYS=$(printf '2,%.0s' $(seq 20))$(printf '65536,%.0s' $(seq 10))0 \
     LINDEN_PPM="$TMP/$d/%03d.ppm" LIN_NATIVE_CACHE="$TMP/cache" timeout 600 "$LIN_BIN" examples/linden/garden.lin >"$TMP/$d.log" 2>&1
 }
-rewind_run rw LINDEN_REWIND=30
+rewind_run rw LINDEN_REWIND=30 LIN_FN_DEBUG=1
 rewind_run norw
 back=1; for k in $(seq 1 10); do cmp -s "$TMP/rw/$(printf %03d $((20 + k))).ppm" "$TMP/rw/$(printf %03d $((20 - k))).ppm" || back=0; done
 check "rewind: each frame with the rewind key held is the one before" '[ $back -eq 1 ]'
 check "rewind: the game moved before it rewound" '! cmp -s "$TMP/rw/000.ppm" "$TMP/rw/020.ppm"'
 check "rewind on draws the game's own frames until the key is held" 'cmp -s "$TMP/rw/020.ppm" "$TMP/norw/020.ppm"'
+# the history is a polymorphic datatype (History w) inside the loop's effect: the turn is still compiled, and its
+# state read in every frame (std/drivers/fn.c: parameters through fields, calls and containers)
+check "rewind: the turn is compiled" 'grep -q "step: compiled as its parts" "$TMP/rw.log"'
+check "rewind: the state is read in every frame" '! grep -q "the state could not be read in" "$TMP/rw.log"'
 check "rewind off: the key does nothing" '! cmp -s "$TMP/norw/030.ppm" "$TMP/norw/010.ppm"'
 [ $fail -eq 0 ] || { cat "$TMP"/*.log; exit 1; }
 echo "linden_tape: $checks checks, $FRAMES frames replayed identically"
