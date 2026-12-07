@@ -98,10 +98,9 @@ recursive calls on separate threads, splits loops that fold an associative
 operation, maps a list in stretches, and runs independent loops of one expression
 side by side.  Against hand-written OpenMP that is ahead on tree recursion (`fib`,
 `tak`: ahead of these OpenMP versions, whose tasks cost more than its forks) and on `loop`, level on
-`mandel`, and behind where the work is uneven (`nqueens`: Lin forks to a fixed
-depth, a thread per fork, where OpenMP's task scheduler balances the search) or
-where the C's inner loop is vectorised over an array and Lin's walks a list
-(`spectralnorm`, `collatz`).
+`mandel` and on the uneven `nqueens` search (its forks are balanced by a
+work-stealing pool, as OpenMP's tasks are), and behind where the C's inner loop
+is vectorised over an array and Lin's walks a list (`spectralnorm`, `collatz`).
 
 **Memory.** `seqs`, `binarytrees_distinct`, `omap` and `bst` are ahead or level
 on one core: compiled code allocates from an arena, rebuilds structures in place
@@ -126,9 +125,6 @@ the background for every later run (see [tiered compilation](../docs/drivers.md#
 
 - **`spectralnorm`, `collatz` against parallel C.** The C's inner loop runs over
   a flat array and is vectorised; Lin's walks a list.
-- **`nqueens` against parallel C.** Lin forks to a fixed depth with a thread per
-  fork; an uneven search tree needs a work-stealing scheduler (measured: deeper
-  fixed forking helps `nqueens` by 20% and costs `tak` and the tree builders more).
 - **`words` (about 5×), `knucleotide` (about 2×).** A list of characters, and a
   hash trie, against flat C memory.  `words` is also short enough (3 ms) that
   process start is most of Lin's time.

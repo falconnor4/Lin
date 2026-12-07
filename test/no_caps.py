@@ -35,6 +35,7 @@ SHIFT = re.compile(r"(?<![<\w])(\d+)[LU]*\s*<<\s*(\d{2,})\b")
 # (file, finding) -> why it is allowed to be what it is.  Exact first, then the pattern table, so
 # moving code does not churn this and one reason can cover a family.
 DECLARED = {
+    ("std/drivers/fn.c", ">= 64"): "the fork pool's spin before an idle worker yields its core (a pause, not a limit on any data)",
     ("std/drivers/fn.c", "name[64]"): "an FFI name read to match against the float rows: a longer name is no row (the read declines)",
     ("std/drivers/fn.c", "lit[64]"): "a float literal's text: a longer one makes the compiler decline, and the net computes it",
     ("std/drivers/fn.c", "> 4096"): "a parallel element loop's claim size, at most: a claim is about a sixteenth of a thread's share, and 4096 elements keep the last claims short enough to balance uneven elements (a claim's cost, not a size the data must fit)",

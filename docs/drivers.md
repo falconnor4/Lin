@@ -356,8 +356,19 @@ Compiled code computes a shared value once, as the net does.
 ### Parallelism
 
 - **Independent calls.** When a function's result combines two or more recursive
-  calls, as in `fib` or a tree traversal, they run on separate threads down to a
-  depth chosen from the thread count.
+  calls, as in `fib` or a tree traversal, they run in parallel. In a unit that
+  computes only numbers, each fork goes to one process-wide pool of worker
+  threads that balances the work by stealing. The forking call pushes one
+  branch onto its worker's queue and computes the other. An idle worker takes
+  the oldest task from another worker's queue, because that task is the
+  largest. A join whose task nobody took runs the task itself; a join whose
+  task was taken runs other pending work until the task is done. Since a fork
+  costs only a push and a pop, forks continue to `lg(threads) + 12` levels
+  (`LIN_FN_FORK_DEPTH` changes the 12), so lopsided trees such as
+  `bench/nqueens.lin` keep every core busy to the end. On 4 cores this took
+  nqueens from 123 ms to 49 ms, against 46 ms for C with OpenMP tasks. A unit
+  that builds data still starts a thread per fork down to `lg(threads) + 2`,
+  because its memory arena and guard belong to a thread.
 - **Maps.** A loop that builds a list from a list, each element by a call, is
   split into stretches that run on separate threads; each builds its part of the
   result, and the parts are joined in order.
@@ -379,7 +390,7 @@ Compiled code computes a shared value once, as the net does.
   associativity is assumed.
 
 All are checked to give the same answer at every thread count
-(`test/fn_compile.sh`).
+(`test/fn_compile.sh`, `test/fork_pool.sh`).
 
 ### Caching
 

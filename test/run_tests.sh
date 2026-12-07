@@ -232,6 +232,14 @@ else
 fi
 rm -f "$LA_LOG"
 
+# Tier 2.79855: compiled forks through the work-stealing pool, at every thread count (test/fork_pool.sh).
+FP_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/fork_pool.sh >"$FP_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 20)); echo "PASS test/fork_pool.sh ($(tail -1 "$FP_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fork_pool.sh"; cat "$FP_LOG"
+fi
+rm -f "$FP_LOG"
 # Tier 2.7985: what the function compiler reports, and the same unit not built twice (test/fn_explain.sh).
 FE_LOG=$(mktemp)
 if LIN_BIN="$LIN_BIN" bash test/fn_explain.sh >"$FE_LOG" 2>&1; then

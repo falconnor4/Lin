@@ -92,6 +92,91 @@ run:;
   return r;
 #endif
 }
+/* THE FORK POOL.  A compiled number-only unit forks its recursion's independent calls (fork_open).  It used to
+   start a thread per fork down to a fixed depth -- lg(threads) + 2 -- and join it: a tree as lopsided as
+   bench/nqueens.lin's then left most cores idle once their few large tasks were done (measured: 4 cores, 1.3x one
+   core's speed).  So forks go to ONE pool of workers for the process, shared by every unit, by WORK STEALING: a
+   fork is pushed on its worker's own deque and the forking call goes on with the other branch; an idle worker
+   takes the OLDEST task of another's deque (the largest piece); a join whose task was not taken runs it at once,
+   and one whose task was taken runs other pending work until it is done.  A fork is a push and a pop when no core
+   is idle, so forks can be many more -- the depth is lg(threads) + 12 (LIN_FN_FORK_DEPTH; measured on nqueens, fib
+   and tak: +6 too few for nqueens, +16 too many for fib) -- and the cores stay busy to the end.
+   Which core computes a task never changes its value: tasks are independent calls of pure functions.  (Units that
+   build data keep a thread per fork: their arena and guard are per thread -- DATA_RT.) */
+#include <sched.h>
+typedef struct LinT { void *(*fn)(void *); void *arg; int done; } LinT;
+typedef struct { pthread_mutex_t m; LinT **q; int top, bot, cap; } LinDq;
+static LinDq *ws_dq; static int ws_nw, ws_on;
+static __thread int ws_wid = -1;
+static pthread_mutex_t ws_m = PTHREAD_MUTEX_INITIALIZER, ws_entry = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ws_c = PTHREAD_COND_INITIALIZER;
+static LinT *ws_take(LinDq *q, int own) {           /* own: the newest (LIFO); a thief: the oldest */
+  LinT *t = NULL; pthread_mutex_lock(&q->m);
+  if (q->bot > q->top) t = own ? q->q[--q->bot] : q->q[q->top++];
+  if (q->top == q->bot) q->top = q->bot = 0;
+  pthread_mutex_unlock(&q->m); return t;
+}
+static void ws_run(LinT *t) { t->fn(t->arg); __atomic_store_n(&t->done, 1, __ATOMIC_RELEASE); }
+static int ws_steal(void) {
+  int w = ws_wid < 0 ? 0 : ws_wid;
+  for (int i = 1; i <= ws_nw; i++) { LinT *t = ws_take(&ws_dq[(w + i) % ws_nw], 0); if (t) { ws_run(t); return 1; } }
+  return 0;
+}
+static void ws_pause(int *spins) { if (++*spins >= 64) { *spins = 0; sched_yield(); } }
+static void *ws_worker(void *u) {
+  ws_wid = (int)(intptr_t)u;
+  for (;;) {
+    pthread_mutex_lock(&ws_m); while (!ws_on) pthread_cond_wait(&ws_c, &ws_m); pthread_mutex_unlock(&ws_m);
+    int spins = 0;
+    while (__atomic_load_n(&ws_on, __ATOMIC_ACQUIRE)) {
+      LinT *t = ws_take(&ws_dq[ws_wid], 1);
+      if (t) ws_run(t); else if (!ws_steal()) ws_pause(&spins);
+    }
+  }
+  return NULL;
+}
+/* (exported: a unit calls these -- see the numeric header in compile_fn_ex1) */
+static int ws_depth(void) { const char *e = getenv("LIN_FN_FORK_DEPTH"); int d = e ? atoi(e) : 12; return d < 0 ? 0 : d; }   /* (forks below lg(threads)) */
+int lin_ws_begin(int threads) {                     /* 1: forks go to the pool until lin_ws_end */
+  if (threads < 2 || pthread_mutex_trylock(&ws_entry)) return 0;   /* (another entry has it: this one runs alone) */
+  if (!ws_dq) {
+    ws_dq = calloc((size_t)threads, sizeof *ws_dq);
+    if (!ws_dq) { pthread_mutex_unlock(&ws_entry); return 0; }
+    for (int i = 0; i < threads; i++) pthread_mutex_init(&ws_dq[i].m, NULL);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, (size_t)256 << 20);
+    ws_nw = 1;                                       /* (worker 0 is the caller) */
+    for (int i = 1; i < threads; i++) { pthread_t t; if (pthread_create(&t, &at, ws_worker, (void *)(intptr_t)i)) break; pthread_detach(t); ws_nw++; }
+    pthread_attr_destroy(&at);
+  }
+  if (ws_nw < 2) { pthread_mutex_unlock(&ws_entry); return 0; }
+  ws_wid = 0;
+  pthread_mutex_lock(&ws_m); __atomic_store_n(&ws_on, 1, __ATOMIC_RELEASE); pthread_cond_broadcast(&ws_c); pthread_mutex_unlock(&ws_m);
+  return 1;
+}
+void lin_ws_end(void) {
+  __atomic_store_n(&ws_on, 0, __ATOMIC_RELEASE); ws_wid = -1;
+  pthread_mutex_unlock(&ws_entry);
+}
+int lin_ws_push(LinT *t, void *(*fn)(void *), void *arg) {   /* 0: not queued, and the caller computes it */
+  if (ws_wid < 0 || !__atomic_load_n(&ws_on, __ATOMIC_ACQUIRE)) return 0;
+  t->fn = fn; t->arg = arg; t->done = 0;
+  LinDq *q = &ws_dq[ws_wid]; pthread_mutex_lock(&q->m);
+  if (q->bot == q->cap) {
+    int nc = q->cap ? q->cap * 2 : 64; LinT **n = realloc(q->q, sizeof *n * (size_t)nc);
+    if (!n) { pthread_mutex_unlock(&q->m); return 0; }
+    q->q = n; q->cap = nc;
+  }
+  q->q[q->bot++] = t; pthread_mutex_unlock(&q->m);
+  return 1;
+}
+void lin_ws_join(LinT *t) {
+  int spins = 0;
+  while (!__atomic_load_n(&t->done, __ATOMIC_ACQUIRE)) {
+    LinT *o = ws_take(&ws_dq[ws_wid], 1);           /* (its own pending work first: t itself, if no one took it) */
+    if (o) { ws_run(o); continue; }
+    if (!ws_steal()) ws_pause(&spins);
+  }
+}
 #include <time.h>
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 #define DBG(...) do { if (dbg) { fprintf(stderr, "fn: " __VA_ARGS__); fflush(stderr); } } while (0)
@@ -1385,7 +1470,7 @@ static int emit_region(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
   }
   for (int f = 0; f < nf && ok; f++) {             /* (joined before the expression: it is where they are used) */
     int k = fsite[f], v = nvar++;
-    put(b, "int64_t v%d = sp%d_ ? (pthread_join(t%d_, 0), LIN_JOINED, s%d_.r) : %s; ", v, k, k, k, fcall[f].s);
+    put(b, "int64_t v%d = sp%d_ ? (LIN_JOIN(t%d_), s%d_.r) : %s; ", v, k, k, k, fcall[f].s);
     ((Expr *)fx[f])->var = v; ((Expr *)fx[f])->vscope = fscope;
   }
   tailpos = tp;
@@ -1593,7 +1678,7 @@ static void rc_share_params(Buf *b, int f, const Expr *x, const char *arr, const
 }
 /* A TASK: x on a new thread (while `d < dmax`), as a function of the parameters and the locals it reads.
    Writes the start to b; `call` gets the same computation made here, for when no thread was started.
-   Returns the site's number: the join is `sp<k>_ ? (pthread_join(t<k>_, 0), LIN_JOINED, s<k>_.r) : <call>`. */
+   Returns the site's number: the join is `sp<k>_ ? (LIN_JOIN(t<k>_), s<k>_.r) : <call>` (THE FORK POOL). */
 static int fork_open(Buf *b, Buf *pre, const Expr *x, int budget, Buf *call, int *ok) {
   int np = site_np(), k = nsite++;
   const Expr **cap = NULL; int nc = 0;
@@ -1611,7 +1696,7 @@ static int fork_open(Buf *b, Buf *pre, const Expr *x, int budget, Buf *call, int
   put(pre, "%s", sb.s); free(sb.s);
   put(b, "S%d s%d_ = { {", k, k); plistn(b, 0, np); put(b, "%s}, {", np ? "" : "0");
   for (int c = 0; c < nc; c++) put(b, "%sv%d", c ? ", " : "", cap[c]->var);
-  put(b, "%s}, d, 0 }; pthread_t t%d_; ", nc ? "" : "0", k);
+  put(b, "%s}, d, 0 }; LinT t%d_; ", nc ? "" : "0", k);
   {                                     /* (counted: what both threads will read is marked shared first) */
     Buf sh = nbuf(64);
     if (emitting >= 0) rc_share_params(&sh, emitting, x, NULL, NULL);
@@ -1619,7 +1704,7 @@ static int fork_open(Buf *b, Buf *pre, const Expr *x, int budget, Buf *call, int
     if (sh.len) put(b, "if (d < dmax) { %s} ", sh.s);
     free(sh.s);
   }
-  put(b, "int sp%d_ = d < dmax && !pthread_create(&t%d_, &attr, run%d, &s%d_); ", k, k, k, k);
+  put(b, "int sp%d_ = d < dmax && LIN_SPAWN(t%d_, run%d, &s%d_); ", k, k, k, k);
   put(call, "site%d(", k); plistn(call, 0, np);
   for (int c = 0; c < nc; c++) put(call, "%sv%d", np || c ? ", " : "", cap[c]->var);
   put(call, "%sd)", np || nc ? ", " : "");
@@ -1644,7 +1729,7 @@ static int par_group(Buf *b, Buf *pre, const Expr **xs, int n, Buf *names, int b
   for (int i = 0; ok && i < n; i++) {
     if (site[i] >= 0) {
       int k = site[i];
-      put(b, "int64_t x%d_ = sp%d_ ? (pthread_join(t%d_, 0), LIN_JOINED, s%d_.r) : %s; ", k, k, k, k, names[i].s);
+      put(b, "int64_t x%d_ = sp%d_ ? (LIN_JOIN(t%d_), s%d_.r) : %s; ", k, k, k, k, names[i].s);
       names[i].len = 0; names[i].s[0] = 0;
       put(&names[i], "x%d_", k);
     } else {
@@ -2390,7 +2475,7 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
     }
     for (int f = 0; f < nf && ok; f++) {
       int k = fsite[f], v = nvar++;
-      put(b, "int64_t v%d = sp%d_ ? (pthread_join(t%d_, 0), LIN_JOINED, s%d_.r) : %s; ", v, k, k, k, fcall[f].s);
+      put(b, "int64_t v%d = sp%d_ ? (LIN_JOIN(t%d_), s%d_.r) : %s; ", v, k, k, k, fcall[f].s);
       ((Expr *)fx[f])->var = v; ((Expr *)fx[f])->vscope = fscope;
     }
     let_chain = 1; tailpos = tp; ok = ok && emitx(b, pre, body, par, budget - 1); tailpos = 0; let_chain = 0;
@@ -4341,7 +4426,14 @@ static const char *DATA_RT =
   /* a result through its destination: LIN_PUT stores it only if it is not there already (a block rebuilt in place
      is, and storing it again would hold up the next load of that slot); LIN_SET is for a value that is new */
   "#define LIN_PUT(d, x) ({ int64_t x_ = (x); if (*(d) != x_) *(d) = x_; 0L; })\n"
-  "#define LIN_SET(d, x) (*(d) = (x), 0L)\n";
+  "#define LIN_SET(d, x) (*(d) = (x), 0L)\n"
+  /* (a fork: a thread of its own -- see THE FORK POOL for why numeric units differ) */
+  "typedef pthread_t LinT;\n#define LIN_SPAWN(t, f, a) !pthread_create(&(t), &attr, f, a)\n#define LIN_JOIN(t) (pthread_join(t, 0), LIN_JOINED)\n#define LIN_WS 0\n";
+/* (a number-only unit's forks: THE FORK POOL, in this driver) */
+static const char WS_RT[] =
+  "typedef struct LinT { void *(*fn)(void *); void *arg; int done; } LinT;\n"
+  "extern int lin_ws_begin(int); extern void lin_ws_end(void); extern int lin_ws_push(LinT *, void *(*)(void *), void *); extern void lin_ws_join(LinT *);\n"
+  "#define LIN_SPAWN(t, f, a) lin_ws_push(&(t), f, a)\n#define LIN_JOIN(t) (lin_ws_join(&(t)), 0)\n#define LIN_WS 1\n";
 
 /* A CAPTURED VALUE IS COMPUTED ONCE.  A function specialised to a closure has the closure's variables in its
    body; one that is an EXPRESSION of the enclosing function's parameters -- `(av n u)` in
@@ -5171,7 +5263,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
       if (kt_on) put(&b, "static const int64_t *lin_kt;\n");
       if (data && getenv("LIN_FN_POISON")) put(&b, "#define LIN_POISON 1\n");
       if (data && getenv("LIN_FN_STATS")) put(&b, "#define LIN_STATS 1\n");   /* (blocks built and freed, per size: is memory the live data?) */
-      if (data) put(&b, "%s", DATA_RT); else put(&b, "#define LIN_ENTER\n#define LIN_LEAVE\n#define LIN_TASK_START(ss)\n#define LIN_JOINED 0\nint lin_fn_aborted;\n");
+      if (data) put(&b, "%s", DATA_RT); else put(&b, "#define LIN_ENTER\n#define LIN_LEAVE\n#define LIN_TASK_START(ss)\n#define LIN_JOINED 0\nint lin_fn_aborted;\n%s", WS_RT);
       size_t proto_at = b.len; int ngen = 0;          /* (the prototypes go here once every shape is known: see gen_data_fns) */
       { Buf db = nbuf(256);                            /* (written first: a drop function may call for another datatype's) */
       for (; data && ngen < ndrop; ngen++) gen_data_fns(&db, ngen);   /* (drop_fn may add datatypes while these are written; a unit without data has no allocator to free into) */
@@ -5276,10 +5368,10 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         put(&b, "int64_t lin_fn_entry(const int64_t *a, int threads) {\n");
         for (int i = 0; i < arity; i++) put(&b, "  int64_t p%d = a[%d];\n", i, i);
         if (has_red) red_run(&b, &red, 0, "threads", "return acc;");
-        /* the depth that keeps about four tasks per thread in flight */
-        put(&b, "  if (%d && threads > 1) { int lg = 0; while ((1 << lg) < threads) lg++; dmax = lg + 2;\n", nsite);
-        put(&b, "    pthread_attr_init(&attr); pthread_attr_setstacksize(&attr, (size_t)256 << 20); return fp(");
-        plist(&b, 0); put(&b, "%s0); }\n  return f0(", arity ? ", " : ""); plist(&b, 0); put(&b, ");\n}\n");
+        /* forks to the pool (THE FORK POOL) down to a depth that leaves thousands of tasks per thread for the stealing */
+        put(&b, "  if (%d && threads > 1 && lin_ws_begin(threads)) { int lg = 0; while ((1 << lg) < threads) lg++; dmax = lg + %d;\n", nsite, ws_depth());
+        put(&b, "    int64_t r_ = fp("); plist(&b, 0); put(&b, "%s0); lin_ws_end(); return r_; }\n  return f0(", arity ? ", " : "");
+        plist(&b, 0); put(&b, ");\n}\n");
         DBG("compiling (%d function%s, arity %d, %d parallel site%s):\n%s\n", nfun, nfun == 1 ? "" : "s", arity, nsite, nsite == 1 ? "" : "s", b.s + strlen(LIN_I64_SRC));
         r = compile_src(b.s, arity, funs[0].body->kind, (Shape){ 1, NULL });
         if (r) r->strict = funs[0].strict;
