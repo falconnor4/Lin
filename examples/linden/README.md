@@ -12,6 +12,7 @@ make all
 |------|---------------|
 | `leaves.lin` | A complete 2D game in about 80 lines: move a basket to catch falling leaves |
 | `garden.lin` | The [tutorial](../../docs/linden-tutorial.md) game: sprites, a PNG, sound, lives and a score |
+| `moss.lin` | A grid game whose clearing is a vector in the world: walk to plant moss, keep the frost away; try it with `LINDEN_REWIND=120` |
 | `wisps.lin` | A first-person shooter whose ray caster is written in Lin |
 | `three.lin` | A 3D scene rendered per pixel by a shader written in Lin, on the GPU where there is one |
 | `courtyard.lin` | A 3D game on the 3D engine: meshes, a baked light field, orbs to gather |
