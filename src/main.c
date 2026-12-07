@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 #include "lin.h"
 #include <stdlib.h>
+#include <dlfcn.h>
 #include <string.h>
 #include <time.h>
 #include <limits.h>
@@ -1192,6 +1193,16 @@ static int resolve_path(const char *rel, char *out, size_t out_sz) {
   return 0;
 }
 
+/* A LIBRARY, FOUND AS A SOURCE FILE IS (std/ffi.lin's load_lib): `std/...` in the configured standard library,
+   else beside the file being read, else from the working directory -- so a game that loads std/linden runs from
+   any directory, as its `(load "std/linden/linden.lin")` does.  Exported for the FFI: an effect like dlopen. */
+int64_t lin_dlopen(const char *rel) {
+  char full[PATH_MAX];
+  void *h = NULL;
+  if (rel && resolve_path(rel, full, sizeof full)) h = dlopen(full, RTLD_NOW | RTLD_GLOBAL);
+  if (!h && rel) h = dlopen(rel, RTLD_NOW | RTLD_GLOBAL);
+  return (int64_t)(intptr_t)h;
+}
 static int load_file(const char *path);
 /* LAZY MODULES.  A module whose top-level forms only DEFINE (definitions, namespaces, exports, loads, opens) has
    no effect until a program names something it defines, so the prelude does not parse it: a cheap scan of its

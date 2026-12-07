@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test/linden_courtyard.sh: Linden's 3D engine (examples/linden/linden3d.{c,lin}) and its light field, headless.
+# test/linden_courtyard.sh: Linden's 3D engine (std/linden/linden3d.{c,lin}) and its light field, headless.
 #   * courtyard.lin starts -- its light field baked by the Lin bake, its meshes and texture uploaded -- and renders
 #     frames at the size LINDEN_RES asks (a frame of size 0 0 is the window's), walking as its keys say;
 #   * THE LIGHT FIELD CARRIES COLOUR: with the sun's direct light off, the sand at the foot of the red wall is
@@ -9,7 +9,7 @@
 #   * the sun's map of what stands still is kept from frame to frame, and the frame is the one drawn afresh.
 set -u
 LIN_BIN=${LIN_BIN:-./lin}
-[ -f examples/linden/linden.so ] || { echo "linden_courtyard: SKIP (no plugin: make linden)"; exit 0; }
+[ -f std/linden/linden.so ] || { echo "linden_courtyard: SKIP (no plugin: make linden)"; exit 0; }
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 fail() { echo "linden_courtyard: FAIL ($1)"; exit 1; }
 ppm_px() {   # ppm_px <file> <x> <y>: "r g b" of a P6 file's pixel

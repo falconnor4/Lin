@@ -10,8 +10,8 @@
 lin_test_env "${1:-}" "${2:-}" || exit 1
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 FRAMES=90
-if [ ! -f examples/linden/linden.so ]; then
-  make -s examples/linden/linden.so >/dev/null 2>&1 || { echo "linden_turn: SKIP (examples/linden/linden.so cannot be built)"; exit 0; }
+if [ ! -f std/linden/linden.so ]; then
+  make -s std/linden/linden.so >/dev/null 2>&1 || { echo "linden_turn: SKIP (std/linden/linden.so cannot be built)"; exit 0; }
 fi
 render() {   # tag, game, frames, env... -> $TMP/<tag>.ppm, the debug log in $TMP/<tag>.log
   local tag=$1 game=$2 frames=$3; shift 3

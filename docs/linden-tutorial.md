@@ -8,11 +8,12 @@ and running it in the browser.
 You need Lin built with the Linden plugin. From the repository root:
 
 ```bash
-make all linden
+make all
 ```
 
 Every step below is a complete program. Save it as `my_garden.lin` in
-`examples/linden/` and run it from the repository root:
+`examples/linden/` (where the assets it loads are) and run it from the
+repository root:
 
 ```bash
 ./lin examples/linden/my_garden.lin
@@ -31,7 +32,7 @@ with `nil`:
 
 ```scheme
 (load "std/std.lin")
-(load "linden.lin")
+(load "std/linden/linden.lin")
 
 (define W 160)
 (define H 120)
@@ -255,6 +256,6 @@ To publish your game with the repository's GitHub Pages site, add it to the
 - `examples/linden/courtyard.lin` is a 3D game on Linden's 3D engine: meshes, a
   sun with shadows, glowing orbs that light what is near them, and a light field
   baked by a shader written in Lin. The engine's section of
-  `examples/linden/README.md` explains how it fits together.
-- `examples/linden/linden.lin` lists every drawing command, sound and input, and
-  `examples/linden/linden3d.lin` every 3D one.
+  `std/linden/README.md` explains how it fits together.
+- `std/linden/linden.lin` lists every drawing command, sound and input, and
+  `std/linden/linden3d.lin` every 3D one.

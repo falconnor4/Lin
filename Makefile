@@ -31,25 +31,26 @@ plugins: $(DRIVERS)
 	  $(CC) -O2 -Wall -Wextra -std=c99 -Werror=implicit-function-declaration -fPIC -shared $(VULKAN_CFLAGS) -o $$n $$d -ldl -lm -lpthread -lffi || exit 1; \
 	done
 
-# Build core + plugins (trusted working-tree path).
-all: lin plugins
+# Build core + plugins + Linden (trusted working-tree path).
+all: lin plugins linden
 
-# Linden, the game engine (examples/linden): its plugin, loaded by path from the repository root.
-# With the X11 headers it opens a window; without them it builds headless (PPM frames, scripted keys).
-linden: lin examples/linden/linden.so
-LINDEN_SRC = examples/linden/linden.c examples/linden/linden3d.c
-examples/linden/linden.so: $(LINDEN_SRC) examples/linden/linden3d.h src/lin.h
+# Linden, the game engine (std/linden): a module of the standard library with a plugin of its own, found where
+# the library is (std/ffi.lin's load_lib resolves `std/...` as a load does).  With the X11 headers it opens a
+# window; without them it builds headless (PPM frames, scripted keys).  The games are in examples/linden.
+linden: lin std/linden/linden.so
+LINDEN_SRC = std/linden/linden.c std/linden/linden3d.c
+std/linden/linden.so: $(LINDEN_SRC) std/linden/linden3d.h src/lin.h
 	@if printf '#include <X11/Xlib.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lX11 2>/dev/null; then \
-	  $(CC) -O3 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -o $@ $(LINDEN_SRC) -lm -lpthread -lX11; \
+	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -o $@ $(LINDEN_SRC) -lm -lpthread -lX11; \
 	else echo "linden: no X11 headers, building headless"; \
-	  $(CC) -O3 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -DLINDEN_NO_X11 -o $@ $(LINDEN_SRC) -lm -lpthread; fi
+	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -DLINDEN_NO_X11 -o $@ $(LINDEN_SRC) -lm -lpthread; fi
 
 # Build ./lin from the WORKING TREE and run the full suite against it.
 # This is the trusted dev path: unlike `nix flake check`/`nix run .#test`
 # (which only see git-committed content - see note below), it observes
 # uncommitted edits - no dirty-tree staleness.
-# (Linden's plugin too: it is untracked, and the linden_* suites load whatever examples/linden/linden.so is there)
-test: all linden
+# (Linden's plugin too: it is untracked, and the linden_* suites load whatever std/linden/linden.so is there)
+test: all
 	LIN_BIN=./lin test/run_tests.sh
 
 # PAUSED: the bootstrap's parity scoreboard (./lin against bin/lin-boot, the self-hosted compiler in
@@ -71,6 +72,6 @@ bench:
 	nix run .#benchmarks
 
 clean:
-	rm -rf lin result test/line_binary.line std/drivers/*.so
+	rm -rf lin result test/line_binary.line std/drivers/*.so std/linden/linden.so
 
 .PHONY: build test test-boot parity nix-test bench clean all plugins linden

@@ -1,7 +1,7 @@
 /* Linden -- a small game engine for Lin.  THIS FILE DOES NOT LIVE IN std/: an engine is an application's,
- * not the standard library's.  A program loads it by path (examples/linden/linden.lin does this):
+ * not the standard library's.  A program loads it by path (std/linden/linden.lin does this):
  *
- *     (load_lib "examples/linden/linden.so")
+ *     (load_lib "std/linden/linden.so")
  *
  * Natively that dlopens this file's shared object, whose constructor registers the calls below; in a
  * static build (the browser) the same line starts the copy linked in.  Nothing else differs.

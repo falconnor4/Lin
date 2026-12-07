@@ -20,7 +20,7 @@
 ; is `update`, a pure function of the world and the keys.
 ; ==============================================================================
 (load "std/std.lin")
-(load "linden.lin")
+(load "std/linden/linden.lin")
 
 (define W 160)
 (define H 120)

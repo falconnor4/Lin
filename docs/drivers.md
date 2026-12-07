@@ -45,7 +45,10 @@ programs rely on (`arith`, `readback`, `fn`); the others are opt-in.
 | `get_driver` | Name of the active driver |
 
 A driver that is not part of the standard library can be loaded by path with
-`load_lib` and then registered by name; `examples/linden/` does this.
+`load_lib` and then registered by name; `std/linden/` does this. `load_lib`
+finds a relative path as `load` does: a `std/...` path in the configured
+standard library, then beside the file being read, then from the working
+directory.
 
 ## The drivers
 

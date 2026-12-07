@@ -1,0 +1,354 @@
+# Linden
+
+Linden is a small game engine for Lin. A game is a value and two pure functions of
+it: one says what the value looks like, the other what it becomes given the input
+of that moment. Linden draws the picture, hands back the input, and keeps none of
+the game's state. The same program runs in an X11 window, headless, or in a web
+page.
+
+```scheme
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+
+(define draw   (\s <a frame>))
+(define update (\s (\keys <the next state>)))
+(game draw update start)
+```
+
+`examples/linden/leaves.lin` is a complete game in about 80 lines: move a basket
+to catch falling leaves. `examples/linden/three.lin` is a 3D scene: a tree of
+Gaussian splats on a checkered ground, rendered per pixel by a shader written in
+Lin that runs on the GPU (see [3D, and the GPU](#3d-and-the-gpu)).
+`examples/linden/garden.lin` uses sprites (pixel art and a PNG) and sound, and
+[docs/linden-tutorial.md](../../docs/linden-tutorial.md) builds it up from an empty
+file: start there for your first game.
+
+## Files
+
+Linden is a module of the standard library. The engine is here, in `std/linden/`;
+the games are in [`examples/linden/`](../../examples/linden).
+
+| File | Contents |
+|------|----------|
+| `linden.lin` | The Lin side: `game`, `run`, the drawing commands, keys and mouse |
+| `linden.c` | The plugin: a rasteriser into a `0xRRGGBB` buffer, shown in a window, a PPM file or a canvas |
+| `linden3d.lin` | The 3D engine, Lin side (`l3.`): scene commands, mesh builders, the light-field bake |
+| `linden3d.c` | The 3D renderer: a threaded rasteriser, shadows, the light field, fog, bloom, tone mapping |
+
+A game loads `std/linden/linden.lin` (and `std/linden/linden3d.lin` for 3D). Both
+paths, and the plugin `std/linden/linden.so`, are found in the configured
+standard library (`LIN_STD_DIR`), so a game runs from any directory.
+
+## Running
+
+From the repository root:
+
+```bash
+make linden
+```
+
+```bash
+./lin examples/linden/leaves.lin
+```
+
+`make linden` (part of `make all`) builds the plugin with X11 when its headers
+are present, and a headless-only plugin otherwise.
+
+Headless runs are how a game is tested and timed. There is no pacing, and the
+input can be scripted:
+
+```bash
+LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/leaves.lin
+```
+
+| Variable | Meaning |
+|----------|---------|
+| `LINDEN_HEADLESS=1` | No window (also the default when there is no display) |
+| `LINDEN_FRAMES=n` | Quit after `n` frames |
+| `LINDEN_KEYS=m0,m1,...` | The keys of frame 0, 1, ...; the last one repeats |
+| `LINDEN_PPM=path` | Write the last frame (`%d` in the path writes every frame) |
+| `LINDEN_FPS=n` | The window's frame rate (default 60; `0`: uncapped) |
+| `LINDEN_RES=WxH` | The size a frame of size `0 0` takes: the window's starting size, or a headless run's (default 1280x720 in a window, 640x360 headless) |
+| `LINDEN_STATS=1` | Print what each frame cost, stage by stage |
+| `LINDEN_THREADS=n` | The 3D renderer's threads (default: the CPU's) |
+| `LINDEN_SHADOW=n` | The sun's shadow map, `n` x `n` texels (default 2048) |
+| `LINDEN_SHADOW_NOKEEP=1` | Draw the whole shadow map every frame instead of keeping what stands still (a check: the frames are the same) |
+| `LINDEN_SCALE=n` | Window pixels per frame pixel |
+| `LINDEN_WAV=path` | Headless: write everything the game played as a WAV file |
+| `LINDEN_AUDIO=0` | In a window: play no sound (sound goes through ALSA, loaded when a game first plays one) |
+
+## In the browser
+
+```bash
+make all
+```
+
+```bash
+nix shell nixpkgs#emscripten -c web/build.sh examples/linden/leaves.lin
+```
+
+Then serve `web/` with any static file server and open `linden.html`. The build
+runs the game headless first to compile its functions ahead (WebAssembly cannot
+load native code at run time), links Linden in, and copies the game into
+`web/dist/games/`, with `examples/linden/assets/` packed in. The page runs one
+frame of the game per animation frame, with the keyboard, a gamepad, on-screen
+touch buttons (on touch screens) and the mouse as input. Sound starts with the
+Start button, since browsers only play it after a click.
+
+The build makes two engines: `lin.js`, on one thread, and `lin-mt.js`, which
+splits a compiled loop such as `three.lin`'s per-pixel shader across Web Workers.
+Threads need a page that is cross-origin isolated. A server that sends the
+`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers gives
+that. On a host that cannot, such as GitHub Pages, `web/coi.js` registers a
+service worker that adds them and reloads the page once. The page picks
+`lin-mt.js` when it is isolated and `lin.js` when it is not, and both draw the
+same pixels. In Chromium on a 4-core machine, `three.lin` takes 12 ms of Lin a
+frame on one thread and 5 to 6 ms on four.
+
+To run a game under Node, frame by frame, the way the page does:
+
+```bash
+LIN_WEB_MT=1 LINDEN_FRAMES=6 LINDEN_PPM=frame.ppm node web/run.mjs web/dist examples/linden/three.lin
+```
+
+`LIN_WEB_MT=1` picks the threaded engine, and `LINDEN_PPM` gets the last frame.
+
+## A frame
+
+A frame is a list of drawing commands, and every command takes the rest of the
+frame as its last argument, so a scene is commands nested in drawing order and
+ended by `nil`:
+
+```scheme
+(frame W H (clear sky (rect x y 24 6 orange (number 4 4 score 1 white nil))))
+```
+
+| Command | Draws |
+|---------|-------|
+| `(clear c r)` | The whole frame in one colour |
+| `(rect x y w h c r)`, `(box x y w h c r)` | A filled or outlined rectangle |
+| `(line x0 y0 x1 y1 c r)` | A line |
+| `(disc x y rad c r)` | A filled circle |
+| `(tri x0 y0 x1 y1 x2 y2 c r)` | A filled triangle |
+| `(number x y n s c r)`, `(text x y "str" s c r)`, `(glyph x y ch s c r)` | Digits and text, `s` pixels per dot |
+| `(image x y w h pixels r)` | A `w` by `h` block of pixels: a vector of colours, row by row |
+
+Coordinates are integers and colours are `0xRRGGBB` numbers (`rgb r g b` builds
+one).
+
+## Sprites
+
+Sprites are pictures made once when a game starts and then drawn by number. Give
+`game_with` (or `run_with`) a list of them; they are numbered from 0 in that order:
+
+```scheme
+(define sprites (list2
+  (art "..e.e../.eeeee./..e6e../...8...")        ; 0: pixel art, rows split by /
+  (png "examples/linden/assets/hive.png")))      ; 1: a PNG file
+(game_with sprites draw update start)
+```
+
+In pixel art, `0`-`9` and `a`-`f` are the palette (black, white, dark grey, light
+grey, red, orange, yellow, light green, green, dark green, sky blue, blue, navy,
+purple, pink, brown) and `.` or a space is see-through. PNGs may be grey, RGB,
+RGBA or palette, 8 bits a channel or palette 1 to 8 bits, not interlaced; a pixel
+less than half opaque is see-through.
+
+| Command | Draws |
+|---------|-------|
+| `(sprite x y id r)` | Sprite `id` with its top left at `x y` |
+| `(sprite_at x y id flags s r)` | The same, `flip_x` and/or `flip_y` (added), `s` pixels per pixel |
+
+## Sound
+
+A sound is a command in the frame it starts in:
+
+| Command | Plays |
+|---------|-------|
+| `(sound wave f0 f1 ms vol r)` | `wave` (`square`, `triangle`, `saw`, `noise`) sliding from `f0` to `f1` Hz over `ms` milliseconds, `vol` percent loud |
+| `(coin r)`, `(jump r)`, `(hit r)`, `(boom r)` | Ready-made effects |
+
+Any number of sounds mix. In a window they play through ALSA, in the browser
+through Web Audio, and headless `LINDEN_WAV` records them. A part of a scene is a function that takes the rest too, which keeps a
+frame a chain of calls the compiler turns into code.
+
+## Input
+
+`keys` holds the buttons down now and, shifted by 8, the ones pressed since the
+last frame: `(down keys key_left)`, `(pressed keys key_start)`.
+
+| Key | Buttons |
+|-----|---------|
+| `key_left`, `key_right`, `key_up`, `key_down` | Arrows, WASD |
+| `key_a`, `key_b` | Space or Z; X or Shift |
+| `key_start` | Enter |
+| `key_quit` | Escape, closing the window, or the end of a headless run |
+
+`(mouse)` and `(ticks)` are effects too, read with `io_wait`.
+
+## More than one effect a frame
+
+`game` is `run` with one frame per turn. A turn is any effect that ends in
+`io_next` (the next state) or `io_done`, so a game can print, read files or call
+other C functions between frames:
+
+```scheme
+(define turn (\s (play (draw s) (\keys
+  (if (down keys key_quit) io_done (io_print (score s) (io_next (update s keys))))))))
+(run turn start)
+```
+
+## The 3D engine
+
+`linden3d.lin` and `linden3d.c` make Linden a 3D engine in the manner of the early
+2000s: meshes with materials and textures, a sun with soft shadows, point lights,
+sky, fog, bloom and a filmic tone curve, at whatever size the window is. Its
+indirect light is a **light field**: a grid of probes over the level, each holding
+the light arriving there from every direction as spherical harmonics, baked once
+and read by every pixel, static or moving. Hedgehog-style lighting, in short: the
+bounce of a red wall reaches the sand in front of it, and a character walking past
+picks it up too.
+
+A game describes its world once and then, each frame, only what is where:
+
+```scheme
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(load "linden3d.lin")
+
+(define ground (\_ (l3.box (array 0 0.0) 0.0 -0.5 0.0 10.0 0.5 10.0)))
+(define LF (l3.bake (l3.add_tris (array 0 0.0) (ground 0) 0.7 0.7 0.7 0.0 0.0 0.0)
+                    (l3.params ...grid, sun, sky...) 2))
+
+(define setup (l3.seq                       ; effects in order, each without its continuation
+  (cons (l3.material 0 0.7 0.7 0.7 -1 0.0 0.0 0.0 0.1 16.0 1.0)
+  (cons (l3.mesh 0 0 (ground 0))
+  (cons (l3.lightfield LF)
+  nil)))))
+
+(define draw (\s (linden.frame 0 0
+  (l3.camera 0.0 2.0 -6.0 0.0 -0.2 60.0     ; or l3.follow: a camera behind a point
+  (l3.sun 0.4 0.8 -0.3 2.6 2.4 2.1
+  (l3.draw 0 -1 0.0 0.0 0.0 0.0 0.0 0.0 1.0
+  (l3.render 0 0 0 0 nil))))))))
+
+(l3.game setup draw (\s (\keys s)) 0)
+```
+
+A frame of size `0 0` is the window's own size: there is no internal resolution,
+and resizing the window resizes the render. Commands after `l3.render` draw over
+it, so a HUD is ordinary 2D drawing. `examples/linden/courtyard.lin` is a whole
+game; `linden3d.lin`'s header lists every command.
+
+**The renderer** (`linden3d.c`) runs on the CPU's threads, in bands of rows. Each
+render transforms and culls the meshes drawn, clips them at the near plane,
+rasterises a G-buffer (depth, normal, uv, material), and renders the sun's shadow
+map. Each pixel is then shaded by the light field's irradiance for its normal,
+the sun through a 3x3 PCF of the shadow map, the point lights and a Blinn-Phong
+highlight, and fogged toward the sun. Bloom and the tone curve follow, then sRGB.
+At 640x360 the courtyard renders in about 10.5 ms a frame on four cores (it was 14):
+
+* **The shadow map keeps what stands still.** The draws that are where they were
+  last frame are drawn into a kept map once; each frame copies back only what
+  last frame's moving draws covered and draws the moving ones over it. The map is
+  drawn again only when the sun's box moves (it is snapped to a sixteenth of its
+  size), a mesh is uploaded, or a different set of draws stands still. That stage
+  went from 2.3 ms to 0.5. `LINDEN_SHADOW_NOKEEP=1` draws it all every frame, and
+  the test checks that the frames are the same, frame by frame.
+* **The light field is read at half the columns.** Its light is soft, so the even
+  pixels look it up, and an odd pixel between two of the same surface (material,
+  depth and normal) takes their mean. At an edge, it looks the field up itself.
+* **The threads are kept.** Making and joining them for each of a frame's ten or
+  so parallel loops cost most of a millisecond. (In a page they are still made per
+  loop: they are workers of the pool that compiled units draw on too.)
+
+**The bake is a shader written in Lin** (`l3.bake`). It works per probe and ray:
+it finds the nearest triangle, then the sun's light on it (with a shadow ray), its
+colour and the field so far. Each probe-and-ray is independent, so the function
+compiler runs the loop as one kernel on the GPU, or across the threads. A second
+loop projects each probe's rays onto nine SH coefficients a channel, and a
+probe whose rays mostly meet backfaces (one inside a wall) is marked and not
+used. Two bounces are a recursion, so the bounce is compiled once. Write it as
+`linden3d.lin`'s header says (WRITING IT SO IT COMPILES): the bake as a top-level
+value, and geometry built by loops.
+
+The courtyard starts in about 1.3 s (it was 5.5): the bake takes about 0.3 s to
+compile from the cache and 0.5 s to run. Four things made the difference:
+
+* Each builder (`box`, `cylinder`, `sphere`) loops over its vertices' numbers, not
+  their 8 attributes written out. Every builder is expanded where it is used, and
+  the setup's expansion went from 377k terms to 60k.
+* The function compiler reads a numeral the net already holds from its structure.
+  Before, it applied the numeral to the cell markers bit by bit, and every
+  operator's index was read that way. One compile attempt allocated 1.5 GB.
+* The bake hands over fixed-point integers (the value times 1024). A top-level
+  value lives in the net, where a float's bits are a chain of 64 cells and these
+  numbers need about 17. The light field went from 6.1M nodes to 1.0M.
+* The light field reaches the plugin flat, as the rest of a list after a leading
+  word (the scale).
+
+Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
+a compiled kernel), dynamic objects as meshes and the static world as Gaussian
+splats, and the engine moving into Lin's standard library.
+
+## 3D, and the GPU
+
+A 3D game renders its own picture and draws it with `image`. The picture is a
+vector built one pixel at a time:
+
+```scheme
+(define tab (\cam (\i (\n (\acc
+  (if (eq i n) acc (tab cam (add i 1) n (apush acc (shade cam i)))))))))
+(image 0 0 W H (tab cam 0 (mul W H) (array 0 0)) rest)
+```
+
+`shade` is the shader: an ordinary Lin function of the pixel's index and of
+values the whole frame shares (the camera, a vector of splats). Nothing marks it
+as one. Each pixel is independent of the others, so the function compiler
+(`std/drivers/fn.c`, A LOOP WHOSE STEPS ARE INDEPENDENT) writes the loop as a
+GLSL compute kernel generated from the same definitions. The gpu driver
+(`std/drivers/gpu.c`, KERNELS) compiles it with `glslangValidator` and runs it
+through Vulkan. Without a device, or for a loop too small to be worth a dispatch
+(`LIN_GPU_MIN`, 1024 pixels by default), the same loop runs on the CPU's threads.
+Both give the same picture bit for bit. Floats are IEEE doubles on both, and
+`fsin`/`fcos` share one argument reduction (`std/runtime/i64.h`). `fpow`,
+`fatan2` and `ftan` keep a loop on the CPU, and `three.lin` writes its own `exp`.
+
+`three.lin` projects its splats through the camera and sorts them by depth on
+the CPU each frame. Each pixel then composites them front to back over the sky
+or the ground its ray meets.
+
+| Variable | Effect |
+|----------|--------|
+| `LIN_GPU=0` | Never dispatch to the GPU |
+| `LIN_GPU_MIN` | The smallest loop sent to the GPU (default 1024 elements) |
+| `LIN_GPU_DEBUG=1` | Report the device and each kernel run |
+| `LIN_GLSLANG` | The shader compiler (default `glslangValidator` on the `PATH`) |
+
+The Nix build puts `glslangValidator` and the Vulkan loader on `lin`'s path, and
+the device's own driver comes from the system. To try it without a GPU, point
+`VK_ICD_FILENAMES` at Mesa's lavapipe (`lvp_icd.x86_64.json`).
+
+## Performance
+
+Each turn the effects runner hands the game a fresh copy of its step, forces the
+new state as data, and reclaims what the last turn left unreachable, so memory
+stays flat over any number of frames. The function compiler
+(`std/drivers/fn.c`) compiles the game's recursive functions over its state and
+reads the state into them each frame. It also remembers the calls it cannot
+compile, so it does not try them again every turn.
+
+A frame's pixels reach the plugin flat, without being built in the net. The
+numbers that change every frame, such as the frame counter and the camera, reach
+the frame's compiled unit as a table it reads, so the unit is compiled with `cc`
+once for the whole run, not once per frame.
+
+`leaves.lin` takes about 25 ms a frame natively, headless, and about 47 ms in
+WebAssembly under Node. Most of that is `step` and `scene` evaluated on the net:
+their non-recursive parts are not compiled yet.
+
+`three.lin` (160x120, about 160 splats) takes about 110 ms a frame headless on a
+CPU-only machine. The shader itself takes about 5 ms on lavapipe. The rest is the
+function compiler re-deriving the frame's unit from the net every frame before
+it finds the unit already compiled. Recognising the same call without re-deriving
+it is the next step.

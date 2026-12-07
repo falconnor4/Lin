@@ -25,7 +25,7 @@ jobs:
           for d in arith readback text simd fn copy; do
             cc -O2 -std=c99 -fPIC -shared -o std/drivers/$d.so std/drivers/$d.c -ldl -lm -lpthread -lffi
           done
-          make examples/linden/linden.so
+          make std/linden/linden.so
       - uses: mymindstorm/setup-emsdk@v14
         with:
           version: 4.0.10

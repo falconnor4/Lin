@@ -12,7 +12,7 @@ pkgs.stdenv.mkDerivation {
 
   # libffi is what makes an FFI call dynamic: the driver builds the call interface from the argument
   # kinds, so the ARITY is a runtime count and nothing enumerates it (std/drivers/readback.c).
-  # X11 is what gives Linden (examples/linden) a window; without it the plugin builds headless.
+  # X11 is what gives Linden (std/linden) a window; without it the plugin builds headless.
   buildInputs = [ pkgs.libffi ] ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.xorg.libX11;
   nativeBuildInputs = [ pkgs.makeWrapper pkgs.vulkan-headers pkgs.vulkan-loader pkgs.glslang ];
 
@@ -38,9 +38,9 @@ pkgs.stdenv.mkDerivation {
     # Linden, the game engine: a window where X11 is, headless (PPM frames, scripted keys) where not --
     # the Makefile's own probe, so the two builds decide alike.
     if printf '#include <X11/Xlib.h>\nint main(void){return 0;}\n' | $CC -x c - -o /dev/null -lX11 2>/dev/null; then
-      $CC -O2 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -o examples/linden/linden.so examples/linden/linden.c examples/linden/linden3d.c -lm -lpthread -lX11
+      $CC -O2 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -o std/linden/linden.so std/linden/linden.c std/linden/linden3d.c -lm -lpthread -lX11
     else
-      $CC -O2 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -DLINDEN_NO_X11 -o examples/linden/linden.so examples/linden/linden.c examples/linden/linden3d.c -lm -lpthread
+      $CC -O2 -Wall -Wextra -std=gnu99 -fPIC -shared -I src -DLINDEN_NO_X11 -o std/linden/linden.so std/linden/linden.c std/linden/linden3d.c -lm -lpthread
     fi
     runHook postBuild
   '';
@@ -50,10 +50,10 @@ pkgs.stdenv.mkDerivation {
     mkdir -p $out/bin $out/share/lin/std
     cp lin $out/bin/
     cp -r std/* $out/share/lin/std/
-    # The games load their plugin by a path relative to where they are run from (examples/linden/linden.so),
-    # so they are installed with it, and `lin-linden` runs one from there.
+    # Linden is a module of the library (std/linden, its plugin included, copied with std above): a game loads
+    # it as `std/linden/...`, found in LIN_STD_DIR from any directory.  The games and their assets are examples.
     mkdir -p $out/share/lin/examples/linden
-    cp examples/linden/*.lin examples/linden/README.md examples/linden/linden.so $out/share/lin/examples/linden/
+    cp -r examples/linden/* $out/share/lin/examples/linden/
     # The function compiler (std/drivers/fn.c) emits C and compiles it at run time, so the C compiler is
     # part of the runtime closure; without one it declines and the net computes the same values, slower.
     # Likewise a loop it writes as a GPU kernel is compiled by glslangValidator and run through the Vulkan
@@ -64,7 +64,7 @@ pkgs.stdenv.mkDerivation {
       --prefix PATH : ${pkgs.stdenv.cc}/bin \
       --suffix PATH : ${pkgs.glslang}/bin \
       --suffix LD_LIBRARY_PATH : ${pkgs.vulkan-loader}/lib
-    # `lin-linden [wisps|leaves|three|courtyard]`: a game, run from where its plugin path resolves.
+    # `lin-linden [wisps|leaves|three|courtyard]`: a game, run from where its assets' paths resolve.
     cat > $out/bin/lin-linden <<EOF
     #!${pkgs.runtimeShell}
     cd $out/share/lin && exec $out/bin/lin "examples/linden/\''${1:-wisps}.lin"

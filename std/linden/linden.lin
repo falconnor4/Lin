@@ -1,5 +1,5 @@
 ; ==============================================================================
-; linden.lin -- the Lin side of Linden, a small game engine (examples/linden/linden.c)
+; linden.lin -- the Lin side of Linden, a small game engine (std/linden/linden.c)
 ; ------------------------------------------------------------------------------
 ; A GAME IS A LOOP OVER A VALUE.  The state is any Lin value; two pure functions
 ; say what it looks like and what it becomes:
@@ -70,7 +70,7 @@
 ;
 ; Run from the repository root: the plugin is loaded by that path (linden.plugin).
 ;     make linden && ./lin examples/linden/leaves.lin
-; See examples/linden/README.md for headless runs, screenshots and the browser.
+; See std/linden/README.md for headless runs, screenshots and the browser.
 ; ==============================================================================
 
 (namespace linden)
@@ -78,7 +78,7 @@
 ; --- starting --------------------------------------------------------------------
 ; Opening the plugin is itself an effect, so it happens when the game starts, not when
 ; this file is read: `(run turn start)` loads it and then loops `turn` from `start`.
-(define plugin "examples/linden/linden.so")
+(define plugin "std/linden/linden.so")
 
 ; --- the frame ---------------------------------------------------------------
 (define frame (\w (\h (\cmds (cons w (cons h cmds))))))
