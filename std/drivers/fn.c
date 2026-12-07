@@ -5566,6 +5566,93 @@ static const LinCtor *rd_word(const char *dt, int64_t w, const int64_t **fields)
   *fields = blk + 1; return dt_ctor(dt, (int)blk[0]);
 }
 static int64_t cid_of(const LinCtor *ci) { return ctor_id(ci); }
+/* A LOOP'S STATE, KEPT HERE (see A LOOP'S STEP, COMPILED).  A compiled loop's next state, when every part of its turn
+   is compiled, is needed by nothing on the net: the next turn's units read it, and only they.  So it is kept in this
+   heap between turns instead of written out and read back in -- measured, that round trip was most of a game's frame,
+   and with a history of past worlds in the state it grew with every world kept.  The heap's blocks are FROZEN (a
+   count word of 0: no unit rebuilds one in place or frees it), so every part of a turn reads the same state, and the
+   next state shares whatever it did not change: only the blocks a turn built are copied in, so a turn costs what it
+   changed.  What is no longer reached is reclaimed by copying the live state into a fresh heap now and then.  The net
+   holds a number in the state's place (a state is data by its type, so a number there is this token), and the value
+   is written out whenever the net is to compute with it: lin_fn_step_run, below. */
+typedef struct { int64_t **ch, *cs; int n, cap; int64_t *hp, *he, words; } RHeap;
+static int64_t *rh_alloc(RHeap *H, int64_t words) {
+  if (!H->hp || H->hp + words + 1 > H->he) {
+    int64_t sz = words + 1 > 65536 ? words + 1 : 65536; int64_t *c = malloc(sizeof *c * (size_t)sz);
+    if (!c) return NULL;
+    if (H->n == H->cap) { H->cap = H->cap ? H->cap * 2 : 8; H->ch = realloc(H->ch, sizeof *H->ch * (size_t)H->cap); H->cs = realloc(H->cs, sizeof *H->cs * (size_t)H->cap); }
+    H->ch[H->n] = c; H->cs[H->n] = sz; H->n++; H->hp = c; H->he = c + sz;
+  }
+  int64_t *r = H->hp + 1; r[-1] = 0; H->hp += words + 1; H->words += words + 1; return r;
+}
+static int rh_owns(const RHeap *H, const int64_t *p) {
+  for (int i = 0; i < H->n; i++) if (p >= H->ch[i] && p < H->ch[i] + H->cs[i]) return 1;
+  return 0;
+}
+static void rh_free(RHeap *H) { for (int i = 0; i < H->n; i++) free(H->ch[i]); free(H->ch); free(H->cs); memset(H, 0, sizeof *H); }
+/* a value into the heap: blocks already in `keep` stay as they are; a block reached twice is copied once */
+typedef struct { RHeap *H; const RHeap *keep; const Compiled *c; int64_t *mk, *mv; int64_t mcap, mcnt; int bad; } RCopy;
+static int64_t *rc_slot(RCopy *C, int64_t w) {
+  if (C->mcnt * 2 >= C->mcap) {
+    int64_t oc = C->mcap, *ok = C->mk, *ov = C->mv;
+    C->mcap = oc ? oc * 2 : 1024; C->mk = calloc((size_t)C->mcap, sizeof *C->mk); C->mv = calloc((size_t)C->mcap, sizeof *C->mv); C->mcnt = 0;
+    for (int64_t i = 0; i < oc; i++) if (ok[i]) { *rc_slot(C, ok[i]) = ov[i]; }
+    free(ok); free(ov);
+  }
+  uint64_t h = ((uint64_t)w * 0x9E3779B97F4A7C15ull) >> 7;
+  for (int64_t i = (int64_t)(h & (uint64_t)(C->mcap - 1));; i = (i + 1) & (C->mcap - 1)) {
+    if (C->mk[i] == w) return &C->mv[i];
+    if (!C->mk[i]) { C->mk[i] = w; C->mcnt++; return &C->mv[i]; }
+  }
+}
+static int64_t rc_word(RCopy *C, int64_t w, Shape s) {
+  if (C->bad) return 0;
+  if (s.k == 1 || s.k == 3) return w;
+  if (w & 1) return w;                                /* (a constructor of no fields: a word, not a block) */
+  if (!w || s.k != 5 || !s.dt || s.dt == VEC_DT) { C->bad = 1; return 0; }   /* (a vector: not kept here -- yet) */
+  const int64_t *p = (const int64_t *)w;
+  if (C->keep && rh_owns(C->keep, p)) return w;
+  int64_t *slot = rc_slot(C, w);
+  if (*slot) return *slot;
+  const int64_t *f; const LinCtor *ci = rd_word(s.dt, w, &f);
+  if (!ci) { C->bad = 1; return 0; }
+  int box = 0, untag = dt_boxed(s.dt, &box) == 1;
+  int64_t *b = rh_alloc(C->H, ci->k + !untag);
+  if (!b) { C->bad = 1; return 0; }
+  if (!untag) b[0] = p[0];
+  *slot = (int64_t)b;
+  int64_t id = cid_of(ci);
+  for (int j = 0; j < ci->k && !C->bad; j++) b[j + !untag] = rc_word(C, f[j], field_shape(C->c->fld, C->c->nctor, ci, id, j, s));
+  return (int64_t)b;
+}
+typedef struct { RCopy *C; int64_t w; Shape s; int64_t out; } RcArg;
+static void *rc_thread(void *u) { RcArg *a = u; a->out = rc_word(a->C, a->w, a->s); return NULL; }
+static int on_big_stack(void *(*f)(void *), void *u);
+static int64_t rc_copy(RHeap *H, const RHeap *keep, const Compiled *c, int64_t w, Shape s, int *ok) {
+  RCopy C = { H, keep, c, NULL, NULL, 0, 0, 0 };
+  RcArg a = { &C, w, s, 0 };
+  *ok = on_big_stack(rc_thread, &a) && !C.bad;
+  free(C.mk); free(C.mv);
+  return a.out;
+}
+/* THE WRITER'S HOOK: while a turn's effect is written out, the state its `io_next` carries is taken into the heap and
+   a number put in its place (rf_count does not walk it, rf_build does not build it) */
+static struct { int64_t id, tok; RHeap *H; } rf_hook;
+/* the state a turn's effect continues with: down its prints and writes (std/io.lin: eff_print's rest is field 1,
+   eff_write's field 2) to its io_next (constructor 5); 0 when the turn ends some other way */
+static int io_next_state(int64_t r, int64_t *st) {
+  const char *iodt = NULL; const LinCtor *c;
+  for (int64_t k = 1; (c = lin_ctor_info(k)); k++) if (c->dt && !strcmp(c->dt, "_Io") && c->m == 6) { iodt = c->dt; break; }
+  if (!iodt) return 0;
+  for (;;) {
+    const int64_t *f; const LinCtor *ci = rd_word(iodt, r, &f);
+    if (!ci) return 0;
+    if (ci->i == 5) { *st = f[0]; return 1; }
+    if (ci->i == 1) { r = f[1]; continue; }
+    if (ci->i == 2) { r = f[2]; continue; }
+    return 0;
+  }
+}
 /* pass 1: how often each block is reached (a block's fields are walked once) -- iteratively: results are deep */
 typedef struct { int64_t w; Shape s; } RTodo;
 static void rf_count(Reif *R, int64_t w0, Shape s0) {
@@ -5590,6 +5677,7 @@ static void rf_count(Reif *R, int64_t w0, Shape s0) {
     if (!(t.w & 1)) { RBlk *b = rb_get(R, t.w, 1); if (b->refs++) continue; }
     int64_t id = cid_of(ci);
     for (int j = 0; j < ci->k; j++) {
+      if (rf_hook.H && id == rf_hook.id && j == 0) continue;   /* (the state an io_next carries: kept, not written) */
       Shape fs = field_shape(R->c->fld, R->c->nctor, ci, id, j, t.s);
       if (fs.k != 5) continue;
       if (sp >= sc) st = realloc(st, sizeof *st * (size_t)(sc *= 2));
@@ -5676,7 +5764,10 @@ static Port rf_build(Reif *R, int64_t w, Shape s) {
   if (!ci) { R->bad = 1; return NONE; }
   int64_t id = cid_of(ci);
   Port *fp = malloc(sizeof *fp * (size_t)(ci->k + 1));
-  for (int j = 0; j < ci->k && !R->bad; j++) fp[j] = rf_build(R, f[j], field_shape(R->c->fld, R->c->nctor, ci, id, j, s));
+  for (int j = 0; j < ci->k && !R->bad; j++) {
+    if (rf_hook.H && id == rf_hook.id && j == 0) { fp[j] = net_alloc_scott(R->n, rf_hook.tok); continue; }   /* (the next state: its token) */
+    fp[j] = rf_build(R, f[j], field_shape(R->c->fld, R->c->nctor, ci, id, j, s));
+  }
   Port v = R->bad ? NONE : rf_ctor(R, ci, fp);
   free(fp);
   return R->bad ? NONE : rf_share(R, b, v);
@@ -5696,10 +5787,11 @@ static Port rf_share(Reif *R, RBlk *b, Port v) {     /* a block reached more tha
 typedef struct { Reif *R; int64_t w; Port out; } RfArg;
 static void *rf_thread(void *u) { RfArg *a = u; a->out = rf_build(a->R, a->w, a->R->c->res); return NULL; }
 /* The value of a compiled call's result word, as net structure; NONE if it cannot be read back. */
+static uint64_t rf_lbl;                              /* (the writers' fans: one sequence of labels) */
 static Port result_port(Net *n, const Compiled *c, int64_t r) {
   if (c->kind == 3) return net_alloc_bool(n, r != 0);
   if (c->kind != 5) return net_alloc_scott(n, r);   /* (a float is the numeral of its bits) */
-  static uint64_t lbl;
+  uint64_t lbl = rf_lbl;
   Reif R = { n, c, NULL, 0, 0, 0, 0, lbl };   /* (each block is walked once: the arena bounds the walk) */
   rf_count(&R, r, c->res);
   Port v = NONE;
@@ -5707,7 +5799,7 @@ static Port result_port(Net *n, const Compiled *c, int64_t r) {
     RfArg a = { &R, r, NONE };
     if (on_big_stack(rf_thread, &a)) v = a.out;
   }
-  lbl = R.lbl;
+  rf_lbl = R.lbl;
   for (int64_t i = 0; i < R.cap; i++) free(R.tab[i].outs);
   free(R.tab);
   if (c->release) c->release();
@@ -6532,7 +6624,9 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
    units around the call itself, made here (lin_scalar_ops_run, as the runner would), and the net sees only the next
    effect.  A call nobody here can make -- or an effect that is not a wait -- is the runner's, as before. */
 typedef struct { Compiled *c; int64_t *kt; int nkt; Port *inp; int ninp; } StepPart;
-typedef struct { int an, wait; StepPart whole, code, args, name, cont; } FnStep;
+typedef struct { int an, wait; StepPart whole, code, args, name, cont;
+                 int res; int64_t rw, tok, live; RHeap H; Shape ss; const Compiled *sc; } FnStep;   /* res: the state is rw, in H (see A LOOP'S STATE, KEPT HERE) */
+static FnStep **res_reg; static int res_nreg, res_creg;   /* (every step that can keep its state: whose a token is) */
 typedef struct { Entry f; const int64_t *a; int th; int64_t r; } StepCall;
 static void step_call(void *u) { StepCall *k = u; k->r = k->f(k->a, k->th); }
 static int arg_kind(Net *n, Port a) {
@@ -6633,6 +6727,16 @@ static int step_part(Net *n, int holder, Port arg, int an, int part, StepPart *o
   out->ninp = n_inp; if (n_inp) { out->inp = malloc(sizeof *out->inp * (size_t)n_inp); memcpy(out->inp, inp_port, sizeof *out->inp * (size_t)n_inp); }
   return 1;
 }
+/* a compiled step's state can be kept here when the unit that makes the next state reads it at a shape known to its
+   leaves (the shape it is kept and written out by) */
+static void *step_keep(FnStep *u, const Compiled *c) {
+  static int64_t ntok;
+  if (u->an != 2 || !c || !c->npsh || !shape_closed(c->psh[0], 0) || c->psh[0].k != 5 || sh_has_vec(c->psh[0])) return u;
+  u->ss = c->psh[0]; u->sc = c; u->tok = (int64_t)0x4C494E00000000LL + ++ntok;
+  if (res_nreg == res_creg) res_reg = realloc(res_reg, sizeof *res_reg * (size_t)(res_creg = res_creg ? res_creg * 2 : 4));
+  res_reg[res_nreg++] = u;
+  return u;
+}
 void *lin_fn_step_compile(Net *n, int holder, Port arg) {
   N = n;
   if (fn_off < 0) fn_off = getenv("LIN_FN_OFF") != NULL;
@@ -6642,12 +6746,12 @@ void *lin_fn_step_compile(Net *n, int holder, Port arg) {
   if (!an) { DBG("step: the state is neither a number nor data\n"); return NULL; }
   FnStep *u = calloc(1, sizeof *u); u->an = an;
   DBG("step: compiling the loop's step (the state %s)\n", an == 1 ? "a number" : "data");
-  if (step_part(n, holder, arg, an, SP_WHOLE, &u->whole, 5)) { DBG("step: compiled\n"); return u; }
+  if (step_part(n, holder, arg, an, SP_WHOLE, &u->whole, 5)) { DBG("step: compiled\n"); return step_keep(u, u->whole.c); }
   if (!getenv("LIN_STEP_WAIT_OFF") && io_ctor(0)) {
     DBG("step: as a turn that waits\n");
     if (step_part(n, holder, arg, an, SP_CODE, &u->code, 1) && step_part(n, holder, arg, an, SP_ARGS, &u->args, 5) &&
         step_part(n, holder, arg, an, SP_NAME, &u->name, 5) && step_part(n, holder, arg, an, SP_CONT, &u->cont, 5)) {
-      u->wait = 1; DBG("step: compiled as its parts\n"); return u;
+      u->wait = 1; DBG("step: compiled as its parts\n"); return step_keep(u, u->cont.c);
     }
   }
   DBG("step: declined\n");
@@ -6655,11 +6759,13 @@ void *lin_fn_step_compile(Net *n, int holder, Port arg) {
   return NULL;
 }
 /* one part's call: 1 and its word at *r, or 0 (the state could not be read in, or the guard fired) */
+static const int64_t *part_state;                    /* (the turn's state, kept here: given to each part as it is) */
 static int part_run(Net *n, StepPart *p, int an, Port arg, int nx, int64_t x, int64_t *r, Marsh *M) {
   Compiled *c = p->c;
   int64_t *xa = malloc(sizeof *xa * (size_t)(3 + p->ninp + p->nkt)); int nn = 0, pi = 0;
   memset(M, 0, sizeof *M); M->n = n; M->c = c; M->steps0 = n->steps;
-  if (an == 1) { net_read_i64(n, arg, &xa[nn++]); pi++; }
+  if (part_state) { xa[nn++] = *part_state; pi++; }
+  else if (an == 1) { net_read_i64(n, arg, &xa[nn++]); pi++; }
   else if (!c->npsh || c->psh[0].k == 0) { xa[nn++] = 0; pi++; }
   else { xa[nn++] = marshal(M, arg, c->psh[0]); pi++; }
   if (nx) { xa[nn++] = x; pi++; }
@@ -6667,7 +6773,7 @@ static int part_run(Net *n, StepPart *p, int an, Port arg, int nx, int64_t x, in
     if (pi >= c->npsh) { M->bad = 1; break; }
     xa[nn++] = marshal(M, p->inp[i], c->psh[pi]);
   }
-  if (M->bad) { ms_free(M); free(xa); DBG("step: the state could not be read in (%d inputs, %d shapes, state shape %d)\n", p->ninp, c->npsh, c->npsh ? c->psh[0].k : -1); if (getenv("SHDBG")) { for (int q = 0; q < c->npsh; q++) { fprintf(stderr, "SHDBG psh[%d] ", q); sh_print(c->psh[q]); fprintf(stderr, "\n"); } } return 0; }
+  if (M->bad) { ms_free(M); free(xa); DBG("step: the state could not be read in (%d inputs, %d shapes, state shape %d)\n", p->ninp, c->npsh, c->npsh ? c->psh[0].k : -1); return 0; }
   for (int i = 0; i < p->nkt; i++) xa[nn++] = p->kt[i];
   extern int lin_threads;
   int th = lin_threads > 0 ? lin_threads : (int)sysconf(_SC_NPROCESSORS_ONLN);
@@ -6702,19 +6808,60 @@ static int64_t *part_words(StepPart *p, int64_t r, int64_t *len) {
   *len = k;
   return v;
 }
+/* THE STATE KEPT HERE, WRITTEN OUT: where the net is to compute with it, the value takes its token's place (on the
+   runner's holder: the runner reads the payload again) and the loop goes on on the net from there */
+typedef struct { Reif *R; int64_t w; Shape s; Port out; } RfArgS;
+static void *rf_thread_s(void *u) { RfArgS *a = u; a->out = rf_build(a->R, a->w, a->s); return NULL; }
+static void res_drop(FnStep *u) { u->res = 0; rh_free(&u->H); u->live = 0; }
+static int res_out(Net *n, FnStep *u, Port arg, Port *now) {
+  Reif R = { n, u->sc, NULL, 0, 0, 0, 0, rf_lbl };
+  rf_count(&R, u->rw, u->ss);
+  Port v = NONE;
+  if (!R.bad) { RfArgS a = { &R, u->rw, u->ss, NONE }; if (on_big_stack(rf_thread_s, &a)) v = a.out; }
+  rf_lbl = R.lbl;
+  for (int64_t i = 0; i < R.cap; i++) free(R.tab[i].outs);
+  free(R.tab);
+  if (R.bad || v.node < 0) { fprintf(stderr, "lin: a loop's state kept by the function compiler could not be written out\n"); abort(); }
+  Port hold = W(n, arg);
+  net_link(n, hold, v, 1);
+  net_link(n, arg, net_alloc(n, ERA, scope_nil()), 1);
+  res_drop(u);
+  DBG("step: the state written out to the net\n");
+  *now = v; return 1;
+}
+/* the turn's effect onto the net -- its io_next's state kept here instead, when it can be */
+static int turn_effect(Net *n, FnStep *u, const Compiled *c, int64_t r, Port *val) {
+  int64_t st, nw = 0; int keep = 0;
+  static int off = -1; if (off < 0) off = getenv("LIN_STEP_KEEP_OFF") != NULL;
+  if (!off && u->an == 2 && u->sc && u->ss.k == 5 && c->kind == 5 && io_next_state(r, &st)) {
+    int64_t before = u->H.words;
+    nw = rc_copy(&u->H, &u->H, c, st, u->ss, &keep);
+    if (keep && dbg > 1) DBG("step: the next state kept (%" PRId64 " words copied in)\n", u->H.words - before);
+  }
+  if (keep) { rf_hook.H = &u->H; rf_hook.id = io_ctor(5); rf_hook.tok = u->tok; }
+  Port v = result_port(n, c, r);
+  rf_hook.H = NULL;
+  if (v.node < 0) return 0;
+  if (!keep) { if (u->res) res_drop(u); *val = v; return 1; }
+  u->rw = nw; u->res = 1;
+  if (u->H.words > 4 * u->live + ((int64_t)1 << 16)) {   /* reclaimed: the live state copied into a fresh heap */
+    RHeap H2; memset(&H2, 0, sizeof H2); int ok = 0;
+    int64_t w2 = rc_copy(&H2, NULL, u->sc, u->rw, u->ss, &ok);
+    if (ok) { DBG("step: the kept state's heap reclaimed (%" PRId64 " words -> %" PRId64 ")\n", u->H.words, H2.words); rh_free(&u->H); u->H = H2; u->rw = w2; u->live = H2.words; }
+    else rh_free(&H2);
+  }
+  *val = v; return 1;
+}
 /* one turn: 1 and the effect built at *val, or 0 -- the net runs this turn (the state changed kind, a guard fired,
    a wait this driver cannot make) */
-int lin_fn_step_run(Net *n, void *h, Port arg, Port *val) {
-  FnStep *u = h; Marsh M;
-  N = n;
-  if (arg_kind(n, arg) != u->an) return 0;
+static int step_turn(Net *n, FnStep *u, Port arg, Port *val) {
+  Marsh M;
   int64_t r;
   if (!u->wait) {
     if (!part_run(n, &u->whole, u->an, arg, 0, 0, &r, &M)) return 0;
-    Port v = result_port(n, u->whole.c, r);
+    int ok = turn_effect(n, u, u->whole.c, r, val);
     ms_free(&M);
-    if (v.node < 0) return 0;
-    *val = v; return 1;
+    return ok;
   }
   if (!part_run(n, &u->code, u->an, arg, 0, 0, &r, &M)) return 0;
   if (u->code.c->kind == 5 && u->code.c->release) u->code.c->release();
@@ -6737,11 +6884,23 @@ int lin_fn_step_run(Net *n, void *h, Port arg, Port *val) {
   if (!made) return 0;
   /* the call is made: the turn is the continuation's from here (a guard firing now would make the call twice) */
   if (!part_run(n, &u->cont, u->an, arg, 1, ans, &r, &M)) { fprintf(stderr, "lin: a loop turn's continuation could not run compiled after its call was made\n"); return 0; }
-  Port v = result_port(n, u->cont.c, r);
+  int ok = turn_effect(n, u, u->cont.c, r, val);
   ms_free(&M);
-  if (v.node < 0) return 0;
-  *val = v;
-  return 1;
+  return ok;
+}
+int lin_fn_step_run(Net *n, void *h, Port arg, Port *val) {
+  FnStep *u = h;
+  N = n;
+  int64_t t; FnStep *owner = NULL;
+  if (res_nreg && numeral_shape(n, arg) && net_read_i64(n, arg, &t))   /* a token: whose state is it? */
+    for (int i = 0; i < res_nreg; i++) if (res_reg[i]->res && res_reg[i]->tok == t) { owner = res_reg[i]; break; }
+  if (owner && owner != u) { res_out(n, owner, arg, &arg); owner = NULL; }   /* (another loop's: on the net now) */
+  if (!owner && arg_kind(n, arg) != u->an) return 0;
+  part_state = owner ? &u->rw : NULL;
+  int ok = step_turn(n, u, arg, val);
+  part_state = NULL;
+  if (!ok && owner && u->res) res_out(n, u, arg, &arg);   /* (the net computes this turn: with the value) */
+  return ok;
 }
 
 /* THE WHOLE EXPRESSION, BEFORE ANYTHING ELSE TOUCHES IT.  A call's context is a chain, and a chain ends at a

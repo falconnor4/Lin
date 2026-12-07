@@ -149,11 +149,12 @@ follow one at a time. The same holds for `nbody`, `fannkuch` and `words`. Closin
 it means the function compiler choosing a flat layout for a list it can prove is
 only walked in order. That is driver work, and the core's semantics don't change.
 
-**A game's state, read in every frame.** A compiled game loop reads its whole
-state in from the net and writes it back each frame. For the Linden garden that
-is most of its 0.33 ms a frame, and a state that keeps many values (a history of
-worlds, say) pays about 0.7 ms a frame for each world it holds. Keeping the state
-in compiled memory between frames would remove both costs.
+**A game's state stays in compiled memory.** A compiled game loop used to read
+its whole state in from the net and write it back each frame: most of the Linden
+garden's 0.33 ms a frame, and about 0.7 ms a frame for each world a rewind
+history held. The state now stays in the step's memory between frames and the
+net holds a token for it (`docs/drivers.md`, Loops). The garden's step takes
+about 0.1 ms a frame, with or without a history of 120 worlds.
 
 **Compile latency is the C compiler's code generation.** On a cold run the
 function compiler's units go through `cc`. A precompiled header for the shared

@@ -181,10 +181,8 @@
 ; is full, so a frame never copies the history).  `rewind` is the step itself, over a History (`history`,
 ; `now`), for a game that runs its own loop.
 ;
-; THE COST is high today: every world kept costs frame time, about 1 ms each for the garden's world (n 30:
-; ~47 ms a frame; n 120: ~190 ms).  The compiled loop reads its whole state in from the net and writes it
-; back every frame, and a History's type parameter keeps parts of the step on the net (std/linden/README.md).
-; Keep n small, or go back through a recording instead (LINDEN_REPLAY, std/linden/dev.sh).
+; The cost does not grow with n: the loop's state, history included, stays in the compiled step's memory
+; between frames and a frame copies only the world it adds (docs/drivers.md, Loops).
 (datatype (History w) (history_of (hnow w) (hnewer list w) (hcount num) (holder list w)))
 (define history (\w (history_of w nil 0 nil)))
 (define now (\h (match h ((history_of w a c b) w))))

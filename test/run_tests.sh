@@ -226,7 +226,7 @@ rm -f "$LT_LOG"
 # (test/linden_tape.sh).
 LTP_LOG=$(mktemp)
 if bash test/linden_tape.sh "$LIN_BIN" >"$LTP_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 10)); echo "PASS test/linden_tape.sh ($(tail -1 "$LTP_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 12)); echo "PASS test/linden_tape.sh ($(tail -1 "$LTP_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/linden_tape.sh"; cat "$LTP_LOG"
 fi
@@ -291,7 +291,7 @@ NS_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_speculate.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/net_speculate.sh ($NS_OUT)"
 else fail=$((fail+1)); echo "FAIL test/net_speculate.sh"; echo "$NS_OUT"; fi
 
-# Tier 2.795: effects that loop, their state read into compiled units each turn (test/io_loop.sh).
+# Tier 2.795: effects that loop, their state read into compiled units each turn (test/io_loop.sh): compiled, kept, unkept and on the net.
 # ----------------------------------------------------------------------------
 IL_LOG=$(mktemp)
 if bash test/io_loop.sh "$LIN_BIN" >"$IL_LOG" 2>&1; then
@@ -300,6 +300,17 @@ else
   fail=$((fail+1)); echo "FAIL test/io_loop.sh"; cat "$IL_LOG"
 fi
 rm -f "$IL_LOG"
+
+# Tier 2.796: a loop's state kept resident between turns, written out to the net only on a hand-off
+# (test/loop_keep.sh).
+# ----------------------------------------------------------------------------
+LK_LOG=$(mktemp)
+if bash test/loop_keep.sh "$LIN_BIN" >"$LK_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/loop_keep.sh ($(tail -1 "$LK_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/loop_keep.sh"; cat "$LK_LOG"
+fi
+rm -f "$LK_LOG"
 
 # ----------------------------------------------------------------------------
 # Tier 2.8: the net's demand walk stays proportional to the work (test/net_walk.sh).
