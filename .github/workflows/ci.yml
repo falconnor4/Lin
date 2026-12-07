@@ -1,0 +1,63 @@
+# Every push and pull request: build the engine, its drivers and Linden from the working tree, run the whole
+# suite, and gate the benchmarks (bench/gate.py) -- Lin's one-core time against C's on the same machine, and the
+# number of calls the function compiler declines on each benchmark, against the baselines in bench/.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        # libffi: the core's FFI.  Vulkan headers, a software device (lavapipe) and glslang: the GPU driver and
+        # its suites, which run on a CPU device where there is no GPU.  X11 headers: Linden's window (the suites
+        # run it headless either way).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev libvulkan-dev mesa-vulkan-drivers glslang-tools libx11-dev
+      - name: Build
+        run: make all linden
+      - name: Native unit cache
+        # (units are keyed by their source and this machine's CPU: a different runner CPU is a miss, never a wrong hit)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/lin
+          key: lin-native-${{ runner.os }}-${{ hashFiles('std/**', 'src/**') }}
+          restore-keys: lin-native-${{ runner.os }}-
+      - name: Suite
+        run: LIN_BIN=./lin test/run_tests.sh
+
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev
+      - name: Build
+        run: make all
+      - name: Compiler coverage (exact)
+        run: COVERAGE_TSV=coverage.tsv bench/coverage.sh ./lin | tee coverage.txt
+      - name: Benchmarks against C
+        run: BENCH_TSV=bench.tsv bench/run.sh ./lin | tee bench.txt
+      - name: Gate
+        run: |
+          {
+            echo "## Benchmarks ($(nproc) cores)"; echo; cat bench.txt; echo
+            echo "## Gate"; echo
+            python3 bench/gate.py bench/baseline.tsv bench.tsv --coverage bench/coverage.baseline.tsv coverage.tsv | tee gate.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat gate.txt
+          tail -1 gate.txt | grep -q '^gate: OK'

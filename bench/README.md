@@ -28,6 +28,29 @@ bench/run.sh ./lin       # or: nix run .#bench
 - **Two ratios**, above 1 when Lin is faster.  *1 core*: `Lin -t 1` against the
   sequential C.  *All cores*: Lin against the faster of the two C programs.
 
+## In CI
+
+Every push and pull request runs `.github/workflows/ci.yml`. The `test` job
+builds the engine, its drivers and Linden, then runs the whole suite. The `bench`
+job runs `bench/coverage.sh` and `bench/run.sh`, writes both tables to the job
+summary, and gates the change with `bench/gate.py`:
+
+- **Time.** The gate uses Lin's one-core time as a ratio to C's, both measured on
+  the same runner, because the ratio is far steadier across machines than raw
+  times. A benchmark fails if its ratio grew by more than 2x over
+  `bench/baseline.tsv` and Lin takes over 50 ms. A row whose output differs from
+  C's always fails.
+- **Coverage.** This check is exact. A benchmark fails if the function compiler
+  declines more calls on it than `bench/coverage.baseline.tsv` records.
+
+When a change makes a benchmark faster or removes declines, the gate says so.
+Lower the baseline in the same change with these two commands:
+
+```
+BENCH_TSV=bench/baseline.tsv bench/run.sh ./lin       # (truncate the file first)
+COVERAGE_TSV=bench/coverage.baseline.tsv bench/coverage.sh ./lin
+```
+
 ## Results
 
 4-core x86-64, gcc 13, a shared machine (expect about 15% between runs; re-run

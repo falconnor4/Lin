@@ -13,6 +13,7 @@
 # The reasons are the work list for widening the compiler.
 #
 # usage: bench/coverage.sh [LIN_BIN] [file.lin...]   (default: bench/*.lin)
+# COVERAGE_TSV=file also writes "program<TAB>compiled<TAB>declined" there, for bench/gate.py.
 # ================================================================================
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -33,6 +34,7 @@ for f in "${files[@]}"; do
   grep '^fn: declined: ' "$TMP/log" | sed 's/^fn: declined: //; s/[0-9][0-9]*/N/g' >> "$TMP/reasons"
   tc=$((tc + c)); td=$((td + d))
   printf '| %-36s | %8d | %8d | %5d ms |\n' "${f#$ROOT/}" "$c" "$d" "$ms"
+  [ -n "${COVERAGE_TSV:-}" ] && printf '%s\t%d\t%d\n' "${f#$ROOT/}" "$c" "$d" >> "$COVERAGE_TSV"
 done
 echo
 echo "compiled $tc, declined $td"
