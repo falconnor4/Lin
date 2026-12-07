@@ -351,8 +351,9 @@ count word itself, which makes a two-word cell three.
   or write it back. Only blocks the turn built are copied into the kept memory;
   blocks it kept from the previous state are shared. The kept state goes back to
   the net only when something other than the step needs it, such as a turn the
-  compiler declines or the program's result. A state holding vectors is not
-  kept. `LIN_STEP_KEEP_OFF=1` turns this off.
+  compiler declines or the program's result. Vectors in the state are kept
+  too: a vector the turn did not change is shared, and one it changed is copied
+  in. `LIN_STEP_KEEP_OFF=1` turns this off.
 
 ### Sharing
 

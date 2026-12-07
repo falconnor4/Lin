@@ -5609,11 +5609,22 @@ static int64_t rc_word(RCopy *C, int64_t w, Shape s) {
   if (C->bad) return 0;
   if (s.k == 1 || s.k == 3) return w;
   if (w & 1) return w;                                /* (a constructor of no fields: a word, not a block) */
-  if (!w || s.k != 5 || !s.dt || s.dt == VEC_DT) { C->bad = 1; return 0; }   /* (a vector: not kept here -- yet) */
+  if (!w || s.k != 5 || !s.dt) { C->bad = 1; return 0; }
   const int64_t *p = (const int64_t *)w;
   if (C->keep && rh_owns(C->keep, p)) return w;
   int64_t *slot = rc_slot(C, w);
   if (*slot) return *slot;
+  if (s.dt == VEC_DT) {                               /* a vector, {length, capacity, elements} (OWNED VECTORS) */
+    Shape es = s.a && s.a->n == 1 ? s.a->s[0] : (Shape){ 0, NULL, NULL };
+    int64_t len = p[0], cap = len < 4 ? 4 : len;     /* (a push onto it doubles the capacity: never 0) */
+    if (len < 0 || len > p[1] || !es.k) { C->bad = 1; return 0; }
+    int64_t *b = rh_alloc(C->H, cap + 2);
+    if (!b) { C->bad = 1; return 0; }
+    b[0] = len; b[1] = cap; *slot = (int64_t)b;
+    if (es.k == 1 || es.k == 3) memcpy(b + 2, p + 2, sizeof *b * (size_t)len);
+    else for (int64_t i = 0; i < len && !C->bad; i++) b[i + 2] = rc_word(C, p[i + 2], es);
+    return (int64_t)b;
+  }
   const int64_t *f; const LinCtor *ci = rd_word(s.dt, w, &f);
   if (!ci) { C->bad = 1; return 0; }
   int box = 0, untag = dt_boxed(s.dt, &box) == 1;
@@ -6731,7 +6742,7 @@ static int step_part(Net *n, int holder, Port arg, int an, int part, StepPart *o
    leaves (the shape it is kept and written out by) */
 static void *step_keep(FnStep *u, const Compiled *c) {
   static int64_t ntok;
-  if (u->an != 2 || !c || !c->npsh || !shape_closed(c->psh[0], 0) || c->psh[0].k != 5 || sh_has_vec(c->psh[0])) return u;
+  if (u->an != 2 || !c || !c->npsh || !shape_closed(c->psh[0], 0) || c->psh[0].k != 5) return u;
   u->ss = c->psh[0]; u->sc = c; u->tok = (int64_t)0x4C494E00000000LL + ++ntok;
   if (res_nreg == res_creg) res_reg = realloc(res_reg, sizeof *res_reg * (size_t)(res_creg = res_creg ? res_creg * 2 : 4));
   res_reg[res_nreg++] = u;
