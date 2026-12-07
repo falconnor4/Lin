@@ -14,7 +14,7 @@
 ; picture and answers with the keys; `game` runs the loop, the only effect.
 ; ==============================================================================
 (load "std/std.lin")
-(load "linden.lin")
+(load "std/linden/linden.lin")
 
 (define W 160)
 (define H 120)

@@ -40,7 +40,7 @@ run_test() {
 printf "Running Lin Confluence & Stability Test Suite against %s\n" "$LIN_BIN"
 
 printf "[Tier 1: Core Interaction Calculus & Primitives]\n"
-for f in test/levels.lin test/basics.lin test/booleans.lin test/combinators.lin test/pairs.lin test/scott.lin test/scott_arith.lin test/float.lin test/vector.lin test/math.lin test/strings.lin test/string.lin test/adts.lin test/multi_file.lin test/modules.lin test/numbers.lin test/higher_order.lin test/let.lin test/mutual.lin test/test_escapes_utf8.lin test/types.lin test/datatype.lin test/patterns.lin test/seq.lin test/array.lin test/owned_vector.lin test/string_ops.lin test/omap.lin test/hmap.lin test/big.lin test/regex.lin test/adt_types.lin test/loop.lin; do
+for f in test/levels.lin test/basics.lin test/booleans.lin test/combinators.lin test/pairs.lin test/scott.lin test/scott_arith.lin test/float.lin test/vector.lin test/math.lin test/strings.lin test/string.lin test/adts.lin test/multi_file.lin test/modules.lin test/numbers.lin test/higher_order.lin test/let.lin test/mutual.lin test/test_escapes_utf8.lin test/types.lin test/datatype.lin test/patterns.lin test/guards_fields.lin test/seq.lin test/array.lin test/owned_vector.lin test/string_ops.lin test/omap.lin test/hmap.lin test/big.lin test/regex.lin test/adt_types.lin test/loop.lin; do
   run_test "$f"
 done
 
@@ -222,6 +222,16 @@ else
 fi
 rm -f "$LT_LOG"
 
+# Tier 2.7971: a game recorded (LINDEN_RECORD) and replayed (LINDEN_REPLAY) draws the same frames, bit for bit, and rewinds
+# (test/linden_tape.sh).
+LTP_LOG=$(mktemp)
+if bash test/linden_tape.sh "$LIN_BIN" >"$LTP_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 10)); echo "PASS test/linden_tape.sh ($(tail -1 "$LTP_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_tape.sh"; cat "$LTP_LOG"
+fi
+rm -f "$LTP_LOG"
+
 # Tier 2.798: Linden's sprites (pixel art, PNG files) and sound, and the tutorial game that uses them: the same
 # picture and sound compiled on one thread or four and on the net (test/linden_assets.sh).
 LA_LOG=$(mktemp)
@@ -232,6 +242,22 @@ else
 fi
 rm -f "$LA_LOG"
 
+# Tier 2.79855: compiled forks through the work-stealing pool, at every thread count (test/fork_pool.sh).
+FP_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/fork_pool.sh >"$FP_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 20)); echo "PASS test/fork_pool.sh ($(tail -1 "$FP_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fork_pool.sh"; cat "$FP_LOG"
+fi
+rm -f "$FP_LOG"
+# Tier 2.7985: what the function compiler reports, and the same unit not built twice (test/fn_explain.sh).
+FE_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/fn_explain.sh >"$FE_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/fn_explain.sh ($(tail -1 "$FE_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_explain.sh"; cat "$FE_LOG"
+fi
+rm -f "$FE_LOG"
 # Tier 2.7984: which constants are baked once as data and which stay expressions (test/precompile_keep.sh).
 PK_LOG=$(mktemp)
 if LIN_BIN="$LIN_BIN" bash test/precompile_keep.sh >"$PK_LOG" 2>&1; then

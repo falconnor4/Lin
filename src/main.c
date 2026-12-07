@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 #include "lin.h"
 #include <stdlib.h>
+#include <dlfcn.h>
 #include <string.h>
 #include <time.h>
 #include <limits.h>
@@ -836,7 +837,7 @@ void eval_form(Term *t) {
   if (t->type == TDEF || t->type == TDEFX || t->type == TNS || t->type == TOPEN) return;
   int track = lin_form_key && !form_nest && !quiet_forms;
   if (track) { form_count++; lin_form_idx = -1; }
-  if (!type_check(t, &sch, err, sizeof err)) { char tmp[300]; printf("error: %s (at %s)\n", err, lin_where(tmp, sizeof tmp, lin_form_line)); if (track) form_bad = 1; return; }
+  if (!type_check(t, &sch, err, sizeof err)) { char tmp[300]; printf("error: %s (at %s)\n", err, lin_type_where(tmp, sizeof tmp, lin_form_line)); if (track) form_bad = 1; return; }
   Term *ex = expand_defs(t); Net *np = malloc(sizeof *np); net_init(np, 1 << 10);   /* (on the heap: a suspended program keeps it, at this address) */
   if (!compile(ex, np, err, sizeof err)) { printf("error: %s\n", err); net_free(np); free(np); term_free(ex); if (track) form_bad = 1; return; }
   if (track) {
@@ -1192,6 +1193,16 @@ static int resolve_path(const char *rel, char *out, size_t out_sz) {
   return 0;
 }
 
+/* A LIBRARY, FOUND AS A SOURCE FILE IS (std/ffi.lin's load_lib): `std/...` in the configured standard library,
+   else beside the file being read, else from the working directory -- so a game that loads std/linden runs from
+   any directory, as its `(load "std/linden/linden.lin")` does.  Exported for the FFI: an effect like dlopen. */
+int64_t lin_dlopen(const char *rel) {
+  char full[PATH_MAX];
+  void *h = NULL;
+  if (rel && resolve_path(rel, full, sizeof full)) h = dlopen(full, RTLD_NOW | RTLD_GLOBAL);
+  if (!h && rel) h = dlopen(rel, RTLD_NOW | RTLD_GLOBAL);
+  return (int64_t)(intptr_t)h;
+}
 static int load_file(const char *path);
 /* LAZY MODULES.  A module whose top-level forms only DEFINE (definitions, namespaces, exports, loads, opens) has
    no effect until a program names something it defines, so the prelude does not parse it: a cheap scan of its
@@ -1380,7 +1391,8 @@ static void annot_flush(int from, int final) {
     int ok = type_check_annot(bare, d->rec, d->raw ? d->raw : d->term, annq[i].annot, err, sizeof err);
     if (!ok && !final && !strncmp(err, "unbound variable", 16)) { annq[keep++] = annq[i]; continue; }
     if (!ok) {
-      if (annq[i].file) printf("error: '%s' does not have the type it states: %s (at %s:%d)\n", d->name, err, annq[i].file, annq[i].line);
+      char wb[400];
+      if (annq[i].file) printf("error: '%s' does not have the type it states: %s (at %s)\n", d->name, err, lin_type_where(wb, sizeof wb, annq[i].line));
       else printf("error: '%s' does not have the type it states: %s (at line %d)\n", d->name, err, annq[i].line);
     }
   }
@@ -1712,7 +1724,15 @@ static void repl(void) {
 int lin_threads = 0;
 
 static void print_usage(const char *prog) {
-  printf("usage: %s [build <file.lin> [-o <file.line>]] [-e expr] [-b] [-t threads] [-h] [-v] [files...]\n", prog);
+  printf("usage: %s [options] [files...]\n"
+         "       %s build <file.lin> [-o <file.line>] [-t threads]\n"
+         "options:\n"
+         "  -e, --eval <expr>     evaluate an expression\n"
+         "  -t, --threads <n>     threads for parallel work (default: all cores)\n"
+         "  -b, --bench           print timings\n"
+         "      --explain         report, at exit, each call the function compiler declined and why\n"
+         "  -h, --help            this text\n"
+         "  -v, --version         the version\n", prog, prog);
 }
 
 /* THE PROGRAM, FROM THE CACHE.  The key is everything the program's answers can depend on: its text, the library
@@ -1896,6 +1916,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(argv[0]); return 0; }
     if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) { printf("lin 0.1\n"); return 0; }
     if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--bench")) { bench_mode = 1; continue; }
+    if (!strcmp(argv[i], "--explain")) { setenv("LIN_FN_REPORT", "1", 1); continue; }   /* (std/drivers/fn.c: THE DECLINE REPORT) */
     if (!strcmp(argv[i], "-t") || !strcmp(argv[i], "--threads")) {
       if (++i >= argc) { fprintf(stderr, "error: -t requires an argument\n"); return 1; }
       set_omp_th(lin_threads = atoi(argv[i]));

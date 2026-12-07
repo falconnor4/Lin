@@ -21,6 +21,7 @@ typedef struct Term {
   Type *annot;
   unsigned char nl;   /* (shrinking: this lambda's binder is known to occur more than once) */
   unsigned char occ;  /* (shrinking: 1 + how often this binder occurs free in its scope, 255 = many; 0 = not counted) */
+  const char *file; int line, col;   /* where the reader found it (line 0: made by a rewrite, not read) -- for errors */
 } Term;
 /* A type scheme, declared here because the driver ABI hands a pass the inferred types and that hook
    is defined long before the type interface below. */
@@ -414,6 +415,9 @@ typedef void (*FormFn)(Term *, const char *, void *);
 void parse_forms(const char *src, FormFn fn, void *ud);
 extern const char *lin_parse_file; extern int lin_form_line;   /* where the form being handled is */
 const char *lin_where(char *buf, size_t n, int line);           /* "file:line" (or "line N") */
+/* where the last failed type check found its fault: "file:line:col" of the expression it names, or else
+   "file:line" of the form (lin_where); `form_line` is the form's own line */
+const char *lin_type_where(char *buf, size_t n, int form_line);
 Term *term_new(int type, const char *name, Term *l, Term *r); Term *term_copy(Term *t);
 const char *lin_intern(const char *s, size_t n); const char *lin_internf(const char *fmt, ...);
 void term_free(Term *t); int term_refs(Term *t, const char *name);

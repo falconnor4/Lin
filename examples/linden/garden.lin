@@ -9,7 +9,7 @@
 ;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=garden.ppm ./lin ...
 ; ==============================================================================
 (load "std/std.lin")
-(load "linden.lin")
+(load "std/linden/linden.lin")
 
 (define W 160)
 (define H 120)

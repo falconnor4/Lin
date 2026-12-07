@@ -21,6 +21,8 @@
 # Outputs must be identical or the row says MISMATCH.
 #
 # usage: bench/run.sh [LIN_BIN] [name...]      (or: nix run .#bench)
+# BENCH_TSV=file also writes the rows there, tab-separated, for bench/gate.py
+# (name, C ms, C par ms or -, Lin ms, Lin -t 1 ms, Lin cold ms; MISMATCH rows as name and MISMATCH).
 # ================================================================================
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -38,6 +40,7 @@ best() {   # best wall-clock ms of three runs of "$@"
   done
   echo $b
 }
+tsv() { [ -n "${BENCH_TSV:-}" ] && (IFS=$'\t'; echo "$*") >> "$BENCH_TSV"; return 0; }
 ratio() { awk -v c="$1" -v l="$2" 'BEGIN { printf "%.2fx", (l > 0 ? c / l : 0) }'; }
 printf '| %-20s | %8s | %8s | %8s | %8s | %8s | %8s | %9s |\n' benchmark "C -O3" "C par" "Lin" "Lin -t 1" "Lin cold" "1 core" "all cores"
 printf '|%s|%s|%s|%s|%s|%s|%s|%s|\n' ---------------------- ---------- ---------- ---------- ---------- ---------- ---------- -----------
@@ -49,15 +52,17 @@ for name in "${names[@]}"; do
   par=""
   if [ $OMP = 1 ] && [ -f "$DIR/par/$name.c" ]; then
     "$CC" -O3 -march=native -ffp-contract=off -fopenmp -o "$TMP/$name.par" "$DIR/par/$name.c" -lm 2>/dev/null || { echo "| $name | (C par build failed)"; continue; }
-    pw=$("$TMP/$name.par"); [ "$pw" = "$want" ] || { printf '| %-20s | MISMATCH: C %s, C par %s\n' "$name" "$want" "$pw"; continue; }
+    pw=$("$TMP/$name.par"); [ "$pw" = "$want" ] || { printf '| %-20s | MISMATCH: C %s, C par %s\n' "$name" "$want" "$pw"; tsv "$name" MISMATCH; continue; }
     par=$(best "$TMP/$name.par")
   fi
   mkdir -p "$TMP/cold.$name"
   s=$(date +%s%N); got=$(LIN_NATIVE_CACHE="$TMP/cold.$name" "$LIN" "$f" 2>/dev/null | sed 's/^=> //'); cold=$(( ($(date +%s%N) - s) / 1000000 ))
-  "$LIN" "$f" >/dev/null 2>&1                                 # warm the default cache for the timed runs
-  if [ "$got" != "$want" ]; then printf '| %-20s | MISMATCH: C %s, Lin %s\n' "$name" "$want" "$got"; continue; fi
+  LIN_FN_TIER=0 "$LIN" "$f" >/dev/null 2>&1                   # warm the default cache for the timed runs, at -O3 now
+  # (not -O1 with -O3 compiling in the background: the timed runs would measure the -O1 unit, or race the compile)
+  if [ "$got" != "$want" ]; then printf '| %-20s | MISMATCH: C %s, Lin %s\n' "$name" "$want" "$got"; tsv "$name" MISMATCH; continue; fi
   c=$(best "$TMP/$name"); l=$(best "$LIN" "$f"); l1=$(best "$LIN" -t 1 "$f")
   cb=$c; [ -n "$par" ] && [ "$par" -lt "$cb" ] && cb=$par
   printf '| %-20s | %5d ms | %8s | %5d ms | %5d ms | %5d ms | %8s | %9s |\n' "$name" "$c" "${par:+$par ms}" "$l" "$l1" "$cold" \
     "$(ratio "$c" "$l1")" "$(ratio "$cb" "$l")"
+  tsv "$name" "$c" "${par:--}" "$l" "$l1" "$cold"
 done

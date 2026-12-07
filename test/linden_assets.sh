@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ================================================================================
-# Linden's sprites and sound (examples/linden/linden.c, SPRITES and SOUND), and the tutorial game that uses them.
+# Linden's sprites and sound (std/linden/linden.c, SPRITES and SOUND), and the tutorial game that uses them.
 #   - PNG files decode to exactly the pixels written into them: RGBA through every row filter, stored and
 #     compressed, and a 4-bit palette with a transparent colour (test/linden_png.py writes them);
 #   - pixel art draws as written, mirrored when asked, see-through where it says so;
@@ -12,20 +12,20 @@
 . "$(dirname "$0")/common.sh"
 lin_test_env "${1:-}" "${2:-}" || exit 1
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-if [ ! -f examples/linden/linden.so ]; then
-  make -s examples/linden/linden.so >/dev/null 2>&1 || { echo "linden_assets: SKIP (examples/linden/linden.so cannot be built)"; exit 0; }
+if [ ! -f std/linden/linden.so ]; then
+  make -s std/linden/linden.so >/dev/null 2>&1 || { echo "linden_assets: SKIP (std/linden/linden.so cannot be built)"; exit 0; }
 fi
 fail=0
 python3 test/linden_png.py "$TMP" || { echo "FAIL: could not write the test PNGs"; exit 1; }
 cat > "$TMP/pngs.lin" <<LIN
 (load "std/std.lin")
-(load "examples/linden/linden.lin")
+(load "std/linden/linden.lin")
 (define draw (\t (frame 120 24 (clear 1193046 (sprite 0 0 0 (sprite 40 0 1 (sprite 80 0 2 nil)))))))
 (game_with (list3 (png "$TMP/rgba.png") (png "$TMP/rgba0.png") (png "$TMP/pal4.png")) draw (\t (\k t)) 0)
 LIN
 cat > "$TMP/art.lin" <<'LIN'
 (load "std/std.lin")
-(load "examples/linden/linden.lin")
+(load "std/linden/linden.lin")
 (define draw (\t (frame 16 8 (clear 0 (sprite 1 1 0 (sprite_at 8 0 1 flip_x 1 (if (eq t 2) (coin nil) nil)))))))
 (game_with (list2 (art "4.4/.4./4.4") (art "1.../11../111./1111")) draw (\t (\k (add t 1))) 0)
 LIN

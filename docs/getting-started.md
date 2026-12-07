@@ -68,6 +68,7 @@ lin build <file.lin> [-o <file.line>]
 | `-e`, `--eval <expr>` | Evaluate the forms in `<expr>` |
 | `-t`, `--threads <n>` | Number of worker threads (default: all cores) |
 | `-b`, `--bench` | After each result, print rewrite steps, node counts and time |
+| `--explain` | At exit, list each call the function compiler declined, where and why, and the C compile time ([details](drivers.md#seeing-where-a-program-is-slow-lin---explain)) |
 | `-v`, `--version` | Print the version |
 | `-h`, `--help` | Print usage |
 
@@ -131,6 +132,7 @@ it can be made executable and run as a command.
 | `LIN_CACHE_DEBUG=1` | Report whether a run came from the program cache |
 | `LIN_FN_OFF=1` | Disable the function compiler; everything is reduced as a net |
 | `LIN_FN_DEBUG=1` | Report each function-compiler decision and timing; `2` also prints the generated C |
+| `LIN_FN_REPORT=1` | At exit, list each call the function compiler declined, where and why (the same as `lin --explain`) |
 | `LIN_NO_SHRINK=1` | Skip compile-time simplification of terms |
 | `LIN_NO_EGRAPH=1` | Skip the e-graph optimiser |
 | `LIN_STEPS=<n>` | Stop reduction after `n` rewrite steps |

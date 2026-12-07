@@ -209,7 +209,7 @@ typedef struct Pat { int kind; const char *name; int64_t cid; int k; struct Pat 
 enum { P_WILD, P_VAR, P_CTOR, P_NUM };
 typedef struct { const char *name, *var; } PBind;
 typedef struct { Pat **ps; Term *body; PBind *b; int nb, id; } PRow;
-typedef struct { Term *body; const char *text; int uses; } PArm;
+typedef struct { Term *body, *guard; const char *text; int uses; } PArm;   /* guard: `(pattern when g body)`, else NULL */
 static PArm *parms; static int pfresh;
 static char PCTXMSG[160];   /* what a branch is missing for, when none is left: "'nil' in a field of 'cons'" */
 
@@ -282,7 +282,21 @@ static Term *pcompile(const char **vs, int nv, PRow *rows, int nr) {
   if (c == nv) {   /* the first row matches whatever is left: bind its variables */
     PRow r = rows[0];
     for (int j = 0; j < nv; j++) if (r.ps[j]->kind == P_VAR) r = prow_bind(r, r.ps[j]->name, vs[j]);
-    return pleaf(&r);
+    PArm *a = &parms[r.id];
+    if (!a->guard) return pleaf(&r);
+    /* A GUARD: (if g body <the rows below, still matching these columns>).  The guard and the body each get the
+       row's bindings; what follows is compiled outside them, so a name it reads is never captured by the row's
+       variables.  The rows below must cover what the guard can refuse -- a match ending in a guarded branch
+       is not exhaustive, and says so. */
+    Term *g = a->uses ? term_copy(a->guard) : a->guard;
+    for (int i = r.nb - 1; i >= 0; i--)
+      if (strcmp(r.b[i].name, r.b[i].var)) g = term_new(TAPP, "", term_new(TLAM, r.b[i].name, g, NULL), pvar(r.b[i].var));
+    Term *yes = pleaf(&r);
+    char ctx[sizeof PCTXMSG]; memcpy(ctx, PCTXMSG, sizeof ctx);
+    if (nr == 1) snprintf(PCTXMSG, sizeof PCTXMSG, "the values the guard of %s refuses", a->text);
+    Term *no = pcompile(vs, nv, rows + 1, nr - 1);
+    memcpy(PCTXMSG, ctx, sizeof ctx);
+    return term_new(TAPP, "if", term_new(TAPP, "", g, yes), no);
   }
   /* rows binding column c to a variable: the binding is made now, and the pattern is then a wildcard */
   PRow *rs = malloc((size_t)nr * sizeof *rs);
@@ -365,6 +379,7 @@ static int pcount(Term *t, const char *v) {   /* occurrences of a (space-named, 
   if (t->type == TVAR) return !strcmp(t->name, v);
   return pcount(t->l, v) + pcount(t->r, v);
 }
+static Term *match_build(Term *scrut, Pat **pats, PArm *arms, int n, int has);
 static Term *parse_match(void) {
   Term *scrut = parse_term();
   int cap = 0, n = 0, has = 0; Pat **pats = NULL; PArm *arms = NULL;
@@ -376,13 +391,19 @@ static Term *parse_match(void) {
     if (n == cap) { cap = cap ? cap * 2 : 8; pats = realloc(pats, (size_t)cap * sizeof *pats); arms = realloc(arms, (size_t)cap * sizeof *arms); }
     int ps = P;
     pats[n] = parse_pat(1, &has);
-    arms[n].text = lin_intern(S + ps, (size_t)(P - ps)); arms[n].uses = 0;
+    arms[n].text = lin_intern(S + ps, (size_t)(P - ps)); arms[n].uses = 0; arms[n].guard = NULL;
+    { skipws(); int sv = P; const char *w = sym();   /* (pattern when guard body); `(pattern when)` is a body named when */
+      if (w && !strcmp(w, "when")) { skipws(); if (S[P] != ')') { arms[n].guard = parse_term(); has |= 2; } else P = sv; } else P = sv; }
     arms[n].body = parse_tail(parse_term());
     { const char **seen = NULL; int sn = 0, sc = 0; pat_vars(pats[n], &seen, &sn, &sc); free(seen); }
     n++;
   }
   skipws(); if (S[P] == ')') P++;
-  if (!n) pfail("match: no branches");
+  return match_build(scrut, pats, arms, n, has);
+}
+/* the dispatch for rows of patterns already read (parse_match, and the field forms below); frees pats and arms */
+static Term *match_build(Term *scrut, Pat **pats, PArm *arms, int n, int has) {
+  if (n <= 0) pfail("match: no branches");
   if (!(has & 1) && !(has & 2)) {
     /* no declared constructor named: positional dispatch, branch by branch, as written (an undeclared
        Scott encoding the program builds itself) */
@@ -415,6 +436,118 @@ static Term *parse_match(void) {
   return t;
 }
 
+/* ---------------- named fields: get, with, new ----------------
+   A datatype's fields have names (`(datatype Point (pt (x num) (y num)))`), and three forms use them, written
+   here in terms of match and the constructors -- nothing new reaches the type checker or the net:
+     (get e x)             the field x of e: a match over the constructors of x's datatype, each giving its x
+     (with e (x v) ...)    e with those fields replaced: each constructor rebuilt with v in x's place
+     (new pt (y 2) (x 1))  the constructor applied to its fields by name, in any order, each given once
+   A field name is resolved by the datatype declared last that has it (as a constructor name is), and must be a
+   field of every constructor of that datatype that `get` or `with` can meet -- else it is an error here, not a
+   value missing at run time.  Each form is only these when its shape says so: `(get a b)` with b not a field
+   name is an application of a function named get, as it always was. */
+typedef struct { const char *ctor; int k; const char **f; } FieldRow;
+static FieldRow *frows; static int nfrows, cfrows;
+static void fields_note(const char *ctor, Term *fields) {
+  int k = 0; for (Term *f = fields; f; f = f->r) k++;
+  const char **fs = malloc(sizeof *fs * (size_t)(k ? k : 1)); int i = 0;
+  for (Term *f = fields; f; f = f->r) fs[i++] = f->name;
+  if (nfrows == cfrows) frows = realloc(frows, sizeof *frows * (size_t)(cfrows = cfrows ? cfrows * 2 : 32));
+  frows[nfrows++] = (FieldRow){ ctor, k, fs };
+}
+static int same_ctor(const char *reg, const char *written) {   /* "geo.pt" (registered in a module) is "pt" */
+  if (!strcmp(reg, written)) return 1;
+  size_t a = strlen(reg), b = strlen(written);
+  return a > b && reg[a - b - 1] == '.' && !strcmp(reg + a - b, written);
+}
+static FieldRow *fields_of(const char *ctor_name) {
+  for (int i = nfrows - 1; i >= 0; i--) if (same_ctor(ctor_name, frows[i].ctor)) return &frows[i];
+  return NULL;
+}
+static int field_ix(const FieldRow *r, const char *f) { for (int j = 0; j < r->k; j++) if (!strcmp(r->f[j], f)) return j; return -1; }
+static const LinCtor *field_dt(const char *f) {    /* the constructor declared last with a field named f */
+  for (int i = nfrows - 1; i >= 0; i--) if (field_ix(&frows[i], f) >= 0) { int64_t id = ctor_find(frows[i].ctor); if (id) return lin_ctor_info(id); }
+  return NULL;
+}
+static Pat *pat_ctor_vars(const LinCtor *ci, int64_t cid, const char **vars) {
+  Pat *p = pat_new(P_CTOR, ci->name); p->cid = cid; p->k = ci->k; p->sub = malloc(sizeof *p->sub * (size_t)(ci->k ? ci->k : 1));
+  for (int j = 0; j < ci->k; j++) p->sub[j] = vars[j] ? pat_new(P_VAR, vars[j]) : pat_new(P_WILD, "_");
+  return p;
+}
+/* (get e f) / (with e (f v) ..): one row per constructor of f's datatype; NULL when the shape is not this form */
+static Term *parse_field_form(int with) {
+  int p0 = P;
+  Term *e = parse_term(); skipws();
+  const char **fs = NULL; Term **vs = NULL; int nf = 0;
+  if (!with) {
+    const char *f = sym(); skipws();
+    if (!f || S[P] != ')' || !field_dt(f)) { P = p0; return NULL; }
+    P++; fs = malloc(sizeof *fs); fs[nf++] = f;
+  } else {
+    for (;;) {
+      skipws(); if (S[P] == ')') { P++; break; }
+      if (S[P] != '(') { P = p0; free(fs); free(vs); return NULL; }
+      P++; skipws(); const char *f = sym();
+      if (!f || !field_dt(f)) { P = p0; free(fs); free(vs); return NULL; }
+      Term *v = parse_term(); skipws(); if (S[P] != ')') pfail("with: expected (field value)"); P++;
+      for (int i = 0; i < nf; i++) if (!strcmp(fs[i], f)) pfailf("with: the field '%s' is given twice", f, NULL);
+      fs = realloc(fs, sizeof *fs * (size_t)(nf + 1)); vs = realloc(vs, sizeof *vs * (size_t)(nf + 1));
+      fs[nf] = f; vs[nf] = v; nf++;
+    }
+    if (!nf) { P = p0; free(fs); free(vs); return NULL; }
+  }
+  const char *form = with ? "with" : "get";
+  const LinCtor *c0 = field_dt(fs[0]);
+  for (int i = 1; i < nf; i++) { const LinCtor *ci = field_dt(fs[i]);
+    if (strcmp(ci->dt, c0->dt)) { char m[sizeof PMSG]; snprintf(m, sizeof m, "with: '%s' is a field of '%s' and '%s' of '%s'", fs[0], c0->dt, fs[i], ci->dt); pfail(m); } }
+  int m = c0->m; Pat **pats = malloc(sizeof *pats * (size_t)m); PArm *arms = calloc((size_t)m, sizeof *arms);
+  for (int i = 0; i < m; i++) {
+    int64_t cid = ctor_of(c0->dt, i); const LinCtor *ci = lin_ctor_info(cid);
+    FieldRow *r = fields_of(ci->name);
+    for (int x = 0; x < nf; x++) if (!r || field_ix(r, fs[x]) < 0) {
+      char msg[sizeof PMSG]; snprintf(msg, sizeof msg, "%s: '%s' has no field '%s' (every constructor of '%s' must have it)", form, ci->name, fs[x], c0->dt); pfail(msg); }
+    const char **vars = calloc((size_t)(ci->k ? ci->k : 1), sizeof *vars);
+    Term *body;
+    if (!with) { int j = field_ix(r, fs[0]); vars[j] = pfresh_name(); body = pvar(vars[j]); }
+    else {
+      for (int j = 0; j < ci->k; j++) vars[j] = pfresh_name();
+      body = pvar(ci->name);
+      for (int j = 0; j < ci->k; j++) {
+        Term *a = NULL;
+        for (int x = 0; x < nf; x++) if (field_ix(r, fs[x]) == j) a = i ? term_copy(vs[x]) : vs[x];
+        body = term_new(TAPP, "", body, a ? a : pvar(vars[j]));
+      }
+    }
+    pats[i] = pat_ctor_vars(ci, cid, vars); free(vars);
+    arms[i].body = body; arms[i].text = lin_internf("(%s ...)", ci->name);
+  }
+  free(fs); free(vs);
+  return match_build(e, pats, arms, m, 3);
+}
+/* (new C (f v) ...): C applied to its fields in declared order; NULL when C has no named fields here */
+static Term *parse_new(void) {
+  int p0 = P; skipws();
+  const char *cn = sym(); FieldRow *r = cn ? fields_of(cn) : NULL;
+  if (!r || !ctor_find(cn)) { P = p0; return NULL; }
+  Term **val = calloc((size_t)(r->k ? r->k : 1), sizeof *val);
+  for (;;) {
+    skipws(); if (S[P] == ')') { P++; break; }
+    if (S[P] != '(') pfailf("new: expected (field value) after '%s'", cn, NULL);
+    P++; skipws(); const char *f = sym(); if (!f) pfail("new: expected a field name");
+    int j = field_ix(r, f);
+    if (j < 0) { char m[sizeof PMSG]; snprintf(m, sizeof m, "new: '%s' has no field '%s'", cn, f); pfail(m); }
+    if (val[j]) pfailf("new: the field '%s' is given twice", f, NULL);
+    val[j] = parse_term(); skipws(); if (S[P] != ')') pfail("new: expected (field value)"); P++;
+  }
+  Term *t = pvar(lin_ctor_info(ctor_find(cn))->name);
+  for (int j = 0; j < r->k; j++) {
+    if (!val[j]) { char m[sizeof PMSG]; snprintf(m, sizeof m, "new: '%s' needs its field '%s'", cn, r->f[j]); pfail(m); }
+    t = term_new(TAPP, "", t, val[j]);
+  }
+  free(val);
+  return t;
+}
+
 static Term *parse_atom(const char *kw) {
   if (isnum(kw)) { Term *t = term_new(TNUM, kw, NULL, NULL); return t; }
   if (isfloat(kw)) { Term *t = term_new(TFLOAT, kw, NULL, NULL); return t; }
@@ -430,7 +563,24 @@ static Term *list_value(Term *h, Term *t) {
   return term_new(TLAM, " c", term_new(TLAM, " n", b, NULL), NULL);
 }
 
+/* WHERE A TERM WAS READ: its line and column, counted from the form's own start (parse_forms sets it), so an
+   error can name the expression and not only the form.  The count resumes from the last position asked for,
+   which only grows while one form is read. */
+static int pos_line0, pos_off0, pos_off, pos_line;
+static void pos_at(int off, int *line, int *col) {
+  if (off < pos_off || pos_off < pos_off0) { pos_off = pos_off0; pos_line = pos_line0; }
+  for (; pos_off < off; pos_off++) pos_line += S[pos_off] == '\n';
+  int b = off; while (b > 0 && S[b - 1] != '\n') b--;
+  *line = pos_line; *col = off - b + 1;
+}
+static Term *parse_term_at(void);
 static Term *parse_term(void) {
+  skipws(); int at = P;
+  Term *t = parse_term_at();
+  if (t && !t->line && pos_line0) { t->file = lin_parse_file; pos_at(at, &t->line, &t->col); }
+  return t;
+}
+static Term *parse_term_at(void) {
   skipws();
   if (!S[P]) pfail("unexpected end of input");
   if (S[P] == ')') pfail("unexpected ')'");
@@ -469,6 +619,7 @@ static Term *parse_term(void) {
   if (S[P] == '(') {
     P++; skipws();
     if (S[P] == '(') return parse_tail(parse_term());
+    int kw_at = P;
     const char *kw = sym();
     if (!kw) pfail("empty '('");
     if (islambda(kw)) {
@@ -531,6 +682,8 @@ static Term *parse_term(void) {
       return term_new(TAPP, "", e, unit_id());
     }
     if (!strcmp(kw, "match")) return parse_match();
+    if (!strcmp(kw, "get") || !strcmp(kw, "with")) { Term *t = parse_field_form(kw[0] == 'w'); if (t) return t; }
+    if (!strcmp(kw, "new")) { Term *t = parse_new(); if (t) return t; }
     if (!strcmp(kw, "datatype") || !strcmp(kw, "data")) {
       skipws(); const char *dn;
       /* generic form: (datatype (Name p1 p2 ..) (Ctor f..) ..) declares `Name`
@@ -573,6 +726,7 @@ static Term *parse_term(void) {
         }
         P++; /* consume ')' */
         Term *c = term_new(TVAR, cn, fields, NULL);
+        fields_note(cn, fields);
         if (!ctrs) ctrs = tail = c; else { tail->r = c; tail = c; }
         skipws();
       }
@@ -606,7 +760,9 @@ static Term *parse_term(void) {
       free(names); free(vals);
       return body;
     }
-    return parse_tail(parse_atom(kw));
+    { Term *h = parse_atom(kw);                         /* (the head's own place: an unbound name is reported there) */
+      if (h && !h->line && pos_line0) { h->file = lin_parse_file; pos_at(kw_at, &h->line, &h->col); }
+      return parse_tail(h); }
   }
   const char *kw = sym();
   if (!kw) pfail("unexpected character");
@@ -655,13 +811,18 @@ void parse_forms(const char *src, FormFn fn, void *ud) {
     line = line_at(line, lpos, start); lpos = start;
     if (setjmp(PJ)) {
       char msg[400], tmp[300];
-      snprintf(msg, sizeof msg, "parse error: %s (at %s)", PMSG, lin_where(tmp, sizeof tmp, S[P] ? line_at(line, start, P) : line));
+      { int el = S[P] ? line_at(line, start, P) : line; lin_where(tmp, sizeof tmp, el);
+        if (S[P]) { int b = P; while (b > 0 && S[b - 1] != '\n') b--; size_t tl = strlen(tmp); snprintf(tmp + tl, sizeof tmp - tl, ":%d", P - b + 1); } }
+      snprintf(msg, sizeof msg, "parse error: %s (at %s)", PMSG, tmp);
       lin_form_line = line;
       fn(NULL, msg, ud);
       P = resync(start);
       continue;
     }
+    int sl0 = pos_line0, so0 = pos_off0, so = pos_off, sl = pos_line;
+    pos_line0 = line; pos_off0 = start; pos_off = start; pos_line = line;
     Term *t = parse_term();
+    pos_line0 = sl0; pos_off0 = so0; pos_off = so; pos_line = sl;
     const char *file = lin_parse_file;
     lin_form_line = line;
     fn(t, NULL, ud);

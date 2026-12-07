@@ -21,6 +21,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <dlfcn.h>
+#include <unistd.h>
 
 #define WIRE(n, p) ((n)->wire[(p).node * 3 + (p).port])
 

@@ -249,6 +249,50 @@ unknown name in a pattern is a variable:
 ;        constructor, so it is a variable and takes every value (at file.lin:1)
 ```
 
+A branch may have a **guard**: `(pattern when condition body)`. The branch is
+taken only if the pattern matches and the condition is true. Otherwise matching
+continues with the branches below it. The guard sees the pattern's variables.
+Since a guard can refuse, a match whose last branch is guarded is not exhaustive,
+and the error names what the guard may refuse.
+
+```scheme
+(define sign (\n (match n (k when (lt k 0) -1) (0 0) (_ 1))))
+(sign -5)
+; => -1
+(define firstneg (\l (match l
+  ((cons h t) when (lt h 0) h)
+  ((cons h t) (firstneg t))
+  (nil 0))))
+```
+
+### Named fields
+
+A field declared with a name can be read, replaced and given by that name:
+
+| Form | Meaning |
+|------|---------|
+| `(get e x)` | the field `x` of `e` |
+| `(with e (x v) ...)` | `e` with those fields replaced (a new value; `e` is unchanged) |
+| `(new C (x v) ...)` | the constructor `C` applied to its fields by name, in any order |
+
+```scheme
+(datatype Point (pt (x num) (y num)))
+(define p (new pt (y 2) (x 1)))
+(get p x)
+; => 1
+(with p (x 10))
+; => (pt 10 2)
+```
+
+A field name is resolved to the datatype declared last that has a field of that
+name. `get` and `with` match over every constructor of that datatype, so each
+constructor must have the field; a datatype whose constructors all share a `tag`
+field can read `(get s tag)` from any of them. A missing, unknown or repeated
+field is an error when the program is read. The forms are rewritten into `match`
+and the constructor, so they cost what the hand-written match costs. Each form
+applies only when its shape fits: `(get a b)` where `b` is not a field name is
+still an application of a function named `get`.
+
 A match compiles to the datatype's own dispatch (a value applied to one branch
 per constructor), with a number pattern becoming an `eq` test, so nested
 patterns cost what the hand-written nested matches would.
@@ -260,11 +304,13 @@ checked before it runs.
 
 ```scheme
 (add 1 true)
-; error: type mismatch: num vs bool in (add 1 true) (at file.lin:1)
+; error: type mismatch: num vs bool in (add 1 true) (at file.lin:1:1)
 ```
 
 An error names the two types that clash, the expression whose typing found the
-clash, and where: the file and line of the form, and for a definition, its name.
+clash, and where that expression is: its file, line and column, and for a
+definition, the definition's name. An unbound name is reported at the name
+itself, and a parse error at the character where reading stopped.
 
 | Type | Written |
 |------|---------|
@@ -373,11 +419,11 @@ A result is printed according to its type:
 
 ## Limitations
 
-- Patterns have no guards, and no string or float literals.
+- Patterns have no string or float literals.
 - A type variable in a `define!` annotation is not held to be polymorphic: the
   body only has to agree with the annotation, not be as general as it.
 - There are no type classes or traits: integer and float operations have
   different names, and a container's element operations are passed explicitly
   (see `omap_insert`).
-- There are no records; a datatype's fields are positional.
-- Type errors give the form's line, not the column of the expression within it.
+- Fields are named only within a datatype: two datatypes with a field of the
+  same name resolve it to the later one.

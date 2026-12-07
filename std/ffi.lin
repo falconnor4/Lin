@@ -16,7 +16,7 @@
 (define exit     (\c (ffi.ccall "exit" (cons c nil))))
 (define getenv   (\name (ffi.ccall "getenv" (cons name nil))))
 (define system   (\cmd (ffi.ccall "system" (cons cmd nil))))
-(define load_lib (\lib (ffi.ccall "dlopen" (cons lib nil))))
+(define load_lib (\lib (ffi.ccall "lin_dlopen" (cons lib nil))))   ; (found as a source file is: src/main.c, lin_dlopen)
 (define folds    (ffi.ccall "lin_folds" nil))  ; native-driver fold count
 (define folded   (ffi.ccall "lin_folded" nil)) ; true once any driver folded
 

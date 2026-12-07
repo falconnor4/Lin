@@ -64,7 +64,7 @@ if [ ${#PROGS[@]} -gt 0 ]; then
   printf 'const LinFnUnit lin_fn_units[] = {\n%b  { 0, 0, 0, 0 }\n};\n' "$rows" >> "$UNITS"
   echo "web/build.sh: ${#UOBJS[@]} unit(s) compiled ahead"
 fi
-SRCS="src/*.c std/drivers/arith.c std/drivers/readback.c std/drivers/text.c std/drivers/simd.c std/drivers/fn.c std/drivers/copy.c examples/linden/linden.c examples/linden/linden3d.c web/plugins.c $UNITS"
+SRCS="src/*.c std/drivers/arith.c std/drivers/readback.c std/drivers/text.c std/drivers/simd.c std/drivers/fn.c std/drivers/copy.c std/linden/linden.c std/linden/linden3d.c web/plugins.c $UNITS"
 # A deep stack (the reducer and the parser recurse as deep as the program's data); memory that grows.
 link() {   # link <name> [flags...]: the engine as <out>/<name>.js
   local name=$1; shift
@@ -73,8 +73,7 @@ link() {   # link <name> [flags...]: the engine as <out>/<name>.js
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=64MB \
     -sEXPORTED_FUNCTIONS=_main,_lin_resume,_linden_fb,_linden_w,_linden_h,_linden_input,_linden_audio,_linden_rate \
     -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV,HEAPU8,wasmMemory \
-    --preload-file std@/std --preload-file examples/linden/linden.lin@/examples/linden/linden.lin \
-    --preload-file examples/linden/linden3d.lin@/examples/linden/linden3d.lin \
+    --preload-file std@/std \
     --preload-file examples/linden/assets@/examples/linden/assets \
     --exclude-file '*.so' --exclude-file '*.c' -lm
 }

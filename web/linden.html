@@ -76,7 +76,7 @@ function pad() {
   }
   return k;
 }
-// Sound: Linden mixes it (examples/linden/linden.c, SOUND); the page asks for the next samples a little ahead of
+// Sound: Linden mixes it (std/linden/linden.c, SOUND); the page asks for the next samples a little ahead of
 // the audio clock and queues them.  The context starts on the Start click: a page may not make sound before one.
 let audio = null, audioAt = 0;
 function sound() {

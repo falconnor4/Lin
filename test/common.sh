@@ -68,9 +68,9 @@ lin_fresh() {
     done
   fi
   # Linden's plugin is loaded by path from the checkout, so it is the checkout's code whatever std is in use.
-  so="$ROOT/examples/linden/linden.so"
+  so="$ROOT/std/linden/linden.so"
   if [ -e "$so" ]; then
-    for src in "$ROOT"/examples/linden/linden.c "$ROOT"/examples/linden/linden3d.c "$ROOT"/examples/linden/linden3d.h "$ROOT"/src/lin.h; do
+    for src in "$ROOT"/std/linden/linden.c "$ROOT"/std/linden/linden3d.c "$ROOT"/std/linden/linden3d.h "$ROOT"/src/lin.h; do
       [ "$src" -nt "$so" ] && { newer="$src"; break; }
     done
     if [ -n "$newer" ]; then

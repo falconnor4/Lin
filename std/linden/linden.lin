@@ -1,5 +1,5 @@
 ; ==============================================================================
-; linden.lin -- the Lin side of Linden, a small game engine (examples/linden/linden.c)
+; linden.lin -- the Lin side of Linden, a small game engine (std/linden/linden.c)
 ; ------------------------------------------------------------------------------
 ; A GAME IS A LOOP OVER A VALUE.  The state is any Lin value; two pure functions
 ; say what it looks like and what it becomes:
@@ -70,7 +70,7 @@
 ;
 ; Run from the repository root: the plugin is loaded by that path (linden.plugin).
 ;     make linden && ./lin examples/linden/leaves.lin
-; See examples/linden/README.md for headless runs, screenshots and the browser.
+; See std/linden/README.md for headless runs, screenshots and the browser.
 ; ==============================================================================
 
 (namespace linden)
@@ -78,7 +78,7 @@
 ; --- starting --------------------------------------------------------------------
 ; Opening the plugin is itself an effect, so it happens when the game starts, not when
 ; this file is read: `(run turn start)` loads it and then loops `turn` from `start`.
-(define plugin "examples/linden/linden.so")
+(define plugin "std/linden/linden.so")
 
 ; --- the frame ---------------------------------------------------------------
 (define frame (\w (\h (\cmds (cons w (cons h cmds))))))
@@ -143,6 +143,7 @@
 (define key_b 32)
 (define key_start 64)
 (define key_quit 128)
+(define key_rewind 65536)        ; Backspace or R: held, time runs back (LINDEN_REWIND, below)
 (define down (\keys (\k (not (eq (band keys k) 0)))))
 (define pressed (\keys (\k (not (eq (band (shr keys 8) k) 0)))))
 (define mouse_x (\m (band m 65535)))
@@ -154,8 +155,52 @@
 (define run_with (\as (\turn (\s (io_wait (load_lib linden.plugin) (\_ (linden.load_sprites as (\_ (io_loop s turn)))))))))
 (define game (\draw (\update (\s (linden.run (\w (linden.play (draw w) (\keys
   (if (linden.down keys linden.key_quit) io_done (io_next (update w keys)))))) s)))))
-(define game_with (\as (\draw (\update (\s (linden.run_with as (\w (linden.play (draw w) (\keys
-  (if (linden.down keys linden.key_quit) io_done (io_next (update w keys)))))) s))))))
+; game_with asks once, before its loop, whether to keep a past to rewind through (LINDEN_REWIND=n: see
+; game_rewind below).  Unset, the loop is the plain one: a game pays nothing for rewind until it is asked for.
+(define game_with (\as (\draw (\update (\s
+  (io_wait (load_lib linden.plugin) (\_ (linden.load_sprites as (\_ (io_wait (ccall "linden_rewind" nil) (\n
+    (if (eq n 0)
+      (io_loop s (\w (linden.play (draw w) (\keys
+        (if (linden.down keys linden.key_quit) io_done (io_next (update w keys)))))))
+      (io_loop (linden.history s) (\h (linden.play (draw (linden.now h)) (\keys
+        (if (linden.down keys linden.key_quit) io_done (io_next (linden.rewind linden.key_rewind n update h keys)))))))))))))))))))
+
+; --- rewind: time runs backwards while a button is held ---------------------------------
+; A world is a value, and a past world is still there while something holds it: so rewinding is keeping the
+; last worlds and stepping back through them.
+;
+;     LINDEN_REWIND=30 ./lin examples/linden/garden.lin
+;
+; turns it on for any game_with game, with no change to the game: hold Backspace (or R) and time runs back.
+; A game can also choose it itself, with its own button:
+;
+;     (game_rewind sprites key_b 30 draw update start)
+;
+; is game_with, but while key_b is held the game steps back a frame at a time instead of calling update --
+; at least 30 frames back, and at most 60 worlds kept (two runs of n: the newer replaces the older when it
+; is full, so a frame never copies the history).  `rewind` is the step itself, over a History (`history`,
+; `now`), for a game that runs its own loop.
+;
+; THE COST is high today: every world kept costs frame time, about 1 ms each for the garden's world (n 30:
+; ~47 ms a frame; n 120: ~190 ms).  The compiled loop reads its whole state in from the net and writes it
+; back every frame, and a History's type parameter keeps parts of the step on the net (std/linden/README.md).
+; Keep n small, or go back through a recording instead (LINDEN_REPLAY, std/linden/dev.sh).
+(datatype (History w) (history_of (hnow w) (hnewer list w) (hcount num) (holder list w)))
+(define history (\w (history_of w nil 0 nil)))
+(define now (\h (match h ((history_of w a c b) w))))
+(define rewind (\key (\n (\update (\h (\keys (match h
+  ((history_of w newer c older)
+    (if (linden.down keys key)
+      (match newer
+        ((cons p rest) (history_of p rest (sub c 1) older))
+        (nil (match older
+          ((cons p rest) (history_of p rest (sub n 1) nil))
+          (nil (history_of w nil 0 nil)))))
+      (if (lt (add c 1) n)
+        (history_of (update w keys) (cons w newer) (add c 1) older)
+        (history_of (update w keys) nil 0 (cons w newer))))))))))))
+(define game_rewind (\as (\key (\n (\draw (\update (\s (linden.run_with as (\h (linden.play (draw (linden.now h)) (\keys
+  (if (linden.down keys linden.key_quit) io_done (io_next (linden.rewind key n update h keys)))))) (linden.history s)))))))))
 
 (namespace _)
 (export linden)

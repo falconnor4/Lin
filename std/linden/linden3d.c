@@ -283,7 +283,7 @@ static struct {
   int inited;
 } view;
 static Draw *draws; static int ndraws, cdraws;
-static PLight lights[64]; static int nlights;
+static PLight *lights; static int nlights, clights;   /* (the frame's point lights: as many as it has) */
 static void view_init(void) {
   if (view.inited) return;
   view.inited = 1;
@@ -936,7 +936,7 @@ void r3d_cmd(int64_t op, const int64_t *p, uint32_t *fb, int W, int H) {
   case 18: view.sun_dir = vnorm(v3(fbits(p[0]), fbits(p[1]), fbits(p[2]))); view.sun_col = v3(fbits(p[3]), fbits(p[4]), fbits(p[5])); break;
   case 19: view.zenith = v3(fbits(p[0]), fbits(p[1]), fbits(p[2])); view.horizon = v3(fbits(p[3]), fbits(p[4]), fbits(p[5])); view.ground = v3(fbits(p[6]), fbits(p[7]), fbits(p[8])); break;
   case 20: view.fog = fbits(p[0]); view.fog_col = v3(fbits(p[1]), fbits(p[2]), fbits(p[3])); break;
-  case 21: if (nlights < 64) { PLight *L = &lights[nlights++]; L->p = v3(fbits(p[0]), fbits(p[1]), fbits(p[2])); L->c = v3(fbits(p[3]), fbits(p[4]), fbits(p[5])); L->r = fbits(p[6]); if (!(L->r > 0)) nlights--; } break;
+  case 21: if (grow((void **)&lights, &clights, nlights + 1, sizeof *lights)) { PLight *L = &lights[nlights++]; L->p = v3(fbits(p[0]), fbits(p[1]), fbits(p[2])); L->c = v3(fbits(p[3]), fbits(p[4]), fbits(p[5])); L->r = fbits(p[6]); if (!(L->r > 0)) nlights--; } break;
   case 22: rot_ypr(fbits(p[5]), fbits(p[6]), fbits(p[7]), fbits(p[8]), m, v3(fbits(p[2]), fbits(p[3]), fbits(p[4]))); add_draw((int)p[0], (int)p[1], m); break;
   case 23: view.exposure = fbits(p[0]); view.bloom = fbits(p[1]); break;
   case 24: for (int i = 0; i < 12; i++) m[i] = fbits(p[2 + i]);

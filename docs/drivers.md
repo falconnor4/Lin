@@ -45,7 +45,10 @@ programs rely on (`arith`, `readback`, `fn`); the others are opt-in.
 | `get_driver` | Name of the active driver |
 
 A driver that is not part of the standard library can be loaded by path with
-`load_lib` and then registered by name; `examples/linden/` does this.
+`load_lib` and then registered by name; `std/linden/` does this. `load_lib`
+finds a relative path as `load` does: a `std/...` path in the configured
+standard library, then beside the file being read, then from the working
+directory.
 
 ## The drivers
 
@@ -104,6 +107,28 @@ difference cannot be observed, and otherwise leaves the call to the net:
 - Any shape of net it does not recognise
 
 `LIN_FN_DEBUG=1` prints each decision and the reason for each decline.
+
+### Seeing where a program is slow: `lin --explain`
+
+A declined call is not an error, since the net computes the same answer, but it
+is where a program runs slowly. `lin --explain prog.lin` prints a summary to
+stderr when the program ends. Each declined call is listed with the place of the
+expression or definition being evaluated, how many times it was declined there,
+and why. The summary also says how many units the C compiler built on this run
+and how long that took:
+
+```
+$ lin --explain prog.lin
+=> 12
+lin: the function compiler declined 6 calls (the net computed them: same answer, slower)
+  prog.lin:4  2x  a value applied to something that is not a branch
+  prog.lin:4  4x  a closure where a number belongs
+lin: compiled 1 unit with the C compiler (38 ms; cached, so the next run skips this)
+```
+
+The program's output is unchanged; the summary goes only to stderr.
+`LIN_FN_REPORT=1` does the same as `--explain`. `bench/coverage.sh` totals the
+reasons over many programs, and so is the work list for widening the compiler.
 
 ### Recursive calls it declines
 
@@ -334,8 +359,19 @@ Compiled code computes a shared value once, as the net does.
 ### Parallelism
 
 - **Independent calls.** When a function's result combines two or more recursive
-  calls, as in `fib` or a tree traversal, they run on separate threads down to a
-  depth chosen from the thread count.
+  calls, as in `fib` or a tree traversal, they run in parallel. In a unit that
+  computes only numbers, each fork goes to one process-wide pool of worker
+  threads that balances the work by stealing. The forking call pushes one
+  branch onto its worker's queue and computes the other. An idle worker takes
+  the oldest task from another worker's queue, because that task is the
+  largest. A join whose task nobody took runs the task itself; a join whose
+  task was taken runs other pending work until the task is done. Since a fork
+  costs only a push and a pop, forks continue to `lg(threads) + 12` levels
+  (`LIN_FN_FORK_DEPTH` changes the 12), so lopsided trees such as
+  `bench/nqueens.lin` keep every core busy to the end. On 4 cores this took
+  nqueens from 123 ms to 49 ms, against 46 ms for C with OpenMP tasks. A unit
+  that builds data still starts a thread per fork down to `lg(threads) + 2`,
+  because its memory arena and guard belong to a thread.
 - **Maps.** A loop that builds a list from a list, each element by a call, is
   split into stretches that run on separate threads; each builds its part of the
   result, and the parts are joined in order.
@@ -357,13 +393,25 @@ Compiled code computes a shared value once, as the net does.
   associativity is assumed.
 
 All are checked to give the same answer at every thread count
-(`test/fn_compile.sh`).
+(`test/fn_compile.sh`, `test/fork_pool.sh`).
 
 ### Caching
 
 Generated C is compiled once and cached by content hash under
 `~/.cache/lin/native` (`LIN_NATIVE_CACHE` overrides the location). The first run
 of a program pays for the C compiler; later runs load the cached library.
+
+A call's numbers are written into the C as literals: the entry's constants, and
+small constant data given as arguments. That is the best code for a call made
+once. A program that makes the same call on different values, such as a game
+asking its opponent about each position, would otherwise get a new unit per
+value, each identical except for its literals. So each unit is also remembered
+with its literal numbers blanked out. When a call would need a unit that differs
+from an earlier one only in its literals, and that unit is not already built,
+the call is compiled again with those values passed in at run time: the data as
+arguments and the constants as a table. Every later call of that kind shares
+the unit. On `examples/games/tictactoe.lin` this cuts a cold run from 18 units to
+12 (`test/fn_explain.sh`).
 
 ### The program cache
 
@@ -402,6 +450,8 @@ whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
 | `LIN_FN_OFF=1` | Disable the function compiler |
 | `LIN_FN_TIER=0` | Compile a new unit at `-O3` before running it, instead of `-O1` now and `-O3` in the background |
 | `LIN_FN_DEBUG=1` | Print decisions and timings; `2` also prints the generated C |
+| `LIN_FN_REPORT=1` | At exit, summarise declined calls (place, count, reason) and C compile time; the same as `lin --explain` |
+| `LIN_FN_NO_KT=1` | Always write a call's constants as literals, building a unit per value (for comparison) |
 | `LIN_FN_NOFUSE=1` | Do not fuse loops (for comparison) |
 | `LIN_Y_OFF=1` | Leave declined recursive calls to the Y combinator's own copying (for comparison) |
 | `LIN_FN_POISON=1` | Fill freed blocks with an invalid address, so that memory read after it is freed fails instead of working by chance. The whole test suite and every benchmark pass under it |

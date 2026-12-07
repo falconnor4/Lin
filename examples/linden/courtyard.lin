@@ -11,8 +11,8 @@
 ;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_FRAMES=30 LINDEN_PPM=c.ppm LINDEN_STATS=1 ./lin ...
 ; ==============================================================================
 (load "std/std.lin")
-(load "linden.lin")
-(load "linden3d.lin")
+(load "std/linden/linden.lin")
+(load "std/linden/linden3d.lin")
 
 ; --- the light: the sun, the sky (the bake's and the frame's must agree) ---------
 (define SUN_X 0.45) (define SUN_Y 0.75) (define SUN_Z -0.35)

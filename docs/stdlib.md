@@ -375,7 +375,7 @@ the `regexredux` benchmark).
 | Name | Meaning |
 |------|---------|
 | `(ccall name args)` | Call the C function `name` with a list of arguments |
-| `(load_lib path)` | Open a shared library |
+| `(load_lib path)` | Open a shared library; a relative path is found as `load` finds one (`std/...` in the standard library) |
 | `(getenv name)`, `(system command)`, `(exit code)` | The C functions of the same names |
 
 ## Other modules
@@ -385,3 +385,4 @@ the `regexredux` benchmark).
 | `std/sat.lin` | Boolean formula combinators and witness search (`exists`, `forall`, `probe1` ... `probe5`, `verify1` ... `verify5`) |
 | `std/loop.lin` | Iteration by a Church numeral (`loop`, `count`) |
 | `std/drivers/*.lin` | Driver loaders; see [Drivers](drivers.md) |
+| `std/linden/linden.lin`, `std/linden/linden3d.lin` | Linden, the game engine (2D and 3D); see [its README](../std/linden/README.md) and the [tutorial](linden-tutorial.md) |
