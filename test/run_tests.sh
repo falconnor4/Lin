@@ -660,7 +660,7 @@ fi
 # Tier 6: Budget, Command Line Interface & Flag Invariants
 # ----------------------------------------------------------------------------
 if bash test/test_cli_flags.sh "$LIN_BIN" >/dev/null 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/test_cli_flags.sh (7 checks)"
+  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/test_cli_flags.sh (8 checks)"
 else
   fail=$((fail+1)); echo "FAIL test/test_cli_flags.sh"; bash test/test_cli_flags.sh "$LIN_BIN"
 fi

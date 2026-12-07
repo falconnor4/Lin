@@ -837,9 +837,9 @@ void eval_form(Term *t) {
   if (t->type == TDEF || t->type == TDEFX || t->type == TNS || t->type == TOPEN) return;
   int track = lin_form_key && !form_nest && !quiet_forms;
   if (track) { form_count++; lin_form_idx = -1; }
-  if (!type_check(t, &sch, err, sizeof err)) { char tmp[300]; printf("error: %s (at %s)\n", err, lin_type_where(tmp, sizeof tmp, lin_form_line)); if (track) form_bad = 1; return; }
+  if (!type_check(t, &sch, err, sizeof err)) { char tmp[300]; lin_errors++; printf("error: %s (at %s)\n", err, lin_type_where(tmp, sizeof tmp, lin_form_line)); if (track) form_bad = 1; return; }
   Term *ex = expand_defs(t); Net *np = malloc(sizeof *np); net_init(np, 1 << 10);   /* (on the heap: a suspended program keeps it, at this address) */
-  if (!compile(ex, np, err, sizeof err)) { printf("error: %s\n", err); net_free(np); free(np); term_free(ex); if (track) form_bad = 1; return; }
+  if (!compile(ex, np, err, sizeof err)) { lin_errors++; printf("error: %s\n", err); net_free(np); free(np); term_free(ex); if (track) form_bad = 1; return; }
   if (track) {
     int dom = type_domain(sch.t);
     if (form_bad || term_impure(ex) || !(dom == DT_NUM || dom == DT_BOOL || dom == DT_FLOAT)) form_bad = 1;
@@ -853,7 +853,7 @@ void eval_form(Term *t) {
   /* `steps >= STEP_LIMIT` means the reduction stopped because it ran out of budget, not because it
      reached a value.  Printing the net regardless is how a *partial* graph becomes the answer with
      exit status 0: measured, `(fib 12)` printed 0 where the answer is 144. */
-  if (steps >= STEP_LIMIT) printf("error: no value within %" PRId64 " reduction steps\n", STEP_LIMIT);
+  if (steps >= STEP_LIMIT) { lin_errors++; printf("error: no value within %" PRId64 " reduction steps\n", STEP_LIMIT); }
   else if (run_and_report(np, type_domain(sch.t))) {   /* suspended: the net lives on until lin_resume ends it */
     io_suspended = np;
     if (track) form_bad = 1;
@@ -1392,6 +1392,7 @@ static void annot_flush(int from, int final) {
     if (!ok && !final && !strncmp(err, "unbound variable", 16)) { annq[keep++] = annq[i]; continue; }
     if (!ok) {
       char wb[400];
+      lin_errors++;
       if (annq[i].file) printf("error: '%s' does not have the type it states: %s (at %s)\n", d->name, err, lin_type_where(wb, sizeof wb, annq[i].line));
       else printf("error: '%s' does not have the type it states: %s (at line %d)\n", d->name, err, annq[i].line);
     }
@@ -1403,13 +1404,13 @@ static int parse_std;                              /* the file being read is the
 static void form_cb(Term *t, const char *perr, void *ud) {
   (void)ud;
   if (io_suspended) { term_free(t); return; }   /* (a suspended form has not finished: nothing after it runs yet) */
-  if (perr) { build_read_err = 1; printf("error: %s\n", perr); return; }
+  if (perr) { build_read_err = 1; lin_errors++; form_bad = 1; printf("error: %s\n", perr); return; }
   build_read_err = 0;
   if (t->type == TDEF || t->type == TDEFX || (t->type != TLOAD && t->type != TNS && t->type != TOPEN && t->type != TEXPORT && t->type != TDATATYPE))
     lazy_demand_term(t->type == TDEF || t->type == TDEFX ? t->l : t);   /* (what this form names, loaded first) */
   if (t->type == TLOAD) {
     if (lin_form_key && !form_nest && strncmp(t->name, "std/", 4)) form_bad = 1;   /* (another source file: not in the key) */
-    form_nest++; if (!load_file(t->name)) printf("error: cannot load '%s'\n", t->name); form_nest--;
+    form_nest++; if (!load_file(t->name)) { lin_errors++; form_bad = 1; printf("error: cannot load '%s'\n", t->name); } form_nest--;
   }
   else if (t->type == TNS) set_namespace(t->name);
   else if (t->type == TOPEN) open_namespace(t->name);
@@ -1722,6 +1723,7 @@ static void repl(void) {
 }
 
 int lin_threads = 0;
+int lin_errors = 0;
 
 static void print_usage(const char *prog) {
   printf("usage: %s [options] [files...]\n"
@@ -1928,9 +1930,9 @@ int main(int argc, char **argv) {
     }
     if (argv[i][0] == '-') { fprintf(stderr, "unknown option: %s\n", argv[i]); print_usage(argv[0]); return 1; }
     /* (the one program of the run: the cache may answer for it) */
-    if (!(i == argc - 1 && !ran_eval && !bench_mode ? load_main_file(argv[i]) : load_file(argv[i]))) fprintf(stderr, "error: cannot read '%s'\n", argv[i]);
+    if (!(i == argc - 1 && !ran_eval && !bench_mode ? load_main_file(argv[i]) : load_file(argv[i]))) { lin_errors++; fprintf(stderr, "error: cannot read '%s'\n", argv[i]); }
     ran_eval = 1;
   }
-  if (!ran_eval) repl();
-  return 0;
+  if (!ran_eval) { repl(); return 0; }
+  return lin_errors ? 1 : 0;
 }

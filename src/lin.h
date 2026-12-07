@@ -484,6 +484,10 @@ int64_t net_run_io(Net *n, int64_t limit);   /* 0 no effect, 1 effects ran, LIN_
    that effect, with the continuation already applied, and answers LIN_IO_SUSPENDED.  The net is the whole
    state, so the host resumes by running the same net's effects again (src/main.c, lin_resume). */
 extern int lin_io_yield;
+/* Forms whose outcome was an error (a form that did not parse, a file that could not be read, a type error,
+   a reduction out of budget).  The program still runs form by form, as the REPL does; the count only decides
+   the run's exit status, so a script or CI can tell a broken program from a working one. */
+extern int lin_errors;
 #define LIN_IO_SUSPENDED 2
 /* A LOOP IS RUNNING (`io_loop`).  Its state is new every turn, so a driver must not fold the state's values
    into what it caches by content -- a native unit with the data compiled in is a new unit, compiled, each

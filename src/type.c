@@ -346,7 +346,7 @@ static void def_type(Def *d) {
   d->typing = 0;
   envn = sav;
   if (!ok) {   /* an ill-typed def reports at its first use, naming itself and where it is */
-    char wb[400];
+    char wb[400]; lin_errors++;
     if (terr && terr->line) printf("error: %s (in '%s' at %s)\n", err, d->name, lin_type_where(wb, sizeof wb, d->line));
     else if (d->file) printf("error: %s (in '%s' at %s:%d)\n", err, d->name, d->file, d->line);
     else printf("error: %s (in '%s' at line %d)\n", err, d->name, d->line);
