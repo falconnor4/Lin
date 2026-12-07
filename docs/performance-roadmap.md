@@ -40,7 +40,14 @@ work list for making *every* program fast.
 1. **Widen the function compiler** (`fn.c`, a driver).  Every decline reason
    `bench/coverage.sh` reports is a class of programs that runs on the net.
    Closing them moves programs from the slow path to the fast one, which is worth
-   more than any speed-up of the slow path.
+   more than any speed-up of the slow path.  Run over `examples/` (outside Linden
+   and the interactive ones), every program that recurses compiles whole except
+   `examples/games/tictactoe.lin`, a game-tree search: 205 calls declined, 146 of
+   them "a closure where a number belongs" (a board passed as a function).  It is
+   also the clearest cost of declining late: its first run compiles 227 units and
+   takes 4.4 s, where the same program with the compiler off takes 0.5 s, and its
+   warm runs gain nothing from the compiler (535 ms against 498 ms).  A decline
+   the compiler can foresee should cost no C compile.
 
 2. **A work-stealing scheduler for compiled forks** (`fn.c`).  Compiled code forks
    independent calls to a fixed depth, `log2(threads) + 2`, with a thread per
