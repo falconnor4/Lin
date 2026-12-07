@@ -4014,19 +4014,41 @@ static void sh_upd(Shape *slot, Shape v) { Shape j = sh_join(*slot, v); if (!sh_
    number, says so of what it was read from: a parameter is that, and a field of the datatype's parameter says what
    that parameter holds in the value it was read from -- an inner list's head added as a number makes the outer
    list's elements lists of numbers.  (What a unit is given from the net is known only by how it is used.) */
+static unsigned char *sh_using; static int sh_nusing;   /* (a function whose result sh_use is walking: recursion ends there) */
 static void sh_use(const Expr *x, Shape X) {
   if (!x || !X.k || X.k == 9) return;
+  /* what a value is used as, it was where it came from: a branch's value is either branch's, a let's is its body's,
+     and a call's result is whatever the callee returns -- `(total (hnow h))` says the field hnow returns is the
+     datatype total takes apart, and so what the state's parameter holds */
+  switch (x->op) {
+  case E_IF: sh_use(x->b, X); sh_use(x->c, X); return;
+  case E_MATCH: for (int i = 0; i < x->nargs; i++) if (!neutral_branch(x->args[i])) sh_use(x->args[i], X); return;
+  case E_LET: case E_DROP: case E_SPEC: sh_use(x->b, X); return;
+  case E_DUP: case E_AFTER: sh_use(x->a, X); return;
+  case E_CALL:
+    if (x->k >= 0 && x->k < nfun && x->k < sh_nusing && funs[x->k].body && sh_using && !sh_using[x->k]) {
+      sh_using[x->k] = 1; sh_use(funs[x->k].body, X); sh_using[x->k] = 0;
+    }
+    return;
+  default: break;
+  }
   if (x->op == E_PARAM) {
     if (x->nargs < 0 && x->k < nesh) sh_upd(&esh[x->k], X);
     else if (x->nargs >= 0 && x->nargs < nfun && x->k < funs[x->nargs].arity) sh_upd(&sh_par[x->nargs][x->k], X);
     return;
   }
-  if (x->op == E_FIELD && x->ci && field_is_param(x->ci, (int)x->k)) {
+  /* a field whose declared type names the datatype's parameters -- `w`, or `list w`, or `Pair w num` -- says, read
+     against what the field turned out to be, what those parameters hold in the value it was read from */
+  if (x->op == E_FIELD && x->ci && x->ci->fdesc) {
+    int np = dt_nparams(x->ci->dt);
+    if (!np) return;
     const char *d = x->ci->fdesc; for (int64_t i = 0; i < x->k && *d; i++) d = fd_skip(d);
-    int pi = atoi(d + 1), np = dt_nparams(x->ci->dt);
-    if (pi < 0 || pi >= np) return;
-    Shape *pa = calloc((size_t)np, sizeof *pa); pa[pi] = X;
-    sh_use(x->a, sh_mk(x->ci->dt, np, pa)); free(pa);
+    if (!d || !*d) return;
+    Shape *pa = calloc((size_t)np, sizeof *pa);
+    desc_bind(&d, X, pa, np, sh_join);
+    int any = 0; for (int i = 0; i < np; i++) any |= pa[i].k != 0;
+    if (any) sh_use(x->a, sh_mk(x->ci->dt, np, pa));
+    free(pa);
   }
 }
 static unsigned char *sh_fneed;                     /* a function whose result is needed as a number (once each) */
@@ -4093,7 +4115,9 @@ static Shape shape_of(const Expr *e) {
       if (x->op == E_PARAM && x->nargs < 0 && x->k < nesh) sh_upd(&esh[x->k], sh_par[e->k][i]);
       /* (and a function's own parameter handed to one that is taken apart is that datatype too: `src` in
          `(repeat src src ...)` is only ever passed along, to the parameter that walks it) */
-      else if (x->op == E_PARAM && x->nargs >= 0 && x->nargs < nfun && sh_par[e->k][i].k == 5) sh_upd(&sh_par[x->nargs][x->k], sh_par[e->k][i]);
+      /* ...and so is any argument the callee takes apart as a datatype: a field of the state handed to the function
+         that walks it says what the state's parameters hold (sh_use, back to where the field was read) */
+      else if (sh_par[e->k][i].k == 5) sh_use(x, sh_par[e->k][i]);
     }
     r = sh_fun[e->k]; break;
   case E_CTOR: {
@@ -4104,7 +4128,10 @@ static Shape shape_of(const Expr *e) {
     const char *d = e->ci->fdesc;
     for (int j = 0; j < e->nargs; j++) {
       Shape aj = shape_of(e->args[j]);
-      { Shape g = aj; g.a = NULL; sh_upd(&sh_fld[id][j], g); }   /* (the per-constructor table: what ANY value holds there -- no parameters, which differ by value) */
+      { Shape g = aj; if (np) g.a = NULL; sh_upd(&sh_fld[id][j], g); }   /* (the per-constructor table: what ANY value holds there.  A
+                                                     datatype of parameters: without the value's own parameters, which differ by value.  One of
+                                                     none -- an effect holding a loop's state, a record holding a list -- says them: every value
+                                                     of it holds the same type there, and a join keeps what agrees) */
       const Expr *x = e->args[j];
       if (x->op == E_PARAM && x->nargs < 0 && x->k < nesh) sh_upd(&esh[x->k], sh_fld[id][j]);
       if (np && d && *d) desc_bind(&d, aj, pa, np, sh_join);   /* (what this value's parameters hold) */
@@ -4152,7 +4179,7 @@ static Shape unit_shapes(const Expr *entry) {
   sh_nctor = 0; while (lin_ctor_info(sh_nctor + 1)) sh_nctor++;
   sh_par = A(sizeof *sh_par * (size_t)nfun); sh_fun = A(sizeof *sh_fun * (size_t)(nfun ? nfun : 1));
   for (int i = 0; i < nfun; i++) sh_par[i] = A(sizeof **sh_par * (size_t)(funs[i].arity ? funs[i].arity : 1));
-  sh_fld = A(sizeof *sh_fld * (size_t)(sh_nctor + 1)); sh_built = A((size_t)(sh_nctor + 1)); sh_fneed = A((size_t)(nfun ? nfun : 1));
+  sh_fld = A(sizeof *sh_fld * (size_t)(sh_nctor + 1)); sh_built = A((size_t)(sh_nctor + 1)); sh_fneed = A((size_t)(nfun ? nfun : 1)); sh_using = A((size_t)(nfun ? nfun : 1)); sh_nusing = nfun;
   for (int64_t k = 1; k <= sh_nctor; k++) sh_fld[k] = A(sizeof **sh_fld * (size_t)(lin_ctor_info(k)->k + 1));
   /* a field's DECLARED type is its shape to start from: a field the unit only passes along is never taken
      apart, so nothing else would say what it holds -- and data read in needs its shape */
@@ -6529,18 +6556,33 @@ static Port sw_fields(Net *n, int k, SwBody body, void *u) {
 }
 static void sw_drop(Net *n, Port *f, int k) { for (int j = 0; j < k; j++) net_link(n, f[j], net_alloc(n, ERA, scope_nil()), 0); }
 static Port sw_num(Net *n, Port *f, int k, void *u) { sw_drop(n, f, k); return net_alloc_scott(n, (int64_t)(intptr_t)u); }
-/* the eff_done value, `\d0..d5. ((\_c (d0 0)) ID)`: the continuation unit's answer where the effect is not a wait */
+/* A CONSTRUCTOR'S VALUE, built on the net as the parser builds one: `\d0..d(m-1). ((\_c (d_i f1..fk)) ID)` -- the
+   branch of its own index applied to its fields, under the marker the readers look for (marker_app). */
+static Port sw_ctor(Net *n, int64_t id, const Port *fld, int k) {
+  const LinCtor *c = lin_ctor_info(id);
+  int m = c->m, i = c->i; Port di = { -1, 0 };
+  Port *dl = malloc(sizeof *dl * (size_t)m);
+  for (int j = 0; j < m; j++) dl[j] = sw_lam(n, j == i ? &di : NULL);
+  for (int j = 0; j + 1 < m; j++) net_link(n, (Port){dl[j].node, 2}, (Port){dl[j + 1].node, 0}, 0);
+  Port b = di;
+  for (int j = 0; j < k; j++) b = sw_app(n, b, fld[j]);
+  Port mk = sw_lam(n, NULL);
+  net_link(n, (Port){mk.node, 2}, b, 0);
+  net_link(n, (Port){dl[m - 1].node, 2}, sw_app(n, (Port){mk.node, 0}, net_alloc_scott(n, id)), 0);
+  Port r = (Port){dl[0].node, 0}; free(dl);
+  return r;
+}
+/* the eff_done value: the continuation unit's answer where the effect is not a wait */
 static int64_t io_ctor(int i) { for (int64_t k = 1; lin_ctor_info(k); k++) { const LinCtor *c = lin_ctor_info(k); if (!strcmp(c->dt, "_Io") && c->i == i && c->m == 6) return k; } return 0; }
 static Port sw_done(Net *n, Port *f, int k, void *u) {
   (void)u; sw_drop(n, f, k);
-  Port d[6], dl[6];
-  for (int j = 0; j < 6; j++) dl[j] = sw_lam(n, j == 0 ? &d[0] : NULL);
-  for (int j = 0; j + 1 < 6; j++) net_link(n, (Port){dl[j].node, 2}, (Port){dl[j + 1].node, 0}, 0);
-  Port m = sw_lam(n, NULL);
-  net_link(n, (Port){m.node, 2}, sw_app(n, d[0], net_alloc_scott(n, 0)), 0);
-  net_link(n, (Port){dl[5].node, 2}, sw_app(n, (Port){m.node, 0}, net_alloc_scott(n, io_ctor(0))), 0);
-  return (Port){dl[0].node, 0};
+  Port z = net_alloc_scott(n, 0);
+  return sw_ctor(n, io_ctor(0), &z, 1);
 }
+/* the empty list: the call's arguments and name where the effect is not a wait.  The code part says which effect it
+   is, so the value is never read -- but it is a list, as a wait's arguments are, so a turn that waits on one branch
+   and ends (or prints) on another has ONE result shape, where a number here would join with the list to nothing. */
+static Port sw_nil(Net *n, Port *f, int k, void *u) { (void)u; sw_drop(n, f, k); return sw_ctor(n, lin_list_nil_id, NULL, 0); }
 /* the wait's own handler, for each part: its source applied to a projection of `\name.\args.` (the call's shape,
    `\_ffi.\_ret.((_ffi name) args)`), or its continuation applied to the answer */
 typedef struct { int part; Port x; } SwWait;
@@ -6573,7 +6615,7 @@ static int step_part(Net *n, int holder, Port arg, int an, int part, StepPart *o
       if (i == 3 && part != SP_CODE) { SwWait w = { part, xv }; h = sw_fields(n, 2, sw_wait, &w); }
       else if (part == SP_CODE) h = sw_fields(n, npay[i], sw_num, (void *)(intptr_t)i);
       else if (part == SP_CONT) h = sw_fields(n, npay[i], sw_done, NULL);
-      else h = sw_fields(n, npay[i], sw_num, (void *)0);   /* (not a wait: the code part says so first) */
+      else h = sw_fields(n, npay[i], sw_nil, NULL);       /* (not a wait: the code part says so first) */
       body = sw_app(n, body, h);
     }
   }
@@ -6625,7 +6667,7 @@ static int part_run(Net *n, StepPart *p, int an, Port arg, int nx, int64_t x, in
     if (pi >= c->npsh) { M->bad = 1; break; }
     xa[nn++] = marshal(M, p->inp[i], c->psh[pi]);
   }
-  if (M->bad) { ms_free(M); free(xa); DBG("step: the state could not be read in (%d inputs, %d shapes, state shape %d)\n", p->ninp, c->npsh, c->npsh ? c->psh[0].k : -1); return 0; }
+  if (M->bad) { ms_free(M); free(xa); DBG("step: the state could not be read in (%d inputs, %d shapes, state shape %d)\n", p->ninp, c->npsh, c->npsh ? c->psh[0].k : -1); if (getenv("SHDBG")) { for (int q = 0; q < c->npsh; q++) { fprintf(stderr, "SHDBG psh[%d] ", q); sh_print(c->psh[q]); fprintf(stderr, "\n"); } } return 0; }
   for (int i = 0; i < p->nkt; i++) xa[nn++] = p->kt[i];
   extern int lin_threads;
   int th = lin_threads > 0 ? lin_threads : (int)sysconf(_SC_NPROCESSORS_ONLN);
