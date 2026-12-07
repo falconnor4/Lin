@@ -105,6 +105,28 @@ difference cannot be observed, and otherwise leaves the call to the net:
 
 `LIN_FN_DEBUG=1` prints each decision and the reason for each decline.
 
+### Seeing where a program is slow: `lin --explain`
+
+A declined call is not an error, since the net computes the same answer, but it
+is where a program runs slowly. `lin --explain prog.lin` prints a summary to
+stderr when the program ends. Each declined call is listed with the place of the
+expression or definition being evaluated, how many times it was declined there,
+and why. The summary also says how many units the C compiler built on this run
+and how long that took:
+
+```
+$ lin --explain prog.lin
+=> 12
+lin: the function compiler declined 6 calls (the net computed them: same answer, slower)
+  prog.lin:4  2x  a value applied to something that is not a branch
+  prog.lin:4  4x  a closure where a number belongs
+lin: compiled 1 unit with the C compiler (38 ms; cached, so the next run skips this)
+```
+
+The program's output is unchanged; the summary goes only to stderr.
+`LIN_FN_REPORT=1` does the same as `--explain`. `bench/coverage.sh` totals the
+reasons over many programs, and so is the work list for widening the compiler.
+
 ### Recursive calls it declines
 
 A recursive definition reaches the net as the Y combinator applied to the
@@ -365,6 +387,18 @@ Generated C is compiled once and cached by content hash under
 `~/.cache/lin/native` (`LIN_NATIVE_CACHE` overrides the location). The first run
 of a program pays for the C compiler; later runs load the cached library.
 
+A call's numbers are written into the C as literals: the entry's constants, and
+small constant data given as arguments. That is the best code for a call made
+once. A program that makes the same call on different values, such as a game
+asking its opponent about each position, would otherwise get a new unit per
+value, each identical except for its literals. So each unit is also remembered
+with its literal numbers blanked out. When a call would need a unit that differs
+from an earlier one only in its literals, and that unit is not already built,
+the call is compiled again with those values passed in at run time: the data as
+arguments and the constants as a table. Every later call of that kind shares
+the unit. On `examples/games/tictactoe.lin` this cuts a cold run from 18 units to
+12 (`test/fn_explain.sh`).
+
 ### The program cache
 
 Compiling is not the only work that can be saved. When every top-level
@@ -402,6 +436,8 @@ whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
 | `LIN_FN_OFF=1` | Disable the function compiler |
 | `LIN_FN_TIER=0` | Compile a new unit at `-O3` before running it, instead of `-O1` now and `-O3` in the background |
 | `LIN_FN_DEBUG=1` | Print decisions and timings; `2` also prints the generated C |
+| `LIN_FN_REPORT=1` | At exit, summarise declined calls (place, count, reason) and C compile time; the same as `lin --explain` |
+| `LIN_FN_NO_KT=1` | Always write a call's constants as literals, building a unit per value (for comparison) |
 | `LIN_FN_NOFUSE=1` | Do not fuse loops (for comparison) |
 | `LIN_Y_OFF=1` | Leave declined recursive calls to the Y combinator's own copying (for comparison) |
 | `LIN_FN_POISON=1` | Fill freed blocks with an invalid address, so that memory read after it is freed fails instead of working by chance. The whole test suite and every benchmark pass under it |

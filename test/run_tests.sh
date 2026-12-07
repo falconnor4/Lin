@@ -232,6 +232,14 @@ else
 fi
 rm -f "$LA_LOG"
 
+# Tier 2.7985: what the function compiler reports, and the same unit not built twice (test/fn_explain.sh).
+FE_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/fn_explain.sh >"$FE_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/fn_explain.sh ($(tail -1 "$FE_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_explain.sh"; cat "$FE_LOG"
+fi
+rm -f "$FE_LOG"
 # Tier 2.7984: which constants are baked once as data and which stay expressions (test/precompile_keep.sh).
 PK_LOG=$(mktemp)
 if LIN_BIN="$LIN_BIN" bash test/precompile_keep.sh >"$PK_LOG" 2>&1; then

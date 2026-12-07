@@ -251,7 +251,41 @@ static void fun_rollback(int from) {
 static int arity;   /* funs[0]'s, which the entry point and the parallel sites are written for */
 static int fail_quiet;   /* a speculative read (is_fun_value): its failures are answers, not declines */
 static int kt_on, kt_n; static int kt_index(int64_t k);   /* (THE ENTRY'S CONSTANTS, below) */
-static void fail(const char *why) { if (!failed && !fail_quiet) DBG("declined: %s\n", why); failed = 1; }
+static int gen_probe, gen_deferred, kt_force; static uint64_t gen_hash(const char *s); static int gen_defer(uint64_t g);   /* (THE SAME UNIT, TWICE, below) */
+/* THE DECLINE REPORT (`lin --explain`, LIN_FN_REPORT=1).  A declined call is not an error -- the net computes
+   the same answer -- but it is where a program is slow, and without this the programmer cannot see it.  Each
+   decline is counted by where it happened (the form being evaluated or defined) and why, and the totals are
+   printed to stderr when the program ends, with what the C compiler cost on this run.  Nothing here changes
+   what any call does. */
+typedef struct { const char *file; int line; char *why; int count; } Decline;
+static Decline *dl_tab; static int dl_n, dl_cap, rep = -1;
+static int nunits_cc; static double cc_ms;          /* (units the C compiler built on this run, and its time) */
+static void decline_report(void) {
+  if (!dl_n && !nunits_cc) return;
+  fflush(stdout);                                   /* (the program's output first, whole) */
+  int total = 0; for (int i = 0; i < dl_n; i++) total += dl_tab[i].count;
+  fprintf(stderr, "lin: the function compiler declined %d call%s (the net computed %s: same answer, slower)\n", total, total == 1 ? "" : "s", total == 1 ? "it" : "them");
+  for (int i = 0; i < dl_n; i++) {
+    Decline *d = &dl_tab[i];
+    if (d->file) fprintf(stderr, "  %s:%d  %dx  %s\n", d->file, d->line, d->count, d->why);
+    else fprintf(stderr, "  line %d  %dx  %s\n", d->line, d->count, d->why);
+  }
+  if (nunits_cc) fprintf(stderr, "lin: compiled %d unit%s with the C compiler (%.0f ms; cached, so the next run skips this)\n", nunits_cc, nunits_cc == 1 ? "" : "s", cc_ms);
+}
+static void declined(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void declined(const char *fmt, ...) {
+  va_list ap; va_start(ap, fmt); int len = vsnprintf(NULL, 0, fmt, ap); va_end(ap);
+  char *why = malloc((size_t)len + 1); if (!why) return;
+  va_start(ap, fmt); vsnprintf(why, (size_t)len + 1, fmt, ap); va_end(ap);
+  DBG("declined: %s\n", why);
+  if (rep < 0) { const char *r = getenv("LIN_FN_REPORT"); rep = r && r[0] && r[0] != '0'; if (rep) atexit(decline_report); }
+  if (!rep) { free(why); return; }
+  for (int i = 0; i < dl_n; i++)
+    if (dl_tab[i].line == lin_form_line && dl_tab[i].file == lin_parse_file && !strcmp(dl_tab[i].why, why)) { dl_tab[i].count++; free(why); return; }
+  if (dl_n == dl_cap) { Decline *t = realloc(dl_tab, sizeof *t * (size_t)(dl_cap = dl_cap ? dl_cap * 2 : 16)); if (!t) { free(why); return; } dl_tab = t; }
+  dl_tab[dl_n++] = (Decline){ lin_parse_file, lin_form_line, why, 1 };
+}
+static void fail(const char *why) { if (!failed && !fail_quiet) declined("%s", why); failed = 1; }
 
 static V *mkv(int k) { V *v = A(sizeof *v); v->k = k; return v; }
 static Lz *ready(V *v) { Lz *l = A(sizeof *l); l->state = 2; l->v = v; return l; }
@@ -1779,7 +1813,7 @@ static int call_fv(Buf *b, int64_t k) {                 /* the callee's lifted p
     const FV *v = &fvs[k][i];
     if (v->h == emitting) put(b, ", p%" PRId64 "", v->k);
     else if (emitting >= 0 && emitting < lifted && fv_has(emitting, v->h, v->k)) put(b, ", l%d_%" PRId64 "", v->h + 1, v->k);
-    else { DBG("declined: a lifted parameter with no source (f%d calls f%" PRId64 ", which reads f%d's parameter %" PRId64 ")\n", emitting, k, v->h, v->k); return 0; }
+    else { declined("a lifted parameter with no source (f%d calls f%" PRId64 ", which reads f%d's parameter %" PRId64 ")", emitting, k, v->h, v->k); return 0; }
   }
   return 1;
 }
@@ -2373,7 +2407,7 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
     tailpos = tp; int ok = emitx(b, pre, e->b, par, budget - 1); tailpos = 0;
     v->var = -1; put(b, "; })"); return ok;
   }
-  if (e->op == E_VAR && !bound(e)) { DBG("declined: a name (w%" PRId64 ") out of its let's scope (writing f%d%s)\n", e->k, emitting, par ? ", in parallel" : ""); return 0; }   /* (never written: see EXPLICIT BINDING) */
+  if (e->op == E_VAR && !bound(e)) { declined("a name (w%" PRId64 ") out of its let's scope (writing f%d%s)", e->k, emitting, par ? ", in parallel" : ""); return 0; }   /* (never written: see EXPLICIT BINDING) */
   if (e->op == E_DUP) {                              /* (see MEMORY) */
     uses_data = 1; put(b, tp ? "LIN_SET(dst, lin_dup(" : "lin_dup("); if (!emitx(b, pre, e->a, par, budget - 1)) return 0; put(b, tp ? "))" : ")"); return 1;
   }
@@ -2465,7 +2499,7 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
   case E_PARAM:   /* an outer function's parameter: lifted into this one's extra parameters */
     if (e->nargs == emitting) { put(b, "p%" PRId64 "", e->k); return 1; }
     if (emitting >= 0 && emitting < lifted && fv_has(emitting, e->nargs, e->k)) { put(b, "l%d_%" PRId64 "", e->nargs + 1, e->k); return 1; }
-    DBG("declined: a parameter read where it is not in scope\n"); return 0;
+    declined("a parameter read where it is not in scope"); return 0;
   case E_BIN: {
     Buf x = nbuf(256), y = nbuf(256);
     int ok = 1;
@@ -2705,8 +2739,9 @@ static int run_cc(const char *src, const char *so, const char *opt) {
     int nul = open("/dev/null", O_WRONLY);
     if (nul >= 0) { dup2(getenv("LIN_FN_DEBUG") ? 2 : nul, 1); if (!getenv("LIN_FN_DEBUG")) dup2(nul, 2); }
     execlp(cc, cc, opt, "-march=native", "-ffp-contract=off", "-w", "-fPIC", "-shared", "-pthread", "-o", out, src, "-lm", (char *)NULL); _exit(127); }
-  int st = 0;
+  int st = 0; struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int ok = waitpid(pid, &st, 0) >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+  clock_gettime(CLOCK_MONOTONIC, &t1); nunits_cc++; cc_ms += (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
   if (ok && rename(out, so) != 0) ok = 0;
   if (!ok) unlink(out);
   return ok;
@@ -2751,7 +2786,7 @@ static Compiled **done; static int ndone, donecap;
    a function's own constants are its code, and the same every time. */
 static int kt_cap; static int64_t *kt_val;
 static int kt_index(int64_t k) {
-  for (int i = 0; i < kt_n; i++) if (kt_val[i] == k) return i;
+  if (!kt_force) for (int i = 0; i < kt_n; i++) if (kt_val[i] == k) return i;   /* (shared: a slot per place, so values that happen to agree do not change the source) */
   if (kt_n == kt_cap) kt_val = realloc(kt_val, sizeof *kt_val * (size_t)(kt_cap = kt_cap ? kt_cap * 2 : 16));
   kt_val[kt_n] = k; return kt_n++;
 }   /* (pointers: a call holds one while another compiles) */
@@ -2811,7 +2846,7 @@ static Compiled *compile_src(const char *src, int ar, int kind, Shape res) {
     }
   }
 #endif
-  for (int i = 0; i < ndone; i++) if (done[i]->h == h) return done[i]->fn ? done[i] : NULL;
+  for (int i = 0; i < ndone; i++) if (done[i]->h == h) { if (gen_probe) gen_defer(gen_hash(src)); return done[i]->fn ? done[i] : NULL; }
 #ifdef LIN_STATIC
   /* (no C compiler where this runs: a unit is one compiled AHEAD, by the build, and linked in -- found by the
      same key, the hash of the source written here; see web/README.md) */
@@ -2823,6 +2858,10 @@ static Compiled *compile_src(const char *src, int ar, int kind, Shape res) {
   char dir[4096], c[4200], so[4200];
   cache_dir(dir, sizeof dir); mkdir_p(dir);
   snprintf(c, sizeof c, "%s/fn-%016" PRIx64 ".c", dir, h); snprintf(so, sizeof so, "%s/fn-%016" PRIx64 ".so", dir, h);
+  if (gen_probe) {                                   /* (THE SAME UNIT, TWICE) */
+    int seen = gen_defer(gen_hash(src));           /* (marked whether built or not: a later run decides as the first did) */
+    if (seen && access(so, R_OK) != 0) { gen_deferred = 1; free(lsrc); return NULL; }
+  }
   void *hnd = dlopen(so, RTLD_NOW | RTLD_LOCAL);
   if (!hnd) {
     char tmp[4300]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", c, (int)getpid());
@@ -4904,17 +4943,57 @@ static void gen_data_fns(Buf *dbp, int d) {
 #undef db
 }
 static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *anum);
-static Compiled *compile_fn_ex(Net *n, int F, const Port *aports, const int *anum) {
+/* THE SAME UNIT, TWICE.  A call's numbers -- the entry's constants, and small constant data given as its
+   arguments -- are written into the C as literals: the best code for a call made once.  But a program that makes
+   the same call on different values -- a game asking its opponent about each position, a test over several
+   inputs -- built a new source per call, identical but for its literals, and paid the C compiler for each
+   (measured: examples/games/tictactoe.lin, 4 copies of one 77 KB unit at ~0.4 s each, to run ~1 ms each).  So
+   a unit is remembered by its source with every literal number blanked out (gen_hash), and when one that differs
+   from an earlier one only in its literals is asked for and is not already built, it is not built: the call is
+   compiled again with those values PASSED IN -- the data as arguments, the constants as a table (THE ENTRY'S
+   CONSTANTS) -- a unit every later such call shares.  Only what the C compiler is given changes: never a value. */
+static uint64_t *gen_seen; static int gen_nseen, gen_capseen;
+static uint64_t gen_hash(const char *s) {           /* the source, its literal numbers blanked (names keep theirs) */
+  uint64_t h = 1469598103934665603UL; int prev_id = 0;
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c >= '0' && c <= '9' && !prev_id) { while (s[1] >= '0' && s[1] <= '9') s++; c = '#'; }
+    prev_id = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    h = (h ^ c) * 1099511628211UL;
+  }
+  return h;
+}
+static int gen_defer(uint64_t g) {                  /* 1: a unit like this one was asked for before */
+  for (int i = 0; i < gen_nseen; i++) if (gen_seen[i] == g) return 1;
+  if (gen_nseen == gen_capseen) { uint64_t *t = realloc(gen_seen, sizeof *t * (size_t)(gen_capseen = gen_capseen ? gen_capseen * 2 : 16)); if (!t) return 0; gen_seen = t; }
+  gen_seen[gen_nseen++] = g; return 0;
+}
+static Compiled *compile_fn_ex2(Net *n, int F, const Port *aports, const int *anum) {
   vop_used = 0;
   Compiled *r = compile_fn_ex1(n, F, aports, anum);
-  if (!r && vop_used && !vop_off) { vop_off = 1; r = compile_fn_ex1(n, F, aports, anum); vop_off = 0; }   /* (see OWNED VECTORS) */
+  if (!r && vop_used && !vop_off && !gen_deferred) { vop_off = 1; r = compile_fn_ex1(n, F, aports, anum); vop_off = 0; }   /* (see OWNED VECTORS) */
   kt_on = 0;
   if (!r) kt_n = 0;                                  /* (the table is the unit's that compiled: its call reads it) */
   return r;
 }
+static int gen_ok(void) { const char *ed = getenv("LIN_FN_EMIT_DIR"); return !lin_io_looping && !getenv("LIN_FN_NO_KT") && !(ed && ed[0]); }   /* (a build for another target makes the literal choice throughout) */
+static Compiled *compile_fn_ex(Net *n, int F, const Port *aports, const int *anum) {
+  if (aports && !kt_force && gen_ok()) {
+    gen_probe = 1; gen_deferred = 0;
+    Compiled *r = compile_fn_ex2(n, F, aports, anum);
+    gen_probe = 0;
+    if (r || !gen_deferred) return r;                /* (a unit; or a decline, which the general version would repeat) */
+    gen_deferred = 0; kt_force = 1;
+    DBG("(a unit like this one was built before: the call's constants are passed in)\n");
+    r = compile_fn_ex2(n, F, aports, anum);
+    kt_force = 0;
+    return r;
+  }
+  return compile_fn_ex2(n, F, aports, anum);
+}
 static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *anum) {
   N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
-  kt_on = aports && lin_io_looping && !getenv("LIN_FN_NO_KT"); kt_n = 0;
+  kt_on = aports && (lin_io_looping || kt_force) && !getenv("LIN_FN_NO_KT"); kt_n = 0;
   /* a one-time compile: the budget only stops an evaluation that does not end */
   DBG("compile F=%d (net %d nodes)%s%s\n", F, n->nn, aports ? " with its arguments" : "", kt_on ? " (in a loop: its constants a table)" : "");
   Compiled *r = NULL;
@@ -4986,13 +5065,13 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
        an infinite one -- is abandoned when it outgrows memory or the stack, and the net computes the call.  So for
        data the rule above is relaxed: work may be wasted on a value nobody reads, but the answer is the net's. */
     if (!safe) { mm_new(MM_NUM); int d = has_data(entry); for (int i = 0; !d && i < nfun; i++) d = has_data(funs[i].body); if (d) safe = 1; }
-    if (!safe) DBG("declined: a call passes a computation where its callee may not evaluate it\n");
+    if (!safe) declined("a call passes a computation where its callee may not evaluate it");
     Shape rshape = safe ? unit_shapes(entry) : (Shape){ 1, NULL };
     if (safe) rshape = shape_versions(&entry, rshape);
-    if (safe && sh_bad) { safe = 0; DBG("declined: a value taken apart as something it is not (a number read as cells?)\n"); }
+    if (safe && sh_bad) { safe = 0; declined("a value taken apart as something it is not (a number read as cells?)"); }
     for (int k = 0; safe && k < nesh; k++)            /* a data argument is read in by its shape: it must be known */
       if (esh[k].k && !shape_closed(esh[k], 0)) {
-        safe = 0; DBG("declined: argument %d's shape is not known (%d %s)\n", k, esh[k].k, esh[k].dt ? esh[k].dt : "");
+        safe = 0; declined("argument %d's shape is not known (%d %s)", k, esh[k].k, esh[k].dt ? esh[k].dt : "");
         if (dbg > 1) for (int64_t c = 1; c <= sh_nctor; c++) { const LinCtor *ci = lin_ctor_info(c); if (!sh_built[c]) continue; DBG("  %s built:", ci->name); for (int jj = 0; jj < ci->k; jj++) { fprintf(stderr, " "); sh_print(sh_fld[c][jj]); } fprintf(stderr, "\n"); }
       }
     int numeric = safe && (result_numeric(entry) || rshape.k == 1 || rshape.k == 3);   /* (a field read the shapes prove a number) */
@@ -5002,12 +5081,12 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
       for (int k = 0; k < nesh; k++) cross |= sh_has_vec(esh[k]);
       if (!cross && (!numeric || esh_data))
         for (int64_t c = 1; c <= sh_nctor && !cross; c++) { const LinCtor *ci = lin_ctor_info(c); for (int j = 0; ci && j < ci->k; j++) cross |= sh_has_vec(sh_fld[c][j]); }
-      if (cross && !vt_find()) { safe = 0; DBG("declined: a vector crosses the unit's edge, and the trie it is on the net is not loaded\n"); }
+      if (cross && !vt_find()) { safe = 0; declined("a vector crosses the unit's edge, and the trie it is on the net is not loaded"); }
     }
     fld_live = NULL;
     if (safe) fields_live(entry, !numeric);
     if (safe && !numeric) {                            /* a STRUCTURE: folded if its shape is known to the leaves */
-      if (!shape_closed(rshape, 0) || rshape.k != 5) { safe = 0; DBG("declined: the result's shape is not known (a field holding different kinds of value)\n"); }
+      if (!shape_closed(rshape, 0) || rshape.k != 5) { safe = 0; declined("the result's shape is not known (a field holding different kinds of value)"); }
     }
     if (!safe) {}
     else {
@@ -5204,7 +5283,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         DBG("compiling (%d function%s, arity %d, %d parallel site%s):\n%s\n", nfun, nfun == 1 ? "" : "s", arity, nsite, nsite == 1 ? "" : "s", b.s + strlen(LIN_I64_SRC));
         r = compile_src(b.s, arity, funs[0].body->kind, (Shape){ 1, NULL });
         if (r) r->strict = funs[0].strict;
-      } else DBG("declined: expression too large\n");
+      } else declined("expression too large");
     done:
       free(b.s); free(fb.s); free(pre.s); free(pb.s); free(eb.s);
     }
@@ -5837,8 +5916,18 @@ static Compiled *compile_pref(Net *n, int F, const Port *ap, int *an, int car) {
   if (diff) {
     int sc = cx_n; Port *sp = NULL; int *sk = NULL;
     if (sc) { sp = malloc(sizeof *sp * (size_t)sc); sk = malloc(sizeof *sk * (size_t)sc); memcpy(sp, cx_port, sizeof *sp * (size_t)sc); memcpy(sk, cx_kind, sizeof *sk * (size_t)sc); }
-    Compiled *c = compile_fn_ex(n, F, ap, an2);
+    int gen = gen_ok(), g = 0;
+    Compiled *c = NULL;
+    if (gen) {                                       /* (THE SAME UNIT, TWICE: data like this was compiled in before) */
+      gen_probe = 1; gen_deferred = 0; c = compile_fn_ex2(n, F, ap, an2); gen_probe = 0; g = gen_deferred; gen_deferred = 0;
+    } else c = compile_fn_ex(n, F, ap, an2);
     if (c) { for (int k = 0; k < car; k++) an[k] = an2[k]; free(sp); free(sk); DBG("(small constants compiled in)\n"); return c; }
+    if (g) {
+      if (sc) { memcpy(cx_port, sp, sizeof *sp * (size_t)sc); memcpy(cx_kind, sk, sizeof *sk * (size_t)sc); } cx_n = sc; free(sp); free(sk);
+      DBG("(a unit like this one was built before: its data is passed in)\n");
+      kt_force = 1; c = compile_fn_ex2(n, F, ap, an); kt_force = 0;
+      return c;
+    }
     if (sc) { memcpy(cx_port, sp, sizeof *sp * (size_t)sc); memcpy(cx_kind, sk, sizeof *sk * (size_t)sc); } cx_n = sc; free(sp); free(sk);
   }
   return compile_fn_ex(n, F, ap, an);
@@ -6243,9 +6332,10 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
             ms_free(&M);                                 /* (after the result is read: it may hold blocks passed in) */
             if (val.node < 0) goto decline_ex;
             Port out = W(n, (Port){cl, 1});
-            { int plain = n_inp == 0 && kt_n == 0; for (int k = 0; plain && k < car; k++) plain = an[k] != 2;   /* (nothing read in at run time) */
-              if (plain && n->tag[out.node] == ROOT) { int64_t *ka = malloc(sizeof *ka * (size_t)(car + 1)); int kn = 0;
+            { int plain = n_inp == 0; for (int k = 0; plain && k < car; k++) plain = an[k] != 2;   /* (nothing read in at run time) */
+              if (plain && n->tag[out.node] == ROOT) { int64_t *ka = malloc(sizeof *ka * (size_t)(car + kt_n + 1)); int kn = 0;
                 for (int k = 0; k < car; k++) if (an[k] == 1) net_read_i64(n, ap[k], &ka[kn++]);
+                for (int i = 0; i < kt_n; i++) ka[kn++] = kt_val[i];   /* (the entry's constants follow, as above) */
                 form_note(n, c2, ka, kn); free(ka); } }
             net_link(n, val, out, 1);
             net_drop(n, cl);

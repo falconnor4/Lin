@@ -1712,7 +1712,15 @@ static void repl(void) {
 int lin_threads = 0;
 
 static void print_usage(const char *prog) {
-  printf("usage: %s [build <file.lin> [-o <file.line>]] [-e expr] [-b] [-t threads] [-h] [-v] [files...]\n", prog);
+  printf("usage: %s [options] [files...]\n"
+         "       %s build <file.lin> [-o <file.line>] [-t threads]\n"
+         "options:\n"
+         "  -e, --eval <expr>     evaluate an expression\n"
+         "  -t, --threads <n>     threads for parallel work (default: all cores)\n"
+         "  -b, --bench           print timings\n"
+         "      --explain         report, at exit, each call the function compiler declined and why\n"
+         "  -h, --help            this text\n"
+         "  -v, --version         the version\n", prog, prog);
 }
 
 /* THE PROGRAM, FROM THE CACHE.  The key is everything the program's answers can depend on: its text, the library
@@ -1896,6 +1904,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { print_usage(argv[0]); return 0; }
     if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) { printf("lin 0.1\n"); return 0; }
     if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--bench")) { bench_mode = 1; continue; }
+    if (!strcmp(argv[i], "--explain")) { setenv("LIN_FN_REPORT", "1", 1); continue; }   /* (std/drivers/fn.c: THE DECLINE REPORT) */
     if (!strcmp(argv[i], "-t") || !strcmp(argv[i], "--threads")) {
       if (++i >= argc) { fprintf(stderr, "error: -t requires an argument\n"); return 1; }
       set_omp_th(lin_threads = atoi(argv[i]));
