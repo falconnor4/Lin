@@ -69,6 +69,8 @@ DECLARED = {
     ("src/net.c", "scaps[16]"): "claim-region scratch: one per claim slot",
     ("src/net.c", "scnts[16]"): "claim-region scratch: one per claim slot",
     ("src/net.c", "have[16]"): "claim-region scratch: one per claim slot",
+    ("src/type.c", "wb[400]"): "an error's file:line:column text: a longer path is cut short in the message (display only)",
+    ("src/main.c", "wb[400]"): "the same error location text, for a definition's stated type (display only)",
     ("src/type.c", "mid[256]"): "the same Scheme ABI array as f[256]",
     ("src/type.c", "dyn[256]"): "the same Scheme ABI array, for dynamic type variables",
     ("src/io.c", "< 256"): "byte range check: characters are bytes, not a program limit",
