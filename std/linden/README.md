@@ -30,7 +30,7 @@ the games are in [`examples/linden/`](../../examples/linden).
 
 | File | Contents |
 |------|----------|
-| `linden.lin` | The Lin side: `game`, `run`, the drawing commands, keys and mouse |
+| `linden.lin` | The Lin side: `game`, `run`, `game_rewind`, the drawing commands, keys and mouse |
 | `linden.c` | The plugin: a rasteriser into a `0xRRGGBB` buffer, shown in a window, a PPM file or a canvas |
 | `linden3d.lin` | The 3D engine, Lin side (`l3.`): scene commands, mesh builders, the light-field bake |
 | `linden3d.c` | The 3D renderer: a threaded rasteriser, shadows, the light field, fog, bloom, tone mapping |
@@ -80,6 +80,7 @@ LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/
 | `LINDEN_RECORD=file` | Write the game's input, a line a frame (below) |
 | `LINDEN_REPLAY=file` | Play a recorded input back, at full speed |
 | `LINDEN_WATCH=file` | End the game (exit status 75) when the file changes |
+| `LINDEN_REWIND=n` | `game_with` games: hold Backspace (or R) to step back up to `n` frames (slow: see below) |
 
 ## Record, replay, reload
 
@@ -111,11 +112,41 @@ A replay costs the time to compute every frame again. For the garden that is
 about 0.3 ms a frame, so ten minutes of play (36,000 frames) replays in about
 ten seconds.
 
-(Rewinding *inside* a game, by keeping its past worlds in its state, works, but
-it is slow today. The compiled loop reads the whole state in from the net and
-writes it back every frame, so each world kept costs about 0.7 ms a frame. Making
-that cheap means keeping the state in compiled memory between frames, which is
-work in the function compiler, not in Linden.)
+### Rewind inside a game
+
+Rewind is off unless you ask for it. `LINDEN_REWIND=n` turns it on for any game
+built with `game_with`, with no change to the game:
+
+```bash
+LINDEN_REWIND=30 ./lin examples/linden/garden.lin
+```
+
+Hold Backspace (or R, `key_rewind`) and the game steps back one frame per frame,
+at least `n` frames back. Release it and play continues from the world shown.
+`game_with` checks the setting once before its loop. With it unset, the loop is
+the plain one and a game pays nothing for rewind.
+
+A game can also choose rewind itself, with its own button and length:
+
+```lisp
+(linden.game_rewind sprites linden.key_b 30 scene step (start 7))
+```
+
+`linden.rewind`, `linden.history` and `linden.now` are the parts, for a game that
+runs its own loop. The past is kept in two runs of `n` worlds that replace each
+other, so between `n` and `2n` worlds are held and a frame never copies the
+history.
+
+It is slow when on. Each world kept adds about 1 ms of frame time with the
+garden's world: about 47 ms a frame with `n` = 30, and about 190 ms with
+`n` = 120. Two things in the function compiler cause it, not Linden:
+
+- The compiled loop reads its whole state in from the net and writes it back
+  every frame.
+- The history's type parameter (`History w`) keeps parts of the step on the net.
+
+Keep `n` small, or go back through a recording instead (`LINDEN_REPLAY`,
+`dev.sh`), which costs nothing while playing.
 
 ## In the browser
 
@@ -223,6 +254,7 @@ last frame: `(down keys key_left)`, `(pressed keys key_start)`.
 | `key_a`, `key_b` | Space or Z; X or Shift |
 | `key_start` | Enter |
 | `key_quit` | Escape, closing the window, or the end of a headless run |
+| `key_rewind` | Backspace or R (what `LINDEN_REWIND` steps back with; a game may read it too) |
 
 `(mouse)` and `(ticks)` are effects too, read with `io_wait`.
 

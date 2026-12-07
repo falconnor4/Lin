@@ -222,11 +222,11 @@ else
 fi
 rm -f "$LT_LOG"
 
-# Tier 2.7971: a game recorded (LINDEN_RECORD) and replayed (LINDEN_REPLAY) draws the same frames, bit for bit
+# Tier 2.7971: a game recorded (LINDEN_RECORD) and replayed (LINDEN_REPLAY) draws the same frames, bit for bit, and rewinds
 # (test/linden_tape.sh).
 LTP_LOG=$(mktemp)
 if bash test/linden_tape.sh "$LIN_BIN" >"$LTP_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/linden_tape.sh ($(tail -1 "$LTP_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 10)); echo "PASS test/linden_tape.sh ($(tail -1 "$LTP_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/linden_tape.sh"; cat "$LTP_LOG"
 fi

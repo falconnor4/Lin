@@ -44,6 +44,7 @@
  * `quit` is the window closing or Escape -- or, headless, the frame budget running out.
  *
  *     linden_mouse   x + 65536*y + 2^32*buttons, in frame pixels
+ *     linden_rewind  LINDEN_REWIND: how many frames game_with keeps to rewind through (0: none)
  *     linden_ticks   milliseconds since the first frame, as of this frame's input (a replay: the tape's)
  *     linden_sprite  sprites, each 0 and a string of pixel art or 1 and a PNG file's path: how many there are
  *
@@ -76,7 +77,8 @@
 #endif
 #endif
 
-enum { K_LEFT = 1, K_RIGHT = 2, K_UP = 4, K_DOWN = 8, K_A = 16, K_B = 32, K_START = 64, K_QUIT = 128 };
+enum { K_LEFT = 1, K_RIGHT = 2, K_UP = 4, K_DOWN = 8, K_A = 16, K_B = 32, K_START = 64, K_QUIT = 128,
+       K_REWIND = 1 << 16 };   /* (rewind: above the pressed bits, 8..15; pressed itself at bit 24) */
 
 static int W, H;                 /* the current frame's size (the program states it every frame) */
 static uint32_t *fb;             /* W*H, 0xRRGGBB */
@@ -664,6 +666,7 @@ static int key_bit(KeySym ks) {
     case XK_x: case XK_X: case XK_Shift_L: case XK_Shift_R: case XK_k: return K_B;
     case XK_Return: return K_START;
     case XK_Escape: return K_QUIT;
+    case XK_BackSpace: case XK_r: case XK_R: return K_REWIND;
   }
   return 0;
 }
@@ -793,6 +796,7 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
     *out = nsprites;
     return 1;
   }
+  if (!strcmp(fn, "rewind")) { const char *e = getenv("LINDEN_REWIND"); long v = e ? strtol(e, NULL, 10) : 0; *out = v > 0 ? v : 0; return 1; }
   if (!strcmp(fn, "ticks")) { *out = frame_ms >= 0 ? frame_ms : 0; return 1; }
   return 0;
 }
