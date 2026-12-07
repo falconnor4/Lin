@@ -232,6 +232,15 @@ else
 fi
 rm -f "$LA_LOG"
 
+# Tier 2.7984: which constants are baked once as data and which stay expressions (test/precompile_keep.sh).
+PK_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/precompile_keep.sh >"$PK_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/precompile_keep.sh ($(tail -1 "$PK_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/precompile_keep.sh"; cat "$PK_LOG"
+fi
+rm -f "$PK_LOG"
+
 # Tier 2.7985: a finished value copied in one step -- counting down costs the same at any counter size (test/net_copy.sh).
 NC_OUT=$(LIN_BIN="$LIN_BIN" bash test/net_copy.sh 2>&1)
 if [ $? -eq 0 ]; then pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/net_copy.sh ($NC_OUT)"

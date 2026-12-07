@@ -14,7 +14,7 @@
 ;   `c_add`, `c_mul` and `c_pow` combine them, and `count` (the std `loop`
 ;   fold: `loop n num.succ 0`) collapses a Church numeral back to the native
 ;   Scott integer that Lin prints.  Every top-level line is one net that reduces
-;   to its optimal interaction form — there is no separate optimizer.
+;   to its optimal interaction form; the sharing is the net's own, not an optimiser's.
 ;
 ;   Running:  cd /home/falconnor4/github/Lin && ./lin examples/optimization/church_numerals.lin
 ; ==============================================================================
@@ -38,13 +38,20 @@
 (count (c_mul c5 c2))
 ; expect => 10
 
-; c_pow b e = (e b): exponent 1 is the identity b^1 = b, reducing cleanly to a
-; single shared net here (higher exponents form a much larger shared spine; see
-; the note at the bottom before scaling them up).
+; c_pow b e = (e b): exponent 1 is the identity b^1 = b.
 (count (c_pow c3 c1))
 ; expect => 3
 (count (c_pow c2 c1))
 ; expect => 2
+
+; Higher exponents share as well: e copies b's spine through fans, so 2^10 is
+; ten shared doublings, and `count` then walks the 1024 steps once.
+(count (c_pow c2 c3))
+; expect => 8
+(count (c_pow c3 c2))
+; expect => 9
+(count (c_pow c2 (c_mul c5 c2)))
+; expect => 1024
 
 ; `loop` iterates a *runtime* Church count over any step function, sharing the
 ; step across all application sites (here num.succ applied c5 times from 8).
@@ -52,9 +59,7 @@
 ; expect => 13
 
 ; --- Notes on pushing further ------------------------------------------------
-; With pure-Church c_pow, exponents >= 2 like (c_pow c2 c2) reduce to a very
-; large shared interaction net and may not collapse to a single Scott constant
-; under the default reduction budget — the recommended route for repeated
-; iteration is `loop`, which stays O(1)-shared per step (see test/loop.lin).
-; Everything you see here is already optimal by construction: Lin has no
-; optimizer, every term is its own Levy-optimal interaction net.
+; Church exponentiation stays shared as it grows: (count (c_pow c2 c20)) is a
+; million steps of `count`, done in about two seconds on the net.  Iterating a
+; step function is cheapest with `loop`, which stays O(1)-shared per step (see
+; test/loop.lin).  The sharing is the net's own: no optimiser decides it.

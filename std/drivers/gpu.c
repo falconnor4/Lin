@@ -27,7 +27,8 @@
 static int gpu_ready = 0, pipe_ready = 0, pipe_tried = 0, gpu_load_done = 0;
 static VkInstance vk_instance; static VkPhysicalDevice vk_phys;
 static VkDevice vk_dev; static VkQueue vk_queue; static uint32_t vk_qfam;
-static void *vk_lib; static int vk_have64; static uint32_t vk_maxgx, vk_maxgy; static char vk_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+#include "../runtime/gpuprobe.h"
+static void *vk_lib; static int vk_soft; static int vk_have64; static uint32_t vk_maxgx, vk_maxgy; static char vk_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 
 /* Emit a one-time, NON-SILENT fallback notice: the GPU driver loaded but cannot
    produce a usable on-device reducer, so reduction transparently falls back to
@@ -160,7 +161,7 @@ static void vk_init(void) {
       if (gf) gf(vk_phys, &have);
       want.shaderInt64 = have.shaderInt64; want.shaderFloat64 = have.shaderFloat64; vk_have64 = have.shaderInt64 && have.shaderFloat64;
       di.pEnabledFeatures = &want;
-      if (p_vkGetPhysicalDeviceProperties) { VkPhysicalDeviceProperties pr; p_vkGetPhysicalDeviceProperties(vk_phys, &pr); vk_maxgx = pr.limits.maxComputeWorkGroupCount[0]; vk_maxgy = pr.limits.maxComputeWorkGroupCount[1]; snprintf(vk_name, sizeof vk_name, "%s", pr.deviceName); }
+      if (p_vkGetPhysicalDeviceProperties) { VkPhysicalDeviceProperties pr; p_vkGetPhysicalDeviceProperties(vk_phys, &pr); vk_maxgx = pr.limits.maxComputeWorkGroupCount[0]; vk_maxgy = pr.limits.maxComputeWorkGroupCount[1]; snprintf(vk_name, sizeof vk_name, "%s", pr.deviceName); vk_soft = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
       if (p_vkCreateDevice(vk_phys, &di, NULL, &vk_dev) != VK_SUCCESS || !vk_dev) break;
       p_vkGetDeviceQueue(vk_dev, j, 0, &vk_queue);
       if (getenv("LIN_GPU_DEVICE")) gpu_ready = 1;      /* opt in: a wave costs a round trip to the device */
@@ -182,6 +183,11 @@ device_ok:
   LOAD(vkQueueSubmit); LOAD(vkQueueWaitIdle); LOAD(vkCreateBuffer);
   LOAD(vkGetBufferMemoryRequirements); LOAD(vkAllocateMemory); LOAD(vkBindBufferMemory); LOAD(vkMapMemory);
   if (getenv("LIN_GPU_DEBUG")) { fprintf(stderr, "[gpu] device ready\n"); }
+  { /* (what was found, for the next run: std/runtime/gpuprobe.h.  Written beside its name and renamed into place.
+       k_cache_dir is defined below) */
+    extern const char *lin_gpu_cache_dir(void);
+    char pp[4400], tmp[4500]; lin_gpuprobe_path(pp, sizeof pp, lin_gpu_cache_dir()); snprintf(tmp, sizeof tmp, "%s.%d", pp, (int)getpid());
+    FILE *pf = fopen(tmp, "w"); if (pf) { fprintf(pf, "%s %s\n", vk_soft ? "soft" : "hard", vk_name); fclose(pf); rename(tmp, pp); } }
 
   LOAD(vkDestroyBuffer); LOAD(vkFreeMemory); LOAD(vkCmdPipelineBarrier); LOAD(vkCreateFence); LOAD(vkWaitForFences); LOAD(vkResetFences);
   vk_devok = 1;
@@ -226,6 +232,11 @@ static int k_init(void) {
   k_state = 2;
   if (!vk_devok) { if (k_dbg()) fprintf(stderr, "[gpu] kernels off: %s\n", vk_why ? vk_why : "no device"); return 0; }
   if (!vk_have64) { if (k_dbg()) fprintf(stderr, "[gpu] kernels off: the device has no 64-bit integers or doubles in shaders\n"); return 0; }
+  /* A SOFTWARE DEVICE (Mesa's llvmpipe, say) runs a kernel on the same cores the CPU threads would, after a copy in
+     and out and a dispatch: never faster.  Measured on bench/words.lin, 17 ms on one CPU thread and 80 ms on four with
+     the kernel on llvmpipe.  So it is used only when asked for: LIN_GPU=1 (the tests do, to run the device path where
+     no other device is). */
+  if (vk_soft) { const char *e = getenv("LIN_GPU"); if (!(e && e[0] == '1')) { if (k_dbg()) fprintf(stderr, "[gpu] kernels off: %s is a software device, slower than the CPU threads (LIN_GPU=1 uses it)\n", vk_name); return 0; } }
   VkDescriptorSetLayoutBinding binds[3];
   for (int i = 0; i < 3; i++) binds[i] = (VkDescriptorSetLayoutBinding){ (uint32_t)i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
   VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = binds };
@@ -260,6 +271,7 @@ static const char *k_cache_dir(void) {
   mkdir(p, 0755);
   return dir;
 }
+const char *lin_gpu_cache_dir(void) { return k_cache_dir(); }
 static uint32_t *k_spirv(const char *src, uint64_t key, size_t *nbytes) {   /* the SPIR-V for src: the cache's, or compiled now */
   const char *dir = k_cache_dir();
   size_t L = strlen(dir) + 64; char spv[L], comp[L], tmp[L];

@@ -48,7 +48,8 @@ examples/linden/linden.so: $(LINDEN_SRC) examples/linden/linden3d.h src/lin.h
 # This is the trusted dev path: unlike `nix flake check`/`nix run .#test`
 # (which only see git-committed content - see note below), it observes
 # uncommitted edits - no dirty-tree staleness.
-test: all
+# (Linden's plugin too: it is untracked, and the linden_* suites load whatever examples/linden/linden.so is there)
+test: all linden
 	LIN_BIN=./lin test/run_tests.sh
 
 # PAUSED: the bootstrap's parity scoreboard (./lin against bin/lin-boot, the self-hosted compiler in

@@ -1,0 +1,6 @@
+; binary-trees with every node built: a complete tree of depth 20 whose leaves hold their own index, so no two
+; subtrees are equal and none can be shared.  `bintree` is the same tree with equal subtrees, which Lin builds once.
+(datatype Tree (leaf v) (node l r))
+(define make (\d (\i (if (eq d 0) (leaf i) (node (make (sub d 1) (mul 2 i)) (make (sub d 1) (add (mul 2 i) 1)))))))
+(define check (\t (match t ((leaf v) (add 1 (band v 1))) ((node l r) (add 1 (add (check l) (check r)))))))
+(check (make 20 0))

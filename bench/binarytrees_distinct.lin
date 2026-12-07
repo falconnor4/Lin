@@ -1,0 +1,9 @@
+; binary-trees (Computer Language Benchmarks Game) as the rules ask, every tree built: as `binarytrees`, but each
+; leaf holds its own index and each short-lived tree is numbered, so no two trees or subtrees are equal and none
+; can be shared.  The answer is the sum of every check.
+(datatype Tree (leaf v) (node l r))
+(define make (\d (\i (if (eq d 0) (leaf i) (node (make (sub d 1) (mul 2 i)) (make (sub d 1) (add (mul 2 i) 1)))))))
+(define check (\t (match t ((leaf v) (add 1 (band v 1))) ((node l r) (add 1 (add (check l) (check r)))))))
+(define iter (\i (\d (\acc (if (eq i 0) acc (iter (sub i 1) d (add acc (check (make d i)))))))))
+(define depths (\d (\mx (\acc (if (gt d mx) acc (depths (add d 2) mx (add acc (iter (shl 1 (add (sub mx d) 4)) d 0))))))))
+(add (check (make 17 0)) (add (depths 4 16 0) (check (make 16 1))))

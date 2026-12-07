@@ -42,36 +42,44 @@ work runs in parallel without the program asking for it.
 
 ## Performance
 
-Wall-clock time for the whole process, from source, against the same algorithm in C
-built with `cc -O3 -march=native` (4 cores; see [`bench/`](bench/README.md) for the
-method and the full table):
+Wall-clock time for the whole process, from source, on 4 cores.  Each Lin program is set
+against two C programs built with `cc -O3 -march=native`: the sequential one a C programmer
+writes first, and, where Lin's time comes from using several cores, the same algorithm
+parallelised with OpenMP.  Two ratios, above 1 when Lin is faster: **1 core** is
+`Lin -t 1` against the sequential C; **all cores** is Lin against the faster of the two C
+programs.  See [`bench/`](bench/README.md) for the method and the full table.
 
-| Benchmark | C | Lin | Lin vs C |
-|-----------|---|-----|----------|
-| Map, filter and fold over a 1M-element list | 87 ms | 4 ms | 21.8× faster |
-| Benchmarks Game binary-trees, depth 16 | 178 ms | 14 ms | 12.7× faster |
-| Collatz, longest chain below one million | 218 ms | 49 ms | 4.4× faster |
-| Mandelbrot, 1000 × 800, in floats | 120 ms | 30 ms | 4.0× faster |
-| `fib 40`, tree recursion | 149 ms | 46 ms | 3.2× faster |
-| Benchmarks Game spectral-norm, n = 1000 | 54 ms | 27 ms | 2.0× faster |
-| Search tree, 200,000 inserts | 45 ms | 23 ms | 2.0× faster |
-| Benchmarks Game regex-redux, against POSIX `regex.h` | 78 ms | 42 ms | 1.9× faster |
-| Red-black map, 200,000 inserts and lookups | 106 ms | 69 ms | 1.5× faster |
-| Benchmarks Game reverse-complement | 21 ms | 16 ms | 1.3× faster |
-| Benchmarks Game k-nucleotide | 32 ms | 31 ms | level |
-| Benchmarks Game fasta | 16 ms | 16 ms | level |
-| Benchmarks Game n-body | 16 ms | 23 ms | 1.4× slower |
-| Benchmarks Game fannkuch-redux, n = 9 | 18 ms | 36 ms | 2.0× slower |
-| Words in a 1M-character string | 5 ms | 9 ms | 1.8× slower |
-| Array, 1M strided writes and reads | 7 ms | 19 ms | 2.7× slower |
-| Benchmarks Game pidigits, 2,000 digits | 454 ms | 857 ms | 1.9× slower |
+| Benchmark | C | C, OpenMP | Lin | 1 core | all cores |
+|-----------|---|-----------|-----|--------|-----------|
+| Map, filter and fold over a 1M-element list | 68 ms | | 3 ms | 17.0× | 22.7× |
+| Benchmarks Game binary-trees, depth 16 (equal subtrees shared) | 167 ms | 122 ms | 18 ms | 5.6× | 6.8× |
+| binary-trees with every node built | 198 ms | 143 ms | 89 ms | 1.9× | 1.6× |
+| `fib 40`, tree recursion | 135 ms | 66 ms | 45 ms | 1.0× | 1.5× |
+| Tail-recursive sum, 100M iterations | 77 ms | 31 ms | 21 ms | 1.0× | 1.5× |
+| Takeuchi | 61 ms | 32 ms | 23 ms | 0.95× | 1.4× |
+| Red-black map, 200,000 inserts and lookups | 124 ms | | 104 ms | 0.88× | 1.2× |
+| Mandelbrot, 1000 × 800, in floats | 100 ms | 28 ms | 26 ms | 1.1× | 1.1× |
+| Search tree, 200,000 inserts | 30 ms | | 30 ms | 0.97× | level |
+| Benchmarks Game pidigits, 2,000 digits | 460 ms | | 523 ms | 0.88× | 0.88× |
+| Collatz, longest chain below one million | 171 ms | 44 ms | 51 ms | 0.90× | 0.86× |
+| Benchmarks Game regex-redux, against POSIX `regex.h` | 67 ms | | 79 ms | 0.58× | 0.85× |
+| Benchmarks Game n-body | 18 ms | | 25 ms | 0.67× | 0.72× |
+| Benchmarks Game k-nucleotide | 37 ms | | 63 ms | 0.42× | 0.59× |
+| n-queens, n = 14 | 158 ms | 45 ms | 114 ms | 1.0× | 0.39× |
+| Benchmarks Game fannkuch-redux, n = 9 | 15 ms | | 33 ms | 0.25× | 0.45× |
+| Benchmarks Game spectral-norm, n = 1000 | 24 ms | 9 ms | 39 ms | 0.42× | 0.23× |
+| Words in a 1M-character string | 3 ms | | 25 ms | 0.19× | 0.12× |
 
-Lin is ahead on 14 of the 21 benchmarks and level with the C on two more: where it
-runs work in parallel that the C runs on one core, where it shares a computation
-the C repeats, where it never builds the intermediate lists a pipeline describes,
-and where it updates data in place. It is behind on five, where a persistent
-structure (a list, a trie, limbs of a big number) is compared with flat mutable
-memory. The full table is in [`bench/`](bench/README.md).
+Where Lin is ahead, it is for reasons the C does not have: it never builds the
+intermediate lists a pipeline describes, it computes an expression shared by two uses
+once (the first binary-trees row; the second builds every node, as the Benchmarks Game
+asks), it allocates from arenas and updates data in place when nothing else holds it,
+and it runs independent calls in parallel without being asked.  On one core the
+numeric programs run level with the C.  It is behind where a persistent structure (a
+list, a trie, a hash trie) meets flat mutable memory, where hand-written OpenMP balances
+an uneven search better than Lin's fixed-depth forking (n-queens), and on programs short
+enough that start-up is the time (words).  A program's first run also compiles it:
+100–500 ms for most of these, reported as `Lin cold` in the full table.
 
 ## Quick start
 
@@ -149,7 +157,7 @@ docs/           documentation
 ## Status
 
 Lin is under active development and its interfaces may change. The test suite
-(84 suites, about 1,500 assertions) passes on Linux x86-64. Known gaps are listed
+(111 suites, about 1,800 assertions) passes on Linux x86-64. Known gaps are listed
 in the [language reference](docs/language.md#limitations) and the
 [benchmarks](bench/README.md#where-lin-is-behind).
 

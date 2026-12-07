@@ -428,6 +428,17 @@ static int64_t reduce_term(Term *t, Net *net, int optimize, int depth, int64_t l
    LIN_PRECOMPILE=1 bakes every non-recursive definition, functions included (its own reduction, which does not
    fold: an open body's operands are free variables).  A recursive definition is a Y-knot, expanded textually: its
    net IS a cycle, and baking a copy would only duplicate the knot. */
+/* does type `t` mention the nominal type `name` anywhere (an argument of an argument included)? */
+static int type_mentions(const Type *t, const char *name) {
+  for (int guard = 0; t && guard < 1 << 16; guard++) {
+    if (t->kind == TLINK) { t = t->a; continue; }
+    if (t->kind == TNOM && t->name && !strcmp(t->name, name)) return 1;
+    if (t->kind == TVR || t->kind == TPARAM) return 0;
+    if (t->b && type_mentions(t->b, name)) return 1;
+    t = t->a;
+  }
+  return 0;
+}
 static void def_precompile(Def *d) {
   const char *pc = getenv("LIN_PRECOMPILE");
   int every = pc && !strcmp(pc, "1");
@@ -436,6 +447,10 @@ static void def_precompile(Def *d) {
     Type *ty = d->sch.t;
     while (ty && ty->kind == TLINK) ty = ty->a;
     if (!d->term || d->term->type == TLAM || !ty || ty->kind == TARROW || ty->kind == TVR) return;
+    /* (a vector is an ABSTRACT type: its representation is the drivers' choice -- a flat block in compiled code --
+       and its net form only the fallback meaning, a trie (std/array.lin).  Baked, `aempty` is that trie, and the
+       function compiler, handed the trie, builds every number in bench/pidigits.lin as linked cells: 13x slower) */
+    if (type_mentions(ty, "vec")) return;
   }
   d->comp_tried = 1;
   char err[512]; Net src; net_init(&src, 1 << 14);
@@ -456,6 +471,17 @@ static void def_precompile(Def *d) {
     if (getenv("LIN_PRECOMPILE_DEBUG")) fprintf(stderr, "precompile: %s: %lld steps, %lld nodes -> %s\n", d->name, (long long)src.steps,
       (long long)((int64_t)src.nn - src.nfree), data ? "a value" : "an expression");
     if (!data) { net_free(&src); return; }
+    /* Only a value WORTH splicing is kept.  One that took no steps was a value already: its term expands to the
+       same thing, and keeping the term keeps what the drivers recognise in it (`big_zero` spliced as plain cells
+       is a vector the function compiler no longer sees as one -- bench/pidigits.lin ran 13x slower, every number
+       linked cells instead of a flat block).  And one too large is copied whole into every reference, which
+       costs what computing it did (bench/knucleotide.lin's 250,000-letter `seq`, 16.5M nodes, spliced into
+       seven references, ran out of memory).  The table that motivated this is small and takes steps to build. */
+    int64_t nodes = (int64_t)src.nn - src.nfree;
+    if (src.steps == 0 || nodes > ((int64_t)1 << 16)) {
+      if (getenv("LIN_PRECOMPILE_DEBUG")) fprintf(stderr, "precompile: %s: kept as an expression (%s)\n", d->name, src.steps == 0 ? "no steps saved" : "too large to copy into each reference");
+      net_free(&src); return;
+    }
   }
   d->compiled = net_copy(&src); net_free(&src);
 }
