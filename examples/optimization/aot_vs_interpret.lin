@@ -2,15 +2,16 @@
 ; aot_vs_interpret.lin
 ; ------------------------------------------------------------------------------
 ; Property:  AOT-compiled (.line binary container) runs the SAME net as the
-;            interpreted source, with no optimizer between them.
+;            interpreted source: both come out of the same compiler.
 ;
 ;            A single source is already optimal-by-construction, so the AOT
-;            build is a serialization + binary front-load step, NOT a
-;            transformation: the .line container embeds the same compiled nets
+;            build is a serialization + binary front-load step, not a change
+;            of meaning: the .line container embeds the same compiled nets
 ;            that the interpreter would build (for a multi-form suite it keeps
 ;            the final net), and produces the same value as running that
-;            expression directly.  There is no interpreter overhead to remove
-;            and no optimizer to run.
+;            expression directly.  (Both paths run the same term optimiser
+;            and e-graph, src/compile.c, and the drivers' build passes only
+;            fold what the net would compute: see docs/drivers.md.)
 ;
 ;            This example is INTERACTIVE (no `; expect` lines => it is reported
 ;            but not value-checked).  It shows three equivalent ways to run the

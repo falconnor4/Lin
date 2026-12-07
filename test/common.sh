@@ -67,5 +67,16 @@ lin_fresh() {
       fi
     done
   fi
+  # Linden's plugin is loaded by path from the checkout, so it is the checkout's code whatever std is in use.
+  so="$ROOT/examples/linden/linden.so"
+  if [ -e "$so" ]; then
+    for src in "$ROOT"/examples/linden/linden.c "$ROOT"/examples/linden/linden3d.c "$ROOT"/examples/linden/linden3d.h "$ROOT"/src/lin.h; do
+      [ "$src" -nt "$so" ] && { newer="$src"; break; }
+    done
+    if [ -n "$newer" ]; then
+      echo "Error: ${so#$ROOT/} is older than ${newer#$ROOT/} -- it is not the code being tested (run 'make linden')" >&2
+      return 1
+    fi
+  fi
   return 0
 }
