@@ -1,7 +1,7 @@
 CC      ?= cc
 # No -fopenmp: the parallel engine is pthreads, and the dispatch width comes from -t or
 # OMP_NUM_THREADS when the compiler supplies OpenMP.  Any C99 compiler can build it.
-CFLAGS  ?= -O2 -Wall -Wextra -std=c99
+CFLAGS  ?= -O2 -Wall -Wextra -std=c99 -Werror=implicit-function-declaration
 SRCS    := $(wildcard src/*.c)
 DRIVERS := $(wildcard std/drivers/*.c)
 
@@ -28,7 +28,7 @@ plugins: $(DRIVERS)
 	  if [ "$$d" = std/drivers/gpu.c ] && ! echo '#include <vulkan/vulkan.h>' | $(CC) $(VULKAN_CFLAGS) -E -x c - >/dev/null 2>&1; then \
 	    echo "skipping $$n: no Vulkan headers (install libvulkan-dev or vulkan-headers, or set VULKAN_CFLAGS)"; continue; \
 	  fi; \
-	  $(CC) -O2 -Wall -Wextra -std=c99 -fPIC -shared $(VULKAN_CFLAGS) -o $$n $$d -ldl -lm -lpthread -lffi || exit 1; \
+	  $(CC) -O2 -Wall -Wextra -std=c99 -Werror=implicit-function-declaration -fPIC -shared $(VULKAN_CFLAGS) -o $$n $$d -ldl -lm -lpthread -lffi || exit 1; \
 	done
 
 # Build core + plugins (trusted working-tree path).

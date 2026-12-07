@@ -57,7 +57,8 @@ for name in "${names[@]}"; do
   fi
   mkdir -p "$TMP/cold.$name"
   s=$(date +%s%N); got=$(LIN_NATIVE_CACHE="$TMP/cold.$name" "$LIN" "$f" 2>/dev/null | sed 's/^=> //'); cold=$(( ($(date +%s%N) - s) / 1000000 ))
-  "$LIN" "$f" >/dev/null 2>&1                                 # warm the default cache for the timed runs
+  LIN_FN_TIER=0 "$LIN" "$f" >/dev/null 2>&1                   # warm the default cache for the timed runs, at -O3 now
+  # (not -O1 with -O3 compiling in the background: the timed runs would measure the -O1 unit, or race the compile)
   if [ "$got" != "$want" ]; then printf '| %-20s | MISMATCH: C %s, Lin %s\n' "$name" "$want" "$got"; tsv "$name" MISMATCH; continue; fi
   c=$(best "$TMP/$name"); l=$(best "$LIN" "$f"); l1=$(best "$LIN" -t 1 "$f")
   cb=$c; [ -n "$par" ] && [ "$par" -lt "$cb" ] && cb=$par
