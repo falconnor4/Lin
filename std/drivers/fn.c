@@ -32,6 +32,7 @@
 #define LIN_WANT_F64
 #include <math.h>
 #include "../runtime/i64.h"
+#include "../runtime/gpuprobe.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -59,6 +60,7 @@ static int dbg = -1;
    did not (no driver, no device, no shader compiler, LIN_GPU=0, or fewer than LIN_GPU_MIN states: the threads are
    cheaper than a dispatch for a few), and the caller computes the states itself. */
 typedef int (*LinGpuKernel)(const char *, uint64_t, int64_t, int, const int64_t *, const unsigned char *, int64_t *);
+static const char *cache_dir(char *out, size_t n);
 int lin_gpu_map(const char *src, uint64_t key, int64_t n, int na, const int64_t *st, const unsigned char *vecs, int64_t *out) {
 #if defined(__EMSCRIPTEN__) || defined(LIN_STATIC)
   (void)src; (void)key; (void)n; (void)na; (void)st; (void)vecs; (void)out; return 0;
@@ -70,11 +72,21 @@ int lin_gpu_map(const char *src, uint64_t key, int64_t n, int na, const int64_t 
   if (!tried) {
     tried = 1;
     k = (LinGpuKernel)dlsym(RTLD_DEFAULT, "lin_gpu_kernel");
+    /* (a machine whose only device is a software one: known from an earlier run, the driver is not loaded at all --
+       std/runtime/gpuprobe.h.  LIN_GPU=1 uses such a device, and then it is loaded as before) */
+    const char *ge = getenv("LIN_GPU");
+    if (!k && !(ge && ge[0] == '1')) {
+      char dir[4096], pp[4400], what[8] = ""; cache_dir(dir, sizeof dir); lin_gpuprobe_path(pp, sizeof pp, dir);
+      FILE *pf = fopen(pp, "r"); if (pf) { if (fscanf(pf, "%7s", what) != 1) what[0] = 0; fclose(pf); }
+      if (!strcmp(what, "soft")) { if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] kernels off: the only device is a software one (%s)\n", pp); tried = 2; }
+    }
+    if (tried == 2) { k = NULL; goto run; }
     if (!k) { const char *dir = getenv("LIN_STD_DIR"); char path[PATH_MAX];
       snprintf(path, sizeof path, "%s/drivers/gpu.so", dir ? dir : "std");
       if (dlopen(path, RTLD_NOW | RTLD_GLOBAL)) k = (LinGpuKernel)dlsym(RTLD_DEFAULT, "lin_gpu_kernel");
       else if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] no GPU driver (%s): kernels run on the CPU\n", dlerror()); }
   }
+run:;
   int r = k ? k(src, key, n, na, st, vecs, out) : 0;
   pthread_mutex_unlock(&m);
   return r;
@@ -2166,9 +2178,12 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
     for (int i = 0; i < na; i++) { Expr *a = (Expr *)GA[i]; a->var = sv[2 * i]; a->vscope = sv[2 * i + 1]; }
     free(sv); }
   put(&g, "; }\n");
-  put(&g, "typedef struct { const int64_t *st; int64_t *g; int64_t n, next; int d; } PL%d;\n", f);
+  /* (the threads claim the elements in CHUNKS, not one by one: one atomic add an element is the threads taking a
+     cache line from each other a million times over -- measured on bench/words.lin, 17 ms on one thread and 80 ms on
+     four.  About sixteen claims a thread keeps uneven elements balanced, and 4096 bounds a claim's share) */
+  put(&g, "typedef struct { const int64_t *st; int64_t *g; int64_t n, next; int d; int64_t grain; } PL%d;\n", f);
   put(&g, "static void *plrun%d(void *v) { PL%d *s = v; LIN_TASK_START((size_t)256 << 20);\n", f, f);
-  put(&g, "  for (int64_t i; (i = __sync_fetch_and_add(&s->next, 1)) < s->n; ) s->g[i] = f%d_g(", f);
+  put(&g, "  for (int64_t b; (b = __sync_fetch_and_add(&s->next, s->grain)) < s->n; ) for (int64_t i = b, e = b + s->grain < s->n ? b + s->grain : s->n; i < e; i++) s->g[i] = f%d_g(", f);
   for (int k = 0; k < na; k++) put(&g, "s->st[i * %d + %d], ", na ? na : 1, k);
   put(&g, "s->d + 1);\n  return 0; }\n");
   put(pre, "%s", g.s); free(g.s);
@@ -2228,7 +2243,8 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
       put(&w, "  if (!gpu) {\n");
     } else put(&w, "  {\n");
     free(vecs); }
-  put(&w, "  PL%d s = { st, g, n, 0, d }; int T = lin_threads_ > 0 ? lin_threads_ : 1; pthread_t t[T]; int nt = 0;\n", f);
+  put(&w, "  int T = lin_threads_ > 0 ? lin_threads_ : 1; int64_t gr = n / ((int64_t)T * 16); gr = gr < 1 ? 1 : gr > 4096 ? 4096 : gr;\n");
+  put(&w, "  PL%d s = { st, g, n, 0, d, gr }; pthread_t t[T]; int nt = 0;\n", f);
   {                                     /* (counted: what the threads are given, frozen -- they may share blocks, and no count of them is taken again) */
     Buf sh = nbuf(64);
     for (int i = 0; i < na; i++) { const Expr *ga = GA[i]; while (ga->op == E_DUP || ga->op == E_AFTER) ga = ga->a; int sf = rc_share_fn(shape_of(ga)); if (sf >= 0) { put(&sh, "lin_%s%d(st[i * %d + %d]); ", rc_mark, sf, NA, i); } }
@@ -2237,7 +2253,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   }
   put(&w, "  for (int k = 1; k < T && k < n; k++) { if (__sync_add_and_fetch(&lin_live, 1) > 2 * T) { __sync_sub_and_fetch(&lin_live, 1); break; }\n");
   put(&w, "    if (pthread_create(&t[nt], &attr, plrun%d, &s)) { __sync_sub_and_fetch(&lin_live, 1); break; } nt++; }\n", f);
-  put(&w, "  for (int64_t i; (i = __sync_fetch_and_add(&s.next, 1)) < n; ) g[i] = f%d_g(", f);
+  put(&w, "  for (int64_t b; (b = __sync_fetch_and_add(&s.next, gr)) < n; ) for (int64_t i = b, e = b + gr < n ? b + gr : n; i < e; i++) g[i] = f%d_g(", f);
   for (int k = 0; k < na; k++) put(&w, "st[i * %d + %d], ", NA, k);
   put(&w, "d + 1);\n  for (int k = 0; k < nt; k++) { pthread_join(t[k], 0); __sync_sub_and_fetch(&lin_live, 1); }\n  (void)LIN_JOINED;\n  }\n");
   if (inplace) {                                         /* (the elements' own references, let go) */
@@ -2675,8 +2691,12 @@ static void mkdir_p(const char *path) {
   for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0700); *p = '/'; }
   mkdir(tmp, 0700);
 }
-static int run_cc(const char *src, const char *so) {
+/* Compile `src` to the shared object `so` at optimisation level `opt`.  The object is written beside its
+   final name and renamed into place, so another process that dlopens `so` meanwhile finds the old object
+   or the whole new one, never a half-written file. */
+static int run_cc(const char *src, const char *so, const char *opt) {
   const char *cc = getenv("LIN_NATIVE_CC"); if (!cc || !cc[0]) cc = "cc";
+  char out[4400]; snprintf(out, sizeof out, "%s.%d.tmp", so, (int)getpid());
   pid_t pid = fork();
   if (pid < 0) return 0;
   if (pid == 0) {
@@ -2684,9 +2704,34 @@ static int run_cc(const char *src, const char *so) {
        -march=native") landed in what a program printed.  Its diagnostics are kept under LIN_FN_DEBUG. */
     int nul = open("/dev/null", O_WRONLY);
     if (nul >= 0) { dup2(getenv("LIN_FN_DEBUG") ? 2 : nul, 1); if (!getenv("LIN_FN_DEBUG")) dup2(nul, 2); }
-    execlp(cc, cc, "-O3", "-march=native", "-ffp-contract=off", "-w", "-fPIC", "-shared", "-pthread", "-o", so, src, "-lm", (char *)NULL); _exit(127); }
+    execlp(cc, cc, opt, "-march=native", "-ffp-contract=off", "-w", "-fPIC", "-shared", "-pthread", "-o", out, src, "-lm", (char *)NULL); _exit(127); }
   int st = 0;
-  return waitpid(pid, &st, 0) >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+  int ok = waitpid(pid, &st, 0) >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+  if (ok && rename(out, so) != 0) ok = 0;
+  if (!ok) unlink(out);
+  return ok;
+}
+
+/* TIERED COMPILATION.  A unit not yet in the cache is needed now, and `-O3` costs most of a first run: measured
+   on bench/fasta.lin's 75 KB unit, 1.1 s at -O3, 0.46 s at -O1.  So the first run compiles at -O1, loads that,
+   and leaves a detached process compiling -O3 into the cache, where every later run finds it.  The two levels
+   compute the same values -- arithmetic wraps by definition (std/runtime/i64.h), floats are strict IEEE with
+   contraction off -- so the tier only changes how fast the answer comes.  LIN_FN_TIER=0 compiles -O3 at once. */
+static int tier_on(void) { const char *t = getenv("LIN_FN_TIER"); return !(t && t[0] == '0'); }
+static void run_cc_detached(const char *src, const char *so) {
+  pid_t pid = fork();
+  if (pid < 0) return;
+  if (pid == 0) {
+    if (fork() != 0) _exit(0);                       /* the grandchild is adopted: nobody waits for it */
+    setsid();
+    /* It must hold none of the program's descriptors: a shell reading the program's output through a pipe
+       waits until every holder of the pipe's write end has closed it. */
+    int nul = open("/dev/null", O_RDWR);
+    if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+    for (int fd = 3; fd < 1024; fd++) close(fd);
+    _exit(run_cc(src, so, "-O3") ? 0 : 1);
+  }
+  int st; waitpid(pid, &st, 0);
 }
 
 typedef int64_t (*Entry)(const int64_t *, int threads);
@@ -2782,7 +2827,15 @@ static Compiled *compile_src(const char *src, int ar, int kind, Shape res) {
   if (!hnd) {
     char tmp[4300]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", c, (int)getpid());
     FILE *f = fopen(tmp, "wb");
-    if (f) { fputs(src, f); fclose(f); rename(tmp, c); if (run_cc(c, so)) hnd = dlopen(so, RTLD_NOW | RTLD_LOCAL); }
+    if (f) {
+      fputs(src, f); fclose(f); rename(tmp, c);
+      if (tier_on()) {                               /* (TIERED COMPILATION, above) */
+        char fast[4300]; snprintf(fast, sizeof fast, "%s.%d.O1", so, (int)getpid());
+        if (run_cc(c, fast, "-O1")) { hnd = dlopen(fast, RTLD_NOW | RTLD_LOCAL); unlink(fast); }
+        if (hnd) run_cc_detached(c, so);
+      }
+      if (!hnd && run_cc(c, so, "-O3")) hnd = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+    }
     if (!hnd) { const char *er = dlerror(); DBG("cannot load %s: %s\n", so, er ? er : "(no object)"); }
   }
   Entry e = hnd ? (Entry)(intptr_t)dlsym(hnd, "lin_fn_entry") : NULL;   /* one per object, loaded RTLD_LOCAL */

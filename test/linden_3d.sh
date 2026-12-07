@@ -4,8 +4,8 @@
 # picture is the same.
 # --------------------------------------------------------------------------------
 # A few frames are rendered headless three ways and the final pictures must be IDENTICAL, bit for bit:
-#   - as it runs by default: the per-pixel loop a GPU kernel when a Vulkan device is present (and
-#     glslangValidator is found), else the CPU's threads;
+#   - on the device: the per-pixel loop a GPU kernel when a Vulkan device is present (and glslangValidator
+#     is found), a software one included (LIN_GPU=1), else the CPU's threads;
 #   - with LIN_GPU=0: the CPU's threads, always;
 #   - with LIN_FN_NO_KT=1: the frame's unit with its constants written into the C (THE ENTRY'S
 #     CONSTANTS, std/drivers/fn.c), one unit per frame.
@@ -26,7 +26,7 @@ render() {   # tag, env... -> $TMP/<tag>.ppm, the debug log in $TMP/<tag>.log
     LIN_FN_DEBUG=1 LIN_GPU_DEBUG=1 timeout 600 "$LIN_BIN" examples/linden/three.lin >"$TMP/$tag.log" 2>&1
 }
 fail=0
-render dflt X=1
+render dflt LIN_GPU=1   # (a software device too: by default it is passed over for the CPU threads)
 render cpu LIN_GPU=0
 render nokt LIN_FN_NO_KT=1
 for t in dflt cpu nokt; do
