@@ -141,7 +141,6 @@ publishes both to GitHub Pages from `main` (Settings -> Pages -> Source: GitHub 
 | [Drivers](docs/drivers.md) | The driver system and the function compiler |
 | [Development](docs/development.md) | Repository layout, tests, conventions |
 | [Benchmarks](bench/README.md) | Method and results against C |
-| [Performance roadmap](docs/performance-roadmap.md) | Where the time goes, and the work that would close each gap |
 | [Examples](examples/README.md) | A guided index of the example programs |
 
 ## Repository layout
