@@ -7,7 +7,8 @@
 ;
 ;     (l3.game setup draw update start)
 ;
-;     setup:  (\k <effects, then k>)   materials, meshes, textures, the light field
+;     setup:  (\k <effects, then k>)   materials, meshes, textures, the light field --
+;             (l3.seq (cons e1 (cons e2 .. nil))) runs effects written without their k, in order
 ;     draw:   (\s <a frame>)           (linden.frame 0 0 ...): 0 0 is the window's own size
 ;     update: (\s (\keys <next state>))
 ;
@@ -15,6 +16,7 @@
 ; Positions, angles, colours are FLOATS (write 1.0, not 1); ids are numbers.
 ;
 ;     (l3.camera x y z yaw pitch fov r)       yaw 0 looks along +z; fov vertical, degrees
+;     (l3.follow x y z yaw dist height pitch fov r)   a camera dist behind x y z (facing yaw), height above
 ;     (l3.sun dx dy dz cr cg cb r)            the direction TO the sun; its light (HDR: 3.0 is bright)
 ;     (l3.sky zr zg zb hr hg hb gr gg gb r)   overhead, horizon, ground
 ;     (l3.fog density cr cg cb r)
@@ -64,6 +66,9 @@
 (define draw (\m (\mat (\x (\y (\z (\yaw (\pitch (\roll (\s (\r
   (cons 22 (cons m (cons mat (l3.fc x (l3.fc y (l3.fc z (l3.fc yaw (l3.fc pitch (l3.fc roll (l3.fc s r)))))))))))))))))))))
 (define post (\e (\b (\r (cons 23 (l3.fc e (l3.fc b r)))))))
+; a camera behind and above (x y z), looking the way yaw says, dist back and height up, tilted down by pitch
+(define follow (\x (\y (\z (\yaw (\dist (\height (\pitch (\fov (\r
+  (l3.camera (fsub x (fmul dist (fsin yaw))) (fadd y height) (fsub z (fmul dist (fcos yaw))) yaw pitch fov r)))))))))))
 ; the meshes 0 .. n-1 where they were built (a level's static parts)
 (define draw_static (\i (\n (\r (if (geq i n) r (l3.draw i -1 0.0 0.0 0.0 0.0 0.0 0.0 1.0 (l3.draw_static (add i 1) n r)))))))
 ; a vector of floats, as its bits, onto r
@@ -80,8 +85,15 @@
 ; a texture: w*h colours 0xRRGGBB, row by row (a vector -- see l3.tex_gen for one computed per texel)
 (define texture (\id (\w (\h (\px (\k
   (io_wait (ccall "linden_texture" (cons id (cons w (cons h (linden.pixels px (alen px) nil))))) k)))))))
-; the light field, as l3.baked gives it: the grid (pv, below), then the probes' 28 floats each
-(define lightfield (\lf (\k (io_wait (ccall "linden_lightfield" (l3.flist lf 0)) k))))
+; the light field, as l3.bake gives it: the grid (pv, below), then the probes' 28 numbers each, every one fixed-point
+; (times 1024).  (The leading word says so -- 0 would be floats' bits -- and makes the numbers the list's REST, which
+; a compiled l3.ilist hands to the call flat: a list that is the call's whole argument is built in the net.)
+(define ilist (\v (\i (if (geq i (alen v)) nil (cons (aget v i) (l3.ilist v (add i 1)))))))
+(define lightfield (\lf (\k (io_wait (ccall "linden_lightfield" (cons 1024 (l3.ilist lf 0))) k))))
+
+; effects in order, then k: (l3.seq (cons (l3.material ..) (cons (l3.mesh ..) nil)) k) -- each effect written without
+; its continuation, instead of a (\_ ...) nested inside the one before
+(define seq (\es (\k (match es (nil (k 0)) ((cons e rest) (e (\_ (l3.seq rest k))))))))
 
 ; the loop: the plugin, the setup, then a frame a turn
 (define game (\setup (\draw (\update (\s
@@ -130,10 +142,8 @@
     (if (lt c 6) (if (eq (sub c 3) a) sg 0.0)
     (if (eq c 6) (fmul (i2f s) (fmul 2.0 (if (eq ua 0) hx (if (eq ua 1) hy hz))))
       (fmul (i2f t) (fmul 2.0 (if (eq va 0) hx (if (eq va 1) hy hz))))))))))))))))))
-(define box_at (\g (\cx (\cy (\cz (\hx (\hy (\hz (\k (if (geq k 36) g
-  (l3.box_at (l3.vtx g (l3.box_attr cx cy cz hx hy hz k 0) (l3.box_attr cx cy cz hx hy hz k 1) (l3.box_attr cx cy cz hx hy hz k 2)
-    (l3.box_attr cx cy cz hx hy hz k 3) (l3.box_attr cx cy cz hx hy hz k 4) (l3.box_attr cx cy cz hx hy hz k 5)
-    (l3.box_attr cx cy cz hx hy hz k 6) (l3.box_attr cx cy cz hx hy hz k 7)) cx cy cz hx hy hz (add k 1))))))))))))
+(define box_at (\g (\cx (\cy (\cz (\hx (\hy (\hz (\i (if (geq i 288) g
+  (l3.box_at (apush g (l3.box_attr cx cy cz hx hy hz (div i 8) (mod i 8))) cx cy cz hx hy hz (add i 1))))))))))))
 (define box (\g (\cx (\cy (\cz (\hx (\hy (\hz (l3.box_at g cx cy cz hx hy hz 0)))))))))
 
 ; one triangle, with a normal at each corner
@@ -164,10 +174,8 @@
     (if (eq c 5) (if wall sa 0.0)
     (if (eq c 6) (if wall (fdiv (i2f (add j s)) (i2f n)) (if centre 0.5 (fadd 0.5 (fmul 0.5 ca))))
       (if wall (if (eq top 1) h 0.0) (if centre 0.5 (fadd 0.5 (fmul 0.5 sa))))))))))))))))))))))))
-(define cyl_at (\g (\cx (\cy (\cz (\rd (\h (\n (\k (if (geq k (mul n 12)) g
-  (l3.cyl_at (l3.vtx g (l3.cyl_attr cx cy cz rd h n k 0) (l3.cyl_attr cx cy cz rd h n k 1) (l3.cyl_attr cx cy cz rd h n k 2)
-    (l3.cyl_attr cx cy cz rd h n k 3) (l3.cyl_attr cx cy cz rd h n k 4) (l3.cyl_attr cx cy cz rd h n k 5)
-    (l3.cyl_attr cx cy cz rd h n k 6) (l3.cyl_attr cx cy cz rd h n k 7)) cx cy cz rd h n (add k 1))))))))))))
+(define cyl_at (\g (\cx (\cy (\cz (\rd (\h (\n (\i (if (geq i (mul n 96)) g
+  (l3.cyl_at (apush g (l3.cyl_attr cx cy cz rd h n (div i 8) (mod i 8))) cx cy cz rd h n (add i 1))))))))))))
 (define cylinder (\g (\cx (\cy (\cz (\rd (\h (\n (l3.cyl_at g cx cy cz rd h n 0)))))))))
 
 ; a sphere: centre, radius, rings and segments; smooth.  Six vertices a patch.
@@ -180,10 +188,8 @@
     (if (eq c 0) (fadd cx (fmul rd nx)) (if (eq c 1) (fadd cy (fmul rd ny)) (if (eq c 2) (fadd cz (fmul rd nz))
     (if (eq c 3) nx (if (eq c 4) ny (if (eq c 5) nz
     (if (eq c 6) (fdiv (i2f j) (i2f segs)) (fdiv (i2f i) (i2f rings)))))))))))))))))))))))
-(define sph_at (\g (\cx (\cy (\cz (\rd (\rings (\segs (\k (if (geq k (mul (mul rings segs) 6)) g
-  (l3.sph_at (l3.vtx g (l3.sph_attr cx cy cz rd rings segs k 0) (l3.sph_attr cx cy cz rd rings segs k 1) (l3.sph_attr cx cy cz rd rings segs k 2)
-    (l3.sph_attr cx cy cz rd rings segs k 3) (l3.sph_attr cx cy cz rd rings segs k 4) (l3.sph_attr cx cy cz rd rings segs k 5)
-    (l3.sph_attr cx cy cz rd rings segs k 6) (l3.sph_attr cx cy cz rd rings segs k 7)) cx cy cz rd rings segs (add k 1))))))))))))
+(define sph_at (\g (\cx (\cy (\cz (\rd (\rings (\segs (\i (if (geq i (mul (mul rings segs) 48)) g
+  (l3.sph_at (apush g (l3.sph_attr cx cy cz rd rings segs (div i 8) (mod i 8))) cx cy cz rd rings segs (add i 1))))))))))))
 (define sphere (\g (\cx (\cy (\cz (\rd (\rings (\segs (l3.sph_at g cx cy cz rd rings segs 0)))))))))
 
 ; --- textures, computed per texel ----------------------------------------------------------
@@ -355,8 +361,12 @@
 ; THE BAKE: the light field of the triangles tv under the light pv describes, after n bounces (each gathers the
 ; last: one copy of the bounce, however many), its grid in front for l3.lightfield.  (Every argument is used once
 ; where the net could see it twice: a value the net shares is one the compiler cannot read.)
-(define cat (\a (\b (\i (if (geq i (alen b)) a (l3.cat (apush a (aget b i)) b (add i 1)))))))
-(define bounces (\tv (\pv (\lf (\n (if (eq n 0) (l3.cat (l3.cat (array 0 0.0) pv 0) lf 0)
+; (the result is FIXED-POINT, each number times 1024, rounded: a top-level value -- (define LF (l3.bake ..)) -- lives in
+;  the net, where a number is a chain of bit cells, and a float's bits are 64 of them where the light field's numbers
+;  need 17: measured, courtyard.lin's light field was 6.1M nodes as floats)
+(define fixed (\a (\b (\i (if (geq i (alen b)) a
+  (l3.fixed (apush a (f2i (fadd (fmul (aget b i) 1024.0) 0.5))) b (add i 1)))))))
+(define bounces (\tv (\pv (\lf (\n (if (eq n 0) (l3.fixed (l3.fixed (array 0 0) pv 0) lf 0)
   (l3.bounces tv pv (l3.bounce tv pv lf) (sub n 1))))))))
 (define bake (\tv (\pv (\n (l3.bounces tv pv (array 0 0.0) n)))))
 

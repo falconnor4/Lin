@@ -31,7 +31,7 @@ jobs:
           version: 4.0.10
       - name: WebAssembly build, the games' units compiled ahead
         run: |
-          LINDEN_FRAMES=300 bash web/build.sh -o web/dist examples/linden/wisps.lin examples/linden/leaves.lin examples/linden/garden.lin examples/linden/three.lin
+          LINDEN_FRAMES=300 bash web/build.sh -o web/dist examples/linden/wisps.lin examples/linden/leaves.lin examples/linden/garden.lin examples/linden/three.lin examples/linden/courtyard.lin
           mkdir -p _site && cp web/index.html web/linden.html web/coi.js _site/ && cp -r web/dist _site/dist
       - name: The build runs (node)
         run: |
@@ -42,6 +42,10 @@ jobs:
         run: |
           for mt in 0 1; do LIN_WEB_MT=$mt LINDEN_FRAMES=6 LINDEN_PPM=/tmp/three-$mt.ppm node web/run.mjs web/dist examples/linden/three.lin; done
           cmp /tmp/three-0.ppm /tmp/three-1.ppm
+      - name: The courtyard bakes and renders, the same with threads as without (node)
+        run: |
+          for mt in 0 1; do LIN_WEB_MT=$mt LINDEN_FRAMES=6 LINDEN_PPM=/tmp/court-$mt.ppm node web/run.mjs web/dist examples/linden/courtyard.lin; done
+          cmp /tmp/court-0.ppm /tmp/court-1.ppm
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

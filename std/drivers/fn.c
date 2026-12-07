@@ -701,8 +701,50 @@ static int const_bool(V *v, int *ok) {
   *ok = r && (r->k == V_MCONS || r->k == V_MNIL);
   return r && r->k == V_MCONS;
 }
+/* A NUMERAL ALREADY BUILT is read from the net, not evaluated.  Through the evaluator a numeral is applied to the
+   cell markers a bit at a time, each application a few values carved from the arena, and every operator's index is
+   read that way (op_peek, then op_value) -- the answers kept per value (markers), but each read of an operator
+   makes its values afresh.  Measured: examples/linden/courtyard.lin's bake allocated 1.5 GB in one compile attempt,
+   three quarters of it reading numerals, and the compile took a second.  A CLOSED numeral -- `\c.\n.((c bit) rest)`
+   down to a terminal `\c.\n.sign`, each bit and the sign a boolean `\t.\f.t` or `\t.\f.f` -- is the same number
+   read by its structure; anything else (a numeral still being computed or copied, one naming a variable outside
+   it) is not read here, and the evaluator reads it as before. */
+static int net_bool(Port p, int *b) {
+  if (!is(N, p, LAM, 0)) return 0;
+  Port f = dhop(N, W(N, (Port){p.node, 2}));
+  if (!is(N, f, LAM, 0)) return 0;
+  Port v = dhop(N, W(N, (Port){f.node, 2}));
+  if (v.port != 1 || (v.node != p.node && v.node != f.node)) return 0;
+  *b = v.node == p.node; return 1;
+}
+static int net_numeral(Port p, int64_t *out) {
+  uint64_t a = 0; int r = 0;                         /* (crossing the fans the evaluator would: the same notes taken) */
+  for (int k = 0; k <= LIN_INT_BITS; k++) {
+    Port c = dhop(N, p);
+    if (!is(N, c, LAM, 0)) break;
+    Port nn = dhop(N, W(N, (Port){c.node, 2}));
+    if (!is(N, nn, LAM, 0)) break;
+    Port b = dhop(N, W(N, (Port){nn.node, 2}));
+    int bit;
+    if (is(N, b, LAM, 0)) {                          /* the terminal: its sign */
+      if (!net_bool(b, &bit)) break;
+      if (!bit && k < LIN_INT_BITS) a |= ~(uint64_t)0 << k;
+      *out = (int64_t)a; r = k > 0; break;
+    }
+    if (!is(N, b, APP, 1)) break;
+    Port ia = dhop(N, W(N, (Port){b.node, 0}));
+    if (!is(N, ia, APP, 1)) break;
+    Port hd = dhop(N, W(N, (Port){ia.node, 0}));
+    if (hd.node != c.node || hd.port != 1) break;
+    if (!net_bool(dhop(N, W(N, (Port){ia.node, 2})), &bit)) break;
+    if (k < LIN_INT_BITS) a |= (uint64_t)bit << k;
+    p = W(N, (Port){b.node, 2});
+  }
+  return r;
+}
 static int64_t const_int(V *v, int *ok) {
   uint64_t a = 0; *ok = 0;
+  if (v && v->k == V_CLO && !failed) { int64_t x; if (net_numeral((Port){v->lam, 0}, &x)) { *ok = 1; return x; } }
   for (int k = 0; k <= LIN_INT_BITS && v && !failed; k++) {
     if (v->k != V_CLO) return 0;
     V *r = markers(v);
@@ -2026,7 +2068,9 @@ static void gl_x(Buf *b, Buf *pre, const Expr *e, int f) {
   case E_CONST: if (e->k == INT64_MIN) put(b, "(-9223372036854775807l - 1l)"); else put(b, "(%" PRId64 "l)", e->k); return;
   case E_PARAM: put(b, "p%" PRId64, e->k); return;
   case E_VAR: put(b, "w%d", gl_vn[e->bind->id]); return;
-  case E_LET: { int v = gl_nv++; put(pre, "int64_t w%d = ", v); gl_x(pre, pre, e->a, f); put(pre, ";\n"); gl_vn[e->id] = v; gl_x(b, pre, e->b, f); return; }
+  case E_LET: {                                                /* (the value first: what it needs to run first goes before the name) */
+    int v = gl_nv++; Buf x = nbuf(64); gl_x(&x, pre, e->a, f);
+    put(pre, "int64_t w%d = %s;\n", v, x.s); free(x.s); gl_vn[e->id] = v; gl_x(b, pre, e->b, f); return; }
   case E_DUP: case E_AFTER: gl_x(b, pre, e->a, f); return;
   case E_DROP: gl_x(b, pre, e->b, f); return;
   case E_BIN: {
@@ -2089,7 +2133,10 @@ static char *gl_kernel(int f, const Expr *G, const Expr *const *in, int na, unsi
     if (!call) {                                                /* the element, as a function of what it reads */
       put(&b, "int64_t gx("); for (int k = 0; k < na; k++) put(&b, "%sint64_t a%d", k ? ", " : "", k); put(&b, ") {\n");
       for (int k = 0; k < na; k++) {
-        if (in[k]->op == E_PARAM) put(&b, "int64_t p%" PRId64 " = a%d;\n", in[k]->k, k);
+        if (in[k]->op == E_PARAM) {                         /* (a parameter read at two inputs is one variable: declared once) */
+          int dup = 0; for (int j = 0; j < k && !dup; j++) dup = in[j]->op == E_PARAM && in[j]->k == in[k]->k;
+          if (!dup) put(&b, "int64_t p%" PRId64 " = a%d;\n", in[k]->k, k);
+        }
         else { int v = gl_nv++; gl_vn[in[k]->bind->id] = v; put(&b, "int64_t w%d = a%d;\n", v, k); }
       }
       Buf x = nbuf(256); gl_x(&x, &b, G, f); put(&b, "return %s;\n}\n", x.s); free(x.s);

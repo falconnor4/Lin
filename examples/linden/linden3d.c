@@ -94,20 +94,57 @@ static int nthreads(void) {
 }
 #ifdef R3D_THREADS
 typedef struct { ParFn fn; void *ctx; int n; int next; } ParJob;
-static void *par_worker(void *v) {
-  ParJob *j = v;
-  for (int i; (i = __sync_fetch_and_add(&j->next, 1)) < j->n; ) j->fn(j->ctx, i);
-  return NULL;
-}
+static void par_run(ParJob *j) { for (int i; (i = __sync_fetch_and_add(&j->next, 1)) < j->n; ) j->fn(j->ctx, i); }
+#ifdef __EMSCRIPTEN__
+/* (in a page the threads are workers of one pool, which the compiled units' tasks take from too: a thread kept here
+   would be one they never get, so each loop's threads are made and joined, as they are given back) */
+static void *par_worker(void *v) { par_run(v); return NULL; }
 static void par_for(int n, ParFn fn, void *ctx) {
   int t = nthreads(); if (t > n) t = n;
   ParJob j = { fn, ctx, n, 0 };
-  if (t <= 1) { par_worker(&j); return; }
+  if (t <= 1) { par_run(&j); return; }
   pthread_t th[64]; int made = 0;
   for (int k = 1; k < t; k++) if (pthread_create(&th[made], NULL, par_worker, &j) == 0) made++;
-  par_worker(&j);
+  par_run(&j);
   for (int k = 0; k < made; k++) pthread_join(th[k], NULL);
 }
+#else
+/* THE THREADS ARE KEPT.  A frame shares out ten loops or so, and making and joining the threads for each cost 75 us
+   a loop (measured, 3 threads) -- most of a millisecond a frame.  So they are made once and wait for the next loop. */
+static pthread_mutex_t par_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t par_go = PTHREAD_COND_INITIALIZER, par_done = PTHREAD_COND_INITIALIZER;
+static ParJob *par_job; static unsigned par_gen; static int par_busy, par_made;
+static void *par_worker(void *v) {
+  (void)v; unsigned seen = 0;
+  pthread_mutex_lock(&par_mu);
+  for (;;) {
+    while (par_gen == seen) pthread_cond_wait(&par_go, &par_mu);
+    seen = par_gen; ParJob *j = par_job;
+    pthread_mutex_unlock(&par_mu);
+    par_run(j);
+    pthread_mutex_lock(&par_mu);
+    if (--par_busy == 0) pthread_cond_signal(&par_done);
+  }
+  return NULL;
+}
+static void par_for(int n, ParFn fn, void *ctx) {
+  ParJob j = { fn, ctx, n, 0 };
+  int t = nthreads();
+  if (t > 1 && !par_made) {                       /* (the pool, the first time: as many as can be made) */
+    par_made = -1;
+    for (int k = 1; k < t; k++) { pthread_t th; if (pthread_create(&th, NULL, par_worker, NULL) == 0) { pthread_detach(th); par_made = par_made < 0 ? 1 : par_made + 1; } }
+  }
+  if (t <= 1 || n <= 1 || par_made <= 0) { par_run(&j); return; }
+  pthread_mutex_lock(&par_mu);
+  par_job = &j; par_busy = par_made; par_gen++;
+  pthread_cond_broadcast(&par_go);
+  pthread_mutex_unlock(&par_mu);
+  par_run(&j);
+  pthread_mutex_lock(&par_mu);
+  while (par_busy > 0) pthread_cond_wait(&par_done, &par_mu);
+  pthread_mutex_unlock(&par_mu);
+}
+#endif
 #else
 static void par_for(int n, ParFn fn, void *ctx) { for (int i = 0; i < n; i++) fn(ctx, i); }
 #endif
@@ -139,6 +176,7 @@ static inline void sh_basis(V3 n, float b[9]) {                  /* the polynomi
   b[0] = 1; b[1] = n.y; b[2] = n.z; b[3] = n.x; b[4] = n.x * n.y; b[5] = n.y * n.z; b[6] = 3 * n.z * n.z - 1; b[7] = n.x * n.z; b[8] = n.x * n.x - n.y * n.y;
 }
 
+static unsigned mesh_gen;
 static int call_mesh(int argc, const int64_t *a) {
   if (argc < 4) return 0;
   int id = (int)a[0], nv = (int)a[1], ni = (int)a[2];
@@ -149,6 +187,7 @@ static int call_mesh(int argc, const int64_t *a) {
   if (!grow((void **)&meshes, &nmeshes, id + 1, sizeof *meshes)) return 0;
   Mesh *m = &meshes[id];
   free(m->v); free(m->ix);
+  mesh_gen++;                                                /* (what the sun's cached map shows may have changed) */
   m->nv = nv; m->ni = ni; m->mat = (int)a[3];
   m->v = malloc(sizeof *m->v * (size_t)(nv * 8 + 1)); m->ix = malloc(sizeof *m->ix * (size_t)(ni + 1));
   if (!m->v || !m->ix) { m->nv = m->ni = 0; return 0; }
@@ -197,24 +236,30 @@ static int call_texture(int argc, const int64_t *a) {
   }
   return 1;
 }
+/* (a light field's number: its float's bits, or a fixed-point integer, the value times the scale) */
+static float lf_num(int64_t x, int64_t scale) { return scale ? (float)((double)x / (double)scale) : fbits(x); }
 static int call_lightfield(int argc, const int64_t *a) {
-  /* the bake's parameters first (24 floats: l3.params), then 28 floats a probe */
-  if (argc < 24) return 0;
-  float nxf = fbits(a[4]), nyf = fbits(a[5]), nzf = fbits(a[6]);
+  /* the scale (0: each number is a float's bits; else a fixed-point integer, the value times the scale -- l3.bake's
+     are, times 1024), the bake's parameters (24 numbers: l3.params), then 28 numbers a probe.  (The leading word
+     also makes the numbers the list's rest, which Lin hands over flat.) */
+  if (argc < 25 || a[0] < 0) return 0;
+  int64_t sc = a[0];
+  a++; argc--;
+  float nxf = lf_num(a[4], sc), nyf = lf_num(a[5], sc), nzf = lf_num(a[6], sc);
   if (!(nxf >= 1 && nyf >= 1 && nzf >= 1 && nxf * nyf * nzf <= 4000000)) return 0;
-  int nx = (int)nxf, ny = (int)nyf, nz = (int)nzf;
+  int nx = (int)(nxf + 0.5f), ny = (int)(nyf + 0.5f), nz = (int)(nzf + 0.5f);
   if (24 + (int64_t)nx * ny * nz * 28 > argc) return 0;
   int n = nx * ny * nz;
   float *c = malloc(sizeof *c * 27 * (size_t)n), *v = malloc(sizeof *v * (size_t)n);
   if (!c || !v) { free(c); free(v); return 0; }
   for (int i = 0; i < n; i++) {
     const int64_t *p = a + 24 + (int64_t)i * 28;
-    for (int ch = 0; ch < 3; ch++) for (int k = 0; k < 9; k++) c[i * 27 + ch * 9 + k] = fbits(p[ch * 9 + k]) * SH_A[k] * SH_Y[k] * SH_Y[k] / (float)M_PI;
-    v[i] = fbits(p[27]);
+    for (int ch = 0; ch < 3; ch++) for (int k = 0; k < 9; k++) c[i * 27 + ch * 9 + k] = lf_num(p[ch * 9 + k], sc) * SH_A[k] * SH_Y[k] * SH_Y[k] / (float)M_PI;
+    v[i] = lf_num(p[27], sc);
   }
   free(lf.c); free(lf.valid);
   lf.c = c; lf.valid = v; lf.nx = nx; lf.ny = ny; lf.nz = nz;
-  lf.o = v3(fbits(a[0]), fbits(a[1]), fbits(a[2])); lf.sp = fbits(a[3]); if (lf.sp <= 0) lf.sp = 1;
+  lf.o = v3(lf_num(a[0], sc), lf_num(a[1], sc), lf_num(a[2], sc)); lf.sp = lf_num(a[3], sc); if (lf.sp <= 0) lf.sp = 1;
   lf.on = 1;
   return 1;
 }
@@ -273,6 +318,17 @@ typedef struct { float x[3], y[3], iz[3]; float n[3][3], uv[3][2]; int mat; int 
 typedef struct { float z, nx, ny, nz, u, v; int mat; float pad; } GPix;   /* mat < 0: nothing here (the sky) */
 static STri *stris; static int nstris, cstris;
 static STri *htris; static int nhtris, chtris;                      /* (the shadow map's: x, y in its texels, iz = depth) */
+/* THE SUN'S MAP, KEPT.  Most of what the sun sees stands still -- the ground, the walls -- and drawing it into the map
+   was a fifth of a frame (the ground alone covers every texel).  So the map of the draws that did not move since the
+   last frame is kept (smap_st), and a frame copies back only what last frame's moving draws covered and draws the
+   moving ones on top.  It is drawn again when what it shows changes: the sun's box moves (it is snapped to a coarse
+   grid, so that is seldom), a mesh is uploaded, or the draws that stand still are not the ones it holds. */
+static STri *ctris; static int nctris, cctris;                      /* (the kept map's triangles, when it is drawn again) */
+static float *smap_st; static int st_ok, st_sm; static unsigned st_gen; static V3 st_c, st_l;
+static Draw *st_draws; static int nst_draws, cst_draws;             /* the draws smap_st holds */
+static Draw *prev_draws; static int nprev_draws, cprev_draws;       /* last frame's */
+static unsigned char *dstat; static int cdstat;                     /* this frame's: 1 = drawn into smap_st (not each frame) */
+static int dirty_x0, dirty_y0, dirty_x1 = -1, dirty_y1 = -1;        /* what last frame's moving draws covered in smap */
 static GPix *gbuf; static float *hdr; static size_t gcap;
 static float *smap; static int SM = 2048;                           /* the shadow map: depth toward the sun, the nearest kept */
 static struct { V3 c, r, u, f; float focal, cx, cy; int w, h; } cam;   /* the camera of this render */
@@ -327,8 +383,8 @@ static void clip_near(CV v[3], int mat) {
 }
 
 /* every mesh drawn, into the world and onto the screen (and the sun's map) */
-static void setup_tris(void) {
-  nstris = 0; nhtris = 0;
+static void setup_tris(int rebuild) {
+  nstris = 0; nhtris = 0; nctris = 0;
   float tf = tanf(view.fov * (float)M_PI / 360.0f);
   float half_w = tf * (float)cam.w / (float)cam.h;
   for (int d = 0; d < ndraws; d++) {
@@ -353,6 +409,9 @@ static void setup_tris(void) {
     float sx = vdot(vsub(wc, sh.c), sh.r), sy = vdot(vsub(wc, sh.c), sh.u);
     int in_view = vz + wr >= NEAR && fabsf(vx) - wr <= vz * half_w * 1.05f + wr && fabsf(vy) - wr <= vz * tf * 1.05f + wr;
     int in_sun = fabsf(sx) - wr <= sh.half && fabsf(sy) - wr <= sh.half;
+    int kept = dstat[d];                                 /* (its shadow is in the kept map: drawn only when that is) */
+    if (kept && !rebuild) in_sun = 0;
+    STri **ha = kept ? &ctris : &htris; int *hn = kept ? &nctris : &nhtris, *hc = kept ? &cctris : &chtris;
     if (!in_view && !in_sun) continue;
     for (int t = 0; t + 2 < m->ni; t += 3) {
       V3 wp[3], wn[3]; float uv[3][2];
@@ -365,14 +424,14 @@ static void setup_tris(void) {
       }
       V3 fn = vcross(vsub(wp[1], wp[0]), vsub(wp[2], wp[0]));
       if (det < 0) fn = vmul(fn, -1);                    /* (a mirroring map turns the winding over) */
-      if (in_sun && push_tri(&htris, &nhtris, &chtris)) {  /* the sun sees both sides: a thin wall still casts */
-        STri *s = &htris[nhtris - 1]; float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+      if (in_sun && push_tri(ha, hn, hc)) {                /* the sun sees both sides: a thin wall still casts */
+        STri *s = &(*ha)[*hn - 1]; float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
         for (int k = 0; k < 3; k++) {
           V3 q = vsub(wp[k], sh.c);
           s->x[k] = (vdot(q, sh.r) + sh.half) / sh.texel; s->y[k] = (sh.half - vdot(q, sh.u)) / sh.texel; s->iz[k] = vdot(q, sh.l);
           minx = fminf_(minx, s->x[k]); maxx = fmaxf_(maxx, s->x[k]); miny = fminf_(miny, s->y[k]); maxy = fmaxf_(maxy, s->y[k]);
         }
-        if (maxx < 0 || maxy < 0 || minx >= SM || miny >= SM) nhtris--;
+        if (maxx < 0 || maxy < 0 || minx >= SM || miny >= SM) (*hn)--;
         else { s->x0 = minx < 0 ? 0 : (int)minx; s->y0 = miny < 0 ? 0 : (int)miny; s->x1 = maxx >= SM ? SM - 1 : (int)maxx; s->y1 = maxy >= SM ? SM - 1 : (int)maxy; }
       }
       if (!in_view || vdot(fn, vsub(cam.c, wp[0])) <= 0) continue;   /* (its back: not drawn) */
@@ -434,12 +493,14 @@ static void raster_band(void *ctx, int band) {
   }
 }
 /* the sun's map, the same way: depth along the sun's direction, the largest (nearest the sun) kept */
+typedef struct { float *map; const STri *tris; int n, clear; float *copy; int band0; } ShJob;   /* copy: the band, once drawn, also there */
 static void shadow_band(void *ctx, int band) {
-  (void)ctx;
+  const ShJob *J = ctx; float *smap = J->map;
+  band += J->band0;
   int y0b = band * BAND, y1b = y0b + BAND - 1; if (y1b >= SM) y1b = SM - 1;
-  for (int y = y0b; y <= y1b; y++) for (int x = 0; x < SM; x++) smap[(size_t)y * SM + x] = -1e30f;
-  for (int ti = 0; ti < nhtris; ti++) {
-    const STri *t = &htris[ti];
+  if (J->clear) for (int y = y0b; y <= y1b; y++) for (int x = 0; x < SM; x++) smap[(size_t)y * SM + x] = -1e30f;
+  for (int ti = 0; ti < J->n; ti++) {
+    const STri *t = &J->tris[ti];
     if (t->y1 < y0b || t->y0 > y1b) continue;
     int ya = t->y0 > y0b ? t->y0 : y0b, yb = t->y1 < y1b ? t->y1 : y1b;
     float area = (t->x[1] - t->x[0]) * (t->y[2] - t->y[0]) - (t->y[1] - t->y[0]) * (t->x[2] - t->x[0]);
@@ -470,17 +531,35 @@ static void shadow_band(void *ctx, int band) {
       }
     }
   }
+  if (J->copy) memcpy(J->copy + (size_t)y0b * SM, smap + (size_t)y0b * SM, sizeof *smap * (size_t)(y1b - y0b + 1) * SM);
 }
 
 /* ---------------- shading ---------------- */
+static int same_draw(const Draw *a, const Draw *b) { return a->mesh == b->mesh && !memcmp(a->m, b->m, sizeof a->m); }
+/* which draws stand still (as they were last frame -- in order, some may have come or gone), and whether the kept map
+   holds exactly those, from where the sun's box is now */
+static int classify_draws(void) {
+  if (cdstat < ndraws + 1) { unsigned char *d = realloc(dstat, (size_t)ndraws + 1); if (!d) return 1; dstat = d; cdstat = ndraws + 1; }
+  int j = 0, nstill = 0, same = st_ok && st_sm == SM && st_gen == mesh_gen && !memcmp(&st_c, &sh.c, sizeof st_c) && !memcmp(&st_l, &sh.l, sizeof st_l);
+  for (int d = 0; d < ndraws; d++) {
+    int k = j; while (k < nprev_draws && !same_draw(&draws[d], &prev_draws[k])) k++;
+    dstat[d] = k < nprev_draws;
+    if (dstat[d]) { j = k + 1; if (same && (nstill >= nst_draws || !same_draw(&draws[d], &st_draws[nstill]))) same = 0; nstill++; }
+  }
+  if (nstill != nst_draws) same = 0;
+  if (cprev_draws < ndraws) { Draw *p = realloc(prev_draws, sizeof *p * (size_t)ndraws); if (p) { prev_draws = p; cprev_draws = ndraws; } }
+  if (cprev_draws >= ndraws) { memcpy(prev_draws, draws, sizeof *draws * (size_t)ndraws); nprev_draws = ndraws; } else nprev_draws = 0;
+  return !same;
+}
 static V3 sky_color(V3 d) {
   float y = d.y;
   V3 c;
-  if (y >= 0) { float t = powf(fsat(y), 0.5f); c = vadd(vmul(view.horizon, 1 - t), vmul(view.zenith, t)); }
+  if (y >= 0) { float t = sqrtf(fsat(y)); c = vadd(vmul(view.horizon, 1 - t), vmul(view.zenith, t)); }
   else { float t = fsat(-y * 4); c = vadd(vmul(view.horizon, 1 - t), vmul(view.ground, t)); }
   float s = vdot(d, view.sun_dir);
   if (s > 0) {                                                      /* the sun's glow, and its disc */
-    float glow = powf(s, 64.0f) * 0.6f + powf(s, 8.0f) * 0.15f;
+    float s2 = s * s, s4 = s2 * s2, s8 = s4 * s4, s64 = s8 * s8; s64 *= s64; s64 *= s64;   /* (s^8, s^64: squarings, not powf) */
+    float glow = s64 * 0.6f + s8 * 0.15f;
     c = vadd(c, vmul(view.sun_col, glow));
     if (s > 0.9995f) c = vadd(c, vmul(view.sun_col, 8.0f));
   }
@@ -560,11 +639,37 @@ static V3 tex_sample(const Texture *t, float u, float v, float lod) {
   return r;
 }
 static const Material default_mat = { { 0.7f, 0.7f, 0.7f }, { 0, 0, 0 }, -1, 0.1f, 16, 1, 1 };
+/* the surface at a pixel: where it is, and its normal facing the eye */
+static void surf_at(const GPix *g, V3 dir, V3 *p, V3 *n) {
+  *p = vadd(cam.c, vmul(dir, g->z));
+  *n = vnorm(v3(g->nx, g->ny, g->nz));
+  if (vdot(*n, dir) > 0) *n = vmul(*n, -1);                         /* (seen from behind: lit as its front) */
+}
+/* two pixels of one smooth surface: the same material, nearly the same depth and normal */
+static int same_surf(const GPix *a, const GPix *b) {
+  if (a->mat != b->mat || fabsf(a->z - b->z) > 0.03f * a->z) return 0;
+  float d = a->nx * b->nx + a->ny * b->ny + a->nz * b->nz;
+  return d > 0 && d * d > 0.81f * (a->nx * a->nx + a->ny * a->ny + a->nz * a->nz) * (b->nx * b->nx + b->ny * b->ny + b->nz * b->nz);
+}
 static void shade_row(void *ctx, int y) {
   (void)ctx;
   float *out = hdr + (size_t)y * cam.w * 3;
   const GPix *row = gbuf + (size_t)y * cam.w;
   float vy = (cam.cy - ((float)y + 0.5f)) / cam.focal;
+  /* THE LIGHT FIELD AT HALF THE COLUMNS.  Its light is soft -- eight probes two units apart, blended -- and the
+     lookup was half of shading a pixel.  So it is looked up at the even pixels first (kept in the row's output until
+     each is shaded), and an odd pixel between two of the same surface takes their mean; at an edge it looks up its
+     own. */
+  if (lf.on)
+    for (int x = 0; x < cam.w; x += 2) {
+      const GPix *g = &row[x];
+      if (g->mat < 0) continue;
+      float vx = (((float)x + 0.5f) - cam.cx) / cam.focal;
+      V3 p, n; surf_at(g, vadd(cam.f, vadd(vmul(cam.r, vx), vmul(cam.u, vy))), &p, &n);
+      V3 e = lf_irradiance(p, n);
+      out[x * 3] = e.x; out[x * 3 + 1] = e.y; out[x * 3 + 2] = e.z;
+    }
+  V3 prev = v3(0, 0, 0);                                            /* (the last even pixel's, which its output no longer holds) */
   for (int x = 0; x < cam.w; x++) {
     float vx = (((float)x + 0.5f) - cam.cx) / cam.focal;
     V3 dir = vadd(cam.f, vadd(vmul(cam.r, vx), vmul(cam.u, vy)));   /* (z = 1 along it) */
@@ -573,10 +678,8 @@ static void shade_row(void *ctx, int y) {
     if (g->mat < 0) c = sky_color(vnorm(dir));
     else {
       const Material *m = g->mat < nmats && mats[g->mat].set ? &mats[g->mat] : &default_mat;
-      V3 p = vadd(cam.c, vmul(dir, g->z));
-      V3 n = vnorm(v3(g->nx, g->ny, g->nz));
+      V3 p, n; surf_at(g, dir, &p, &n);
       V3 vd = vnorm(dir);
-      if (vdot(n, vd) > 0) n = vmul(n, -1);                         /* (seen from behind: lit as its front) */
       V3 alb = m->albedo;
       if (m->tex >= 0 && m->tex < ntexs && texs[m->tex].nlev) {
         const Texture *t = &texs[m->tex];
@@ -590,7 +693,12 @@ static void shade_row(void *ctx, int y) {
         float lod = span > 1 ? log2f(span) : 0;
         alb = vmulv(alb, tex_sample(t, g->u * m->uvs, g->v * m->uvs, lod));
       }
-      V3 diffuse = lf.on ? lf_irradiance(p, n) : hemi_irradiance(n);
+      V3 diffuse;
+      if (!lf.on) diffuse = hemi_irradiance(n);
+      else if (!(x & 1)) diffuse = prev = v3(out[x * 3], out[x * 3 + 1], out[x * 3 + 2]);
+      else if (x + 1 < cam.w && same_surf(g, g - 1) && same_surf(g, g + 1))
+        diffuse = vmul(vadd(prev, v3(out[x * 3 + 3], out[x * 3 + 4], out[x * 3 + 5])), 0.5f);
+      else diffuse = lf_irradiance(p, n);
       V3 spec = v3(0, 0, 0);
       float ndl = vdot(n, view.sun_dir);
       if (ndl > 0) {
@@ -621,7 +729,7 @@ static void shade_row(void *ctx, int y) {
       if (view.fog > 0) {                                           /* fog, lit toward the sun */
         float dist = g->z * sqrtf(vdot(dir, dir));
         float f = expf(-view.fog * dist);
-        float sunward = powf(fmaxf_(vdot(vd, view.sun_dir), 0), 8.0f);
+        float sw = fmaxf_(vdot(vd, view.sun_dir), 0); sw *= sw; sw *= sw; float sunward = sw * sw;
         V3 fc = vadd(view.fog_col, vmul(view.sun_col, sunward * 0.25f));
         c = vadd(vmul(c, f), vmul(fc, 1 - f));
       }
@@ -741,18 +849,52 @@ static void render(uint32_t *fb, int W, int H, int x, int y, int w, int h) {
   /* the sun's box: around a point ahead of the camera, its centre snapped to the map's texels (no shimmer as it moves) */
   {
     const char *e = getenv("LINDEN_SHADOW"); if (e && atoi(e) >= 256 && atoi(e) <= 8192) SM = atoi(e);
-    if (!smap) smap = malloc(sizeof *smap * (size_t)SM * SM);
+    if (SM != st_sm) { free(smap); free(smap_st); smap = smap_st = NULL; st_ok = 0; }
+    if (!smap) { smap = malloc(sizeof *smap * (size_t)SM * SM); smap_st = malloc(sizeof *smap_st * (size_t)SM * SM); st_sm = SM; }
+    if (!smap_st) { free(smap); smap = NULL; }
     sh.l = view.sun_dir;
     V3 up = fabsf(sh.l.y) > 0.99f ? v3(1, 0, 0) : v3(0, 1, 0);
     sh.r = vnorm(vcross(up, sh.l)); sh.u = vcross(sh.l, sh.r);
     sh.half = 28.0f; sh.texel = 2 * sh.half / (float)SM;
     V3 focus = vadd(cam.c, vmul(cam.f, sh.half * 0.6f));
-    float a = floorf(vdot(focus, sh.r) / sh.texel) * sh.texel, b = floorf(vdot(focus, sh.u) / sh.texel) * sh.texel, d = vdot(focus, sh.l);
+    /* (snapped to a grid of 1/16 of the box, not a texel: the kept map stays good while the camera walks about) */
+    float step = sh.texel * (float)(SM / 16);
+    float a = floorf(vdot(focus, sh.r) / step) * step, b = floorf(vdot(focus, sh.u) / step) * step, d = floorf(vdot(focus, sh.l) / step) * step;
     sh.c = vadd(vadd(vmul(sh.r, a), vmul(sh.u, b)), vmul(sh.l, d));
   }
-  setup_tris();
+  const char *nk = getenv("LINDEN_SHADOW_NOKEEP");          /* (the map drawn afresh every frame: a check of the kept one) */
+  int nokeep = nk && nk[0] && nk[0] != '0';
+  int rebuild = classify_draws() || nokeep;
+  if (!dstat) return;
+  if (nokeep) memset(dstat, 0, (size_t)ndraws);
+  setup_tris(rebuild);
   double t1 = now_ms();
-  if (smap) par_for((SM + BAND - 1) / BAND, shadow_band, NULL);
+  if (smap) {
+    int nb = (SM + BAND - 1) / BAND;
+    if (rebuild) {                                  /* the kept map, drawn again, and copied whole */
+      ShJob J = { smap_st, ctris, nctris, 1, smap, 0 };
+      par_for(nb, shadow_band, &J);
+      st_ok = 1; st_gen = mesh_gen; st_c = sh.c; st_l = sh.l; nst_draws = 0;
+      for (int d = 0; d < ndraws; d++) if (dstat[d]) {
+        if (nst_draws == cst_draws) { int c = cst_draws ? cst_draws * 2 : 64; Draw *p = realloc(st_draws, sizeof *p * (size_t)c); if (!p) { st_ok = 0; break; } st_draws = p; cst_draws = c; }
+        st_draws[nst_draws++] = draws[d];
+      }
+    } else                                          /* what last frame's moving draws covered, put back */
+      for (int y = dirty_y0; y <= dirty_y1; y++)
+        memcpy(smap + (size_t)y * SM + dirty_x0, smap_st + (size_t)y * SM + dirty_x0, sizeof *smap * (size_t)(dirty_x1 - dirty_x0 + 1));
+    dirty_x0 = dirty_y0 = SM; dirty_x1 = dirty_y1 = -1;
+    for (int i = 0; i < nhtris; i++) {
+      const STri *t = &htris[i];
+      if (t->x0 < dirty_x0) dirty_x0 = t->x0;
+      if (t->y0 < dirty_y0) dirty_y0 = t->y0;
+      if (t->x1 > dirty_x1) dirty_x1 = t->x1;
+      if (t->y1 > dirty_y1) dirty_y1 = t->y1;
+    }
+    if (nhtris) {                                   /* the moving draws, on top: only the bands they touch */
+      ShJob J = { smap, htris, nhtris, 0, NULL, dirty_y0 / BAND };
+      par_for(dirty_y1 / BAND - J.band0 + 1, shadow_band, &J);
+    }
+  }
   double t2 = now_ms();
   par_for(h, clear_row, NULL);
   par_for((h + BAND - 1) / BAND, raster_band, NULL);
@@ -775,7 +917,7 @@ static void render(uint32_t *fb, int W, int H, int x, int y, int w, int h) {
   par_for(h, tone_row, NULL);
   double t5 = now_ms();
   t_stage[0] = t1 - t0; t_stage[1] = t2 - t1; t_stage[2] = t3 - t2; t_stage[3] = t4 - t3; t_stage[4] = t5 - t4;
-  t_stage[5] = (double)nstris; t_stage[6] = (double)nhtris;
+  t_stage[5] = (double)nstris; t_stage[6] = (double)(nhtris + nctris);
 }
 
 void r3d_stats(char *buf, int n) {
