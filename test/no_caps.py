@@ -37,6 +37,7 @@ SHIFT = re.compile(r"(?<![<\w])(\d+)[LU]*\s*<<\s*(\d{2,})\b")
 DECLARED = {
     ("std/drivers/fn.c", "name[64]"): "an FFI name read to match against the float rows: a longer name is no row (the read declines)",
     ("std/drivers/fn.c", "lit[64]"): "a float literal's text: a longer one makes the compiler decline, and the net computes it",
+    ("std/drivers/fn.c", "> 4096"): "a parallel element loop's claim size, at most: a claim is about a sixteenth of a thread's share, and 4096 elements keep the last claims short enough to balance uneven elements (a claim's cost, not a size the data must fit)",
     ("std/drivers/fn.c", ">= 4096"): "a parallel reduction's threshold: below a few thousand iterations a thread costs more than it saves (measured: a 4096-step loop is ~10 us)",
     ("std/drivers/fn.c", "params[sizeof(unsigned) * 8]"): "a compiled function's parameters: one bit each of the strictness set",
     ("std/drivers/fn.c", ">= 9223372036854775808"): "2^63 in the GPU kernels' copy of i64.h's floor (THE GPU): the same definition, in GLSL",
@@ -110,7 +111,7 @@ DECLARED = {
 PATTERNS = [
     (r"\.c$", r"^(fn|sfx)\[\d+\]$", "symbol name buffer: a longer FFI name is truncated before dlsym"),
     (r"\.c$", r"^sym\[\d+\]$", "symbol name buffer, as above"),
-    (r"\.c$", r"^(path|tmp|dir|full|so|c|self_path)\[\d+\]$", "path buffer: a longer path is mishandled (known limit)"),
+    (r"\.(c|h)$", r"^(path|tmp|dir|full|so|c|self_path|out|fast|pp|p)\[\d+\]$", "path buffer: a longer path is mishandled (known limit)"),
     (r"\.c$", r"^skip\[\d+\]$", "artifact-format skip buffer while scanning back from a wire (known limit)"),
     (r"\.(c|h)$", r"^\w*\[PATH_MAX\]$", "path buffer at the OS's own limit, not one of ours"),
     (r"\.(c|h)$", r"^<< 1[046]$", "initial net capacity: grows on demand, so not a ceiling"),
