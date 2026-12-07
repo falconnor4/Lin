@@ -66,9 +66,9 @@ definitions, at reduced sizes, and generate their own input so each is a single 
 | bintree | 32 ms | 16 ms | 5 ms | 5 ms | 119 ms | 6.40× | 3.20× | A depth-20 tree with equal subtrees, built and counted |
 | binarytrees_distinct | 198 ms | 143 ms | 89 ms | 102 ms | 277 ms | 1.94× | 1.61× | *binary-trees* with every node built: each leaf holds its own index |
 | bintree_distinct | 60 ms | 36 ms | 44 ms | 52 ms | 148 ms | 1.15× | 0.82× | The depth-20 tree with every node built |
-| fib | 135 ms | 66 ms | 45 ms | 134 ms | 218 ms | 1.01× | 1.47× | Tree recursion: `fib 40` |
+| fib | 136 ms | 55 ms | 24 ms | 132 ms | 196 ms | 1.03× | 2.29× | Tree recursion: `fib 40` |
 | loop | 77 ms | 31 ms | 21 ms | 77 ms | 94 ms | 1.00× | 1.48× | A tail-recursive sum over 100 million iterations |
-| tak | 61 ms | 32 ms | 23 ms | 64 ms | 123 ms | 0.95× | 1.39× | Calls whose arguments are calls |
+| tak | 58 ms | 31 ms | 18 ms | 63 ms | 93 ms | 0.92× | 1.72× | Calls whose arguments are calls |
 | omap | 124 ms | | 104 ms | 141 ms | 1096 ms | 0.88× | 1.19× | `std/omap.lin`, a red-black tree: 200,000 inserts and lookups |
 | mandel | 100 ms | 28 ms | 26 ms | 90 ms | 121 ms | 1.11× | 1.08× | Floats; three nested loops over a 1000 × 800 grid |
 | bst | 30 ms | | 30 ms | 31 ms | 146 ms | 0.97× | 1.00× | A search tree: 200,000 inserts, then a weighted walk |
@@ -80,7 +80,7 @@ definitions, at reduced sizes, and generate their own input so each is a single 
 | array | 9 ms | | 12 ms | 14 ms | 223 ms | 0.64× | 0.75× | `std/array.lin`: 1M strided writes, then 1M reads |
 | nbody | 18 ms | | 25 ms | 27 ms | 235 ms | 0.67× | 0.72× | Benchmarks Game *n-body*: five bodies, 200,000 steps |
 | knucleotide | 37 ms | | 63 ms | 89 ms | 2734 ms | 0.42× | 0.59× | Benchmarks Game *k-nucleotide*, with `std/hmap.lin` |
-| nqueens | 158 ms | 45 ms | 114 ms | 158 ms | 203 ms | 1.00× | 0.39× | Bitmask backtracking for n = 14; an unbalanced search tree |
+| nqueens | 157 ms | 44 ms | 43 ms | 156 ms | 122 ms | 1.01× | 1.02× | Bitmask backtracking for n = 14; an unbalanced search tree |
 | fannkuch | 15 ms | | 33 ms | 60 ms | 191 ms | 0.25× | 0.45× | Benchmarks Game *fannkuch-redux*, n = 9 |
 | spectralnorm | 24 ms | 9 ms | 39 ms | 57 ms | 339 ms | 0.42× | 0.23× | Benchmarks Game *spectral-norm*, n = 1000 |
 | words | 3 ms | | 25 ms | 16 ms | 209 ms | 0.19× | 0.12× | Text: a 1M-character string built and its words counted |
@@ -136,6 +136,33 @@ the background for every later run (see [tiered compilation](../docs/drivers.md#
 - **`pidigits` (about 1.1×).** Big numbers are vectors of limbs, written in place
   where nothing else holds them; what remains is a copy wherever a number is still
   shared when it is rewritten.
+
+### What the gap is made of
+
+Two measurements say where the remaining work is.
+
+**The list itself, not the code over it.** `spectralnorm` written in C over the
+same linked lists Lin uses takes 64 ms on one core; Lin takes 61 ms. The compiled
+code is as good as C's over the same data. The 2.5x to the C row comes from the
+data's layout: a flat array the C compiler can vectorise, against cells it must
+follow one at a time. The same holds for `nbody`, `fannkuch` and `words`. Closing
+it means the function compiler choosing a flat layout for a list it can prove is
+only walked in order. That is driver work, and the core's semantics don't change.
+
+**A game's state, read in every frame.** A compiled game loop reads its whole
+state in from the net and writes it back each frame. For the Linden garden that
+is most of its 0.33 ms a frame, and a state that keeps many values (a history of
+worlds, say) pays about 0.7 ms a frame for each world it holds. Keeping the state
+in compiled memory between frames would remove both costs.
+
+**Compile latency is the C compiler's code generation.** On a cold run the
+function compiler's units go through `cc`. A precompiled header for the shared
+prelude saved about 4%, clang was no faster than gcc, and `-pipe` and other
+flags were within noise. What helped was compiling fewer units: a unit that
+differs from an earlier one only in its literal numbers now takes them as a table
+(`docs/drivers.md`), which cut tictactoe's cold compiles from 18 to 12 (4.3 s to
+3.7 s). `lin --explain` prints how many units a run compiled and how long that
+took.
 
 ## Programs not in the suite
 

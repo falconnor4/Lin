@@ -53,19 +53,19 @@ programs.  See [`bench/`](bench/README.md) for the method and the full table.
 |-----------|---|-----------|-----|--------|-----------|
 | Map, filter and fold over a 1M-element list | 68 ms | | 3 ms | 17.0× | 22.7× |
 | Benchmarks Game binary-trees, depth 16 (equal subtrees shared) | 167 ms | 122 ms | 18 ms | 5.6× | 6.8× |
+| `fib 40`, tree recursion | 136 ms | 55 ms | 24 ms | 1.0× | 2.3× |
+| Takeuchi | 58 ms | 31 ms | 18 ms | 0.92× | 1.7× |
 | binary-trees with every node built | 198 ms | 143 ms | 89 ms | 1.9× | 1.6× |
-| `fib 40`, tree recursion | 135 ms | 66 ms | 45 ms | 1.0× | 1.5× |
 | Tail-recursive sum, 100M iterations | 77 ms | 31 ms | 21 ms | 1.0× | 1.5× |
-| Takeuchi | 61 ms | 32 ms | 23 ms | 0.95× | 1.4× |
 | Red-black map, 200,000 inserts and lookups | 124 ms | | 104 ms | 0.88× | 1.2× |
 | Mandelbrot, 1000 × 800, in floats | 100 ms | 28 ms | 26 ms | 1.1× | 1.1× |
 | Search tree, 200,000 inserts | 30 ms | | 30 ms | 0.97× | level |
+| n-queens, n = 14 | 157 ms | 44 ms | 43 ms | 1.0× | 1.0× |
 | Benchmarks Game pidigits, 2,000 digits | 460 ms | | 523 ms | 0.88× | 0.88× |
 | Collatz, longest chain below one million | 171 ms | 44 ms | 51 ms | 0.90× | 0.86× |
 | Benchmarks Game regex-redux, against POSIX `regex.h` | 67 ms | | 79 ms | 0.58× | 0.85× |
 | Benchmarks Game n-body | 18 ms | | 25 ms | 0.67× | 0.72× |
 | Benchmarks Game k-nucleotide | 37 ms | | 63 ms | 0.42× | 0.59× |
-| n-queens, n = 14 | 158 ms | 45 ms | 114 ms | 1.0× | 0.39× |
 | Benchmarks Game fannkuch-redux, n = 9 | 15 ms | | 33 ms | 0.25× | 0.45× |
 | Benchmarks Game spectral-norm, n = 1000 | 24 ms | 9 ms | 39 ms | 0.42× | 0.23× |
 | Words in a 1M-character string | 3 ms | | 25 ms | 0.19× | 0.12× |
@@ -120,6 +120,9 @@ threads: `leaves.lin` ~0.2 ms a frame, `three.lin` (a 3D scene, its renderer Lin
 (a first-person shooter, its ray caster Lin) ~6 ms.  Games have sprites (pixel art and PNGs), sound,
 and keyboard, gamepad and touch input; [docs/linden-tutorial.md](docs/linden-tutorial.md) writes a
 first game, `garden.lin`, a step at a time.
+A game's input can be recorded and replayed frame for frame (`LINDEN_RECORD`, `LINDEN_REPLAY`), and
+`std/linden/dev.sh game.lin` reloads a game when its file is saved, replaying the session so the new
+code continues from the same world.
 
 ```bash
 make all && ./lin examples/linden/wisps.lin
