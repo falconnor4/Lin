@@ -836,7 +836,7 @@ void eval_form(Term *t) {
   if (t->type == TDEF || t->type == TDEFX || t->type == TNS || t->type == TOPEN) return;
   int track = lin_form_key && !form_nest && !quiet_forms;
   if (track) { form_count++; lin_form_idx = -1; }
-  if (!type_check(t, &sch, err, sizeof err)) { char tmp[300]; printf("error: %s (at %s)\n", err, lin_where(tmp, sizeof tmp, lin_form_line)); if (track) form_bad = 1; return; }
+  if (!type_check(t, &sch, err, sizeof err)) { char tmp[300]; printf("error: %s (at %s)\n", err, lin_type_where(tmp, sizeof tmp, lin_form_line)); if (track) form_bad = 1; return; }
   Term *ex = expand_defs(t); Net *np = malloc(sizeof *np); net_init(np, 1 << 10);   /* (on the heap: a suspended program keeps it, at this address) */
   if (!compile(ex, np, err, sizeof err)) { printf("error: %s\n", err); net_free(np); free(np); term_free(ex); if (track) form_bad = 1; return; }
   if (track) {
@@ -1380,7 +1380,8 @@ static void annot_flush(int from, int final) {
     int ok = type_check_annot(bare, d->rec, d->raw ? d->raw : d->term, annq[i].annot, err, sizeof err);
     if (!ok && !final && !strncmp(err, "unbound variable", 16)) { annq[keep++] = annq[i]; continue; }
     if (!ok) {
-      if (annq[i].file) printf("error: '%s' does not have the type it states: %s (at %s:%d)\n", d->name, err, annq[i].file, annq[i].line);
+      char wb[400];
+      if (annq[i].file) printf("error: '%s' does not have the type it states: %s (at %s)\n", d->name, err, lin_type_where(wb, sizeof wb, annq[i].line));
       else printf("error: '%s' does not have the type it states: %s (at line %d)\n", d->name, err, annq[i].line);
     }
   }

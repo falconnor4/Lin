@@ -1,0 +1,67 @@
+; Pattern guards and named fields (src/parse.c): both are written in terms of match and the constructors, so
+; nothing new reaches the type checker or the net.
+
+; GUARDS: (pattern when guard body).  A guard that refuses goes on to the branches below.
+(define sign (\n (match n (k when (lt k 0) -1) (0 0) (_ 1))))
+(sign -5)
+; expect => -1
+(sign 0)
+; expect => 0
+(sign 9)
+; expect => 1
+(define firstneg (\l (match l ((cons h t) when (lt h 0) h) ((cons h t) (firstneg t)) (nil 0))))
+(firstneg (cons 3 (cons 4 (cons -2 (cons -9 nil)))))
+; expect => -2
+; a name the guard's row binds does not capture the same name in the branches below
+(define x 100)
+(define shadow (\l (match l ((cons x t) when (eq x 1) 10) (_ x))))
+(shadow (cons 1 nil))
+; expect => 10
+(shadow (cons 2 nil))
+; expect => 100
+; a guard sees every variable of its pattern, nested ones included
+(define pairsum (\l (match l ((cons a (cons b rest)) when (eq (add a b) 10) 1) (_ 0))))
+(pairsum (cons 3 (cons 7 nil)))
+; expect => 1
+(pairsum (cons 3 (cons 8 nil)))
+; expect => 0
+; a match whose last branch is guarded is not exhaustive
+(match 3 (k when (lt k 0) 1))
+; expect error: parse error: match: no branch for the values the guard of k refuses (at test/guards_fields.lin:29:30)
+; `when` alone after a pattern is a body named when
+(define when 5)
+(match 3 (0 1) (k when))
+; expect => 5
+
+; NAMED FIELDS
+(datatype Point (pt (x num) (y num)))
+(define p (new pt (y 2) (x 1)))
+(get p x)
+; expect => 1
+(get p y)
+; expect => 2
+(get (with p (x 10)) x)
+; expect => 10
+(get (with p (x 10)) y)
+; expect => 2
+(with p (y 7) (x 8))
+; expect => (pt 8 7)
+; a field every constructor has
+(datatype Shape (circle (r num) (tag num)) (rect (w num) (h num) (tag num)))
+(get (circle 3 7) tag)
+; expect => 7
+(get (with (rect 1 2 9) (tag 4)) tag)
+; expect => 4
+(get (rect 1 2 9) h)
+; expect error: parse error: get: 'circle' has no field 'h' (every constructor of 'Shape' must have it) (at test/guards_fields.lin:55:21)
+(new pt (x 1))
+; expect error: parse error: new: 'pt' needs its field 'y' (at test/guards_fields.lin:57:15)
+(new pt (x 1) (y 2) (z 3))
+; expect error: parse error: new: 'pt' has no field 'z' (at test/guards_fields.lin:59:23)
+; the forms are only these when their shape says so: a function named get is applied as before
+(define get (\a (\b (add a b))))
+(get 2 3)
+; expect => 5
+; a match whose scrutinee is a match
+(match (match (pt 1 2) ((pt a b) (pt b a))) ((pt a b) a))
+; expect => 2

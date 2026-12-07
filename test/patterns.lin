@@ -41,21 +41,21 @@
 
 ; ---- errors
 (match (circle 1) ((circle r) r) (dot 0))
-; expect error: parse error: match: no branch for 'rect' (at test/patterns.lin:43)
+; expect error: parse error: match: no branch for 'rect' (at test/patterns.lin:43:42)
 (match (leaf 1) ((leaf v) v) ((node (leaf a) r) a))
-; expect error: parse error: match: no branch for 'node' in a field of 'node' (at test/patterns.lin:45)
+; expect error: parse error: match: no branch for 'node' in a field of 'node' (at test/patterns.lin:45:52)
 (match 3 (0 1) (1 2))
-; expect error: parse error: match: no branch for numbers other than 0, 1 (at test/patterns.lin:47)
+; expect error: parse error: match: no branch for numbers other than 0, 1 (at test/patterns.lin:47:22)
 (match dot (circl 1) (dot 2) (_ 3))
-; expect error: parse error: match: the branch dot is never chosen: 'circl' is not a constructor, so it is a variable and takes every value (at test/patterns.lin:49)
+; expect error: parse error: match: the branch dot is never chosen: 'circl' is not a constructor, so it is a variable and takes every value (at test/patterns.lin:49:36)
 (match dot (_ 1) (dot 2))
-; expect error: parse error: match: the branch dot is never chosen (an earlier branch takes every value it would) (at test/patterns.lin:51)
+; expect error: parse error: match: the branch dot is never chosen (an earlier branch takes every value it would) (at test/patterns.lin:51:26)
 (match dot ((rect w) w) (_ 0))
-; expect error: parse error: match: 'rect' has 2 fields, the pattern gives 1 (at test/patterns.lin:53)
+; expect error: parse error: match: 'rect' has 2 fields, the pattern gives 1 (at test/patterns.lin:53:31)
 (match dot ((leaf v) v) (_ 0))
 ; expect error: type mismatch: Shape vs T in (match .. (leaf ..)) (at test/patterns.lin:55)
 (match (rect 1 2) ((rect a a) a) (_ 0))
-; expect error: parse error: match: 'a' is bound twice in one pattern (at test/patterns.lin:57)
+; expect error: parse error: match: 'a' is bound twice in one pattern (at test/patterns.lin:57:33)
 
 ; ---- the core's list is a datatype: matched like any other, string literals included.  (This file declares its
 ; own `L` with constructors `nil` and `cons` above, and a program's own constructors keep their names -- so the

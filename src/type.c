@@ -104,7 +104,15 @@ static void tb_term(TBuf *t, const Term *e, int depth) {
   }
 }
 static const Term *tctx;   /* the expression being typed when a unification runs: what an error names */
+static const Term *terr;   /* the expression the last failure names (its position: lin_type_where) */
+const char *lin_type_where(char *buf, size_t n, int form_line) {
+  if (terr && terr->line && terr->file) snprintf(buf, n, "%s:%d:%d", terr->file, terr->line, terr->col);
+  else if (terr && terr->line) snprintf(buf, n, "line %d:%d", terr->line, terr->col);
+  else lin_where(buf, n, form_line);
+  return buf;
+}
 static void tmismatch(Type *x, Type *y) {
+  terr = tctx;
   TBuf t = {0}; tb_put(&t, "type mismatch: ");
   tb_type(&t, x, 0); tb_put(&t, " vs "); tb_type(&t, y, 0);
   if (tctx) { tb_put(&t, " in "); size_t at = t.n; tb_term(&t, tctx, 0); (void)at; }
@@ -136,8 +144,8 @@ static void unify(Type *x, Type *y) {
     }
     tmismatch(x, y);
   }
-  if (x->kind == TVR) { if (occurs(x, y)) tfail("infinite type"); x->kind = TLINK; x->a = y; return; }
-  if (y->kind == TVR) { if (occurs(y, x)) tfail("infinite type"); y->kind = TLINK; y->a = x; return; }
+  if (x->kind == TVR) { if (occurs(x, y)) { terr = tctx; tfail("infinite type"); } x->kind = TLINK; x->a = y; return; }
+  if (y->kind == TVR) { if (occurs(y, x)) { terr = tctx; tfail("infinite type"); } y->kind = TLINK; y->a = x; return; }
   tmismatch(x, y);
 }
 
@@ -241,9 +249,19 @@ static Type *infer(Term *t);
    nominal result type -- each branch is "the constructor's fields -> the result", and all branches share
    the result.  A branch whose pattern names no constructor (`_`, a variable) is typed loosely. */
 static int is_match_app(const Term *t) { return t && t->type == TAPP && t->name && !strncmp(t->name, "match:", 6); }
-static Type *infer_match(Term *t, Type **scrut) {
+/* (the links of ONE match: as many as its datatype has constructors -- the outermost arm's id names it -- so a
+   scrutinee that is itself a match is typed as one, not taken for more arms; left: -1 when the arms carry no id) */
+static int match_links(const Term *t) {
+  const Term *a = t->r;
+  if (!(a && a->type == TAPP && a->l && a->l->type == TLAM && a->l->name && !strcmp(a->l->name, "_m") && a->r && a->r->type == TNUM)) return -1;
+  const LinCtor *ci = lin_ctor_info(strtoll(a->r->name, NULL, 10));
+  return ci ? ci->m : -1;
+}
+static Type *infer_match_n(Term *t, Type **scrut, int left);
+static Type *infer_match(Term *t, Type **scrut) { return infer_match_n(t, scrut, match_links(t)); }
+static Type *infer_match_n(Term *t, Type **scrut, int left) {
   Type *r;
-  if (is_match_app(t->l)) r = infer_match(t->l, scrut);
+  if (is_match_app(t->l) && left != 1) r = infer_match_n(t->l, scrut, left > 0 ? left - 1 : -1);
   else { *scrut = infer(t->l); r = tvar(); }
   Scheme *cs = env_find(t->name + 6);
   Type *b = infer(t->r);
@@ -262,7 +280,7 @@ static Type *infer(Term *t) {
   switch (t->type) {
   case TVAR: {
     Scheme *s = env_find(t->name);
-    if (!s) tfail("unbound variable '%s'", t->name);
+    if (!s) { terr = t; tfail("unbound variable '%s'", t->name); }
     return instantiate(s);
   }
   case TLAM: {
@@ -328,7 +346,9 @@ static void def_type(Def *d) {
   d->typing = 0;
   envn = sav;
   if (!ok) {   /* an ill-typed def reports at its first use, naming itself and where it is */
-    if (d->file) printf("error: %s (in '%s' at %s:%d)\n", err, d->name, d->file, d->line);
+    char wb[400];
+    if (terr && terr->line) printf("error: %s (in '%s' at %s)\n", err, d->name, lin_type_where(wb, sizeof wb, d->line));
+    else if (d->file) printf("error: %s (in '%s' at %s:%d)\n", err, d->name, d->file, d->line);
     else printf("error: %s (in '%s' at line %d)\n", err, d->name, d->line);
     return;
   }
@@ -361,13 +381,13 @@ int type_check_annot(const char *name, int rec, Term *body, Type *annot, char *e
 }
 
 int type_check(Term *t, Scheme *out, char *err, int errsz) {
-  jmp_buf jb, *sav = TJ; int top = TJ == &TJB; TJ = &jb;   /* only the OUTERMOST check may reset the binder stack */
+  jmp_buf jb, *sav = TJ; int top = TJ == &TJB; TJ = &jb; terr = NULL;   /* only the OUTERMOST check may reset the binder stack */
   if (setjmp(jb)) { TJ = sav; snprintf(err, errsz, "%s", TMSG); return 0; }
   env_load_defs(top); *out = generalize(infer(t)); TJ = sav; return 1;
 }
 
 int type_check_rec(const char *name, Term *body, Scheme *out, char *err, int errsz) {
-  jmp_buf jb, *sav = TJ; int top = TJ == &TJB; TJ = &jb;   /* only the OUTERMOST check may reset the binder stack */
+  jmp_buf jb, *sav = TJ; int top = TJ == &TJB; TJ = &jb; terr = NULL;   /* only the OUTERMOST check may reset the binder stack */
   if (setjmp(jb)) { TJ = sav; snprintf(err, errsz, "%s", TMSG); return 0; }
   env_load_defs(top); Type *a = tvar(); env_push(name, (Scheme){.nq = 0, .t = a});
   unify(a, infer(body)); envn--; *out = generalize(a); TJ = sav; return 1;
