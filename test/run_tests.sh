@@ -408,6 +408,18 @@ fi
 rm -f "$FC_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.8095: a loop of independent steps whose element holds such loops compiles and answers as the net does
+# (test/pl_nested.sh; bench/binarytrees.lin crashed the compiler).
+# ----------------------------------------------------------------------------
+PN_LOG=$(mktemp)
+if bash test/pl_nested.sh "$LIN_BIN" >"$PN_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/pl_nested.sh ($(tail -1 "$PN_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/pl_nested.sh"; cat "$PN_LOG"
+fi
+rm -f "$PN_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
 # ----------------------------------------------------------------------------
 YR_LOG=$(mktemp)

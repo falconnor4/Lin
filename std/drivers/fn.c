@@ -2491,7 +2491,14 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   int *md = calloc((size_t)na + 1, sizeof *md), *col = calloc((size_t)na + 1, sizeof *col); int64_t *cs = calloc((size_t)na + 1, sizeof *cs);
   int NS = 0, NH = 0; static int rows = -1; if (rows < 0) rows = getenv("LIN_PL_ROWS") != NULL;
   for (int i = 0; i < na; i++) { md[i] = rows ? PL_ROW : pl_imode(L, f, GA[i], &cs[i]); col[i] = md[i] == PL_ROW ? NS++ : NH++; }
-  pl_md = md; pl_col = col; pl_c = cs; pl_ns = NS;
+  /* (the modes are this loop's while it is written, and writing its element can write a loop of its own -- binary
+     trees' `iter` builds and checks a tree an element, both loops of independent steps: that one's modes replace
+     these, and are let go when it is written.  So the outer loop's are saved, set again before each use, and put
+     back at the end; measured without: bench/binarytrees.lin read a freed table and the compiler crashed) */
+  int *sv_md = pl_md, *sv_col = pl_col; int64_t *sv_c = pl_c; int sv_ns = pl_ns;
+  #define PL_MODES() (pl_md = md, pl_col = col, pl_c = cs, pl_ns = NS)
+  #define PL_MODES_BACK() (pl_md = sv_md, pl_col = sv_col, pl_c = sv_c, pl_ns = sv_ns)
+  PL_MODES();
   /* G, as a function of its arguments (their nodes stand for them while it is written) */
   put(&g, "static int64_t f%d_g(", f); for (int i = 0; i < na; i++) put(&g, "int64_t a%d, ", i); put(&g, "int d) { return ");
   fscope++;
@@ -2508,7 +2515,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   put(&g, "typedef struct { const int64_t *st, *hd; int64_t *g; int64_t n, next; int d; int64_t grain; } PL%d;\n", f);
   put(&g, "static void *plrun%d(void *v) { PL%d *s = v; LIN_TASK_START((size_t)256 << 20);\n", f, f);
   put(&g, "  for (int64_t b; (b = __sync_fetch_and_add(&s->next, s->grain)) < s->n; ) for (int64_t i = b, e = b + s->grain < s->n ? b + s->grain : s->n; i < e; i++) s->g[i] = f%d_g(", f);
-  for (int k = 0; k < na; k++) { pl_arg(&g, k, "s->st", "s->hd", "i"); put(&g, ", "); }
+  PL_MODES(); for (int k = 0; k < na; k++) { pl_arg(&g, k, "s->st", "s->hd", "i"); put(&g, ", "); }
   put(&g, "s->d + 1);\n  return 0; }\n");
   put(pre, "%s", g.s); free(g.s);
   /* (the rows: NS words an element; the header: NH, the same for all) */
@@ -2572,6 +2579,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
     put(&w, "lin_drop%d((int64_t)_v); } _v = _w; }\n  int64_t *g = _v + 2 + _n0;\n", vd);
     if (dbg) DBG("f%d's elements are written into the vector it pushes them onto\n", f);
   } else put(&w, "  int64_t *g = malloc(sizeof(int64_t) * (size_t)(n + 1));\n");
+  PL_MODES();
   { unsigned char *vecs = calloc((size_t)na + 1, 1); char *ker = getenv("LIN_GPU_OFF") ? NULL : gl_kernel(f, Gw, GA, na, vecs);   /* (see THE GPU) */
     if (ker) {
       uint64_t h = 1469598103934665603ULL; for (const char *c = ker; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ULL;
@@ -2602,7 +2610,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   put(&w, "  for (int k = 1; k < T && k < n; k++) { if (__sync_add_and_fetch(&lin_live, 1) > 2 * T) { __sync_sub_and_fetch(&lin_live, 1); break; }\n");
   put(&w, "    if (pthread_create(&t[nt], &attr, plrun%d, &s)) { __sync_sub_and_fetch(&lin_live, 1); break; } nt++; }\n", f);
   put(&w, "  for (int64_t b; (b = __sync_fetch_and_add(&s.next, gr)) < n; ) for (int64_t i = b, e = b + gr < n ? b + gr : n; i < e; i++) g[i] = f%d_g(", f);
-  for (int k = 0; k < na; k++) { pl_arg(&w, k, "st", "hd", "i"); put(&w, ", "); }
+  PL_MODES(); for (int k = 0; k < na; k++) { pl_arg(&w, k, "st", "hd", "i"); put(&w, ", "); }
   put(&w, "d + 1);\n  for (int k = 0; k < nt; k++) { pthread_join(t[k], 0); __sync_sub_and_fetch(&lin_live, 1); }\n  (void)LIN_JOINED;\n  }\n");
   if (inplace) {                                         /* (the elements' own references, let go) */
     Buf dr = nbuf(64);
@@ -2612,7 +2620,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   }
   if (direct) {
     put(&w, "  _v[0] = _n0 + n;\n  free(st);\n  return (int64_t)_v;\n}\n");
-    put(pre, "%s", w.s); free(w.s); free(md); free(col); free(cs); pl_md = pl_col = NULL; pl_c = NULL;
+    put(pre, "%s", w.s); free(w.s); free(md); free(col); free(cs); PL_MODES_BACK();
     emitting = se;
     return ok;
   }
@@ -2624,9 +2632,11 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   ok = ok && emit_region(&w, pre, L->step->args[L->acc], 0, budget - 1);
   Gx->var = sv; Gx->vscope = ss; if (L->Gname) ((Expr *)L->Gname)->var = -1;
   put(&w, ";\n  }\n  free(st); free(g);\n  return acc;\n}\n");
-  put(pre, "%s", w.s); free(w.s); free(md); free(col); free(cs); pl_md = pl_col = NULL; pl_c = NULL;
+  put(pre, "%s", w.s); free(w.s); free(md); free(col); free(cs); PL_MODES_BACK();
   emitting = se;
   return ok;
+  #undef PL_MODES
+  #undef PL_MODES_BACK
 }
 static Shape shape_of(const Expr *e);
 static Shape **sh_fld; static int64_t sh_nctor;
