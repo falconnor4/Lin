@@ -86,7 +86,7 @@ function sound() {
   while (audioAt < ahead) {
     const n = 1024, p = lin._linden_audio(n);
     if (!p) { audioAt = ahead; break; }                      // (nothing has sounded yet)
-    const s = new Int16Array(heap(), p, n), buf = audio.createBuffer(1, n, rate), d = buf.getChannelData(0);
+    const s = new Int16Array(heap(), p >>> 0, n), buf = audio.createBuffer(1, n, rate), d = buf.getChannelData(0);
     for (let i = 0; i < n; i++) d[i] = s[i] / 32768;
     const src = audio.createBufferSource(); src.buffer = buf; src.connect(audio.destination); src.start(audioAt);
     audioAt += n / rate;
@@ -114,7 +114,7 @@ function blit() {
   const w = lin._linden_w(), h = lin._linden_h();
   if (!w || !h) return;
   if (cv.width !== w || cv.height !== h || !img) { cv.width = w; cv.height = h; img = cx.createImageData(w, h); }
-  const px = new Uint32Array(heap(), lin._linden_fb(), w * h), d = img.data;   // 0xRRGGBB
+  const px = new Uint32Array(heap(), lin._linden_fb() >>> 0, w * h), d = img.data;   // 0xRRGGBB
   for (let i = 0, j = 0; i < w * h; i++, j += 4) { const p = px[i]; d[j] = p >> 16 & 255; d[j + 1] = p >> 8 & 255; d[j + 2] = p & 255; d[j + 3] = 255; }
   cx.putImageData(img, 0, 0);
 }

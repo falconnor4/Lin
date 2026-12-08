@@ -34,7 +34,7 @@ if (frames > 0 && lin._linden_w && lin._linden_w()) {
   }
   if (n) process.stderr.write(`run.mjs: ${(ms / n).toFixed(1)} ms of Lin per frame over ${n} frames (${engine})\n`);
   if (ppm) {
-    const w = lin._linden_w(), h = lin._linden_h(), px = new Uint32Array(lin.wasmMemory.buffer, lin._linden_fb(), w * h);
+    const w = lin._linden_w(), h = lin._linden_h(), px = new Uint32Array(lin.wasmMemory.buffer, lin._linden_fb() >>> 0, w * h);   // (a pointer past 2 GB comes back signed)
     const out = Buffer.alloc(w * h * 3);
     for (let i = 0; i < w * h; i++) { out[3 * i] = px[i] >> 16 & 255; out[3 * i + 1] = px[i] >> 8 & 255; out[3 * i + 2] = px[i] & 255; }
     writeFileSync(ppm, Buffer.concat([Buffer.from(`P6\n${w} ${h}\n255\n`), out]));
