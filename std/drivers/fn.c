@@ -311,11 +311,12 @@ static void *A(size_t sz) {
   void *p = ar_at; ar_at += sz; ar_left -= sz; memset(p, 0, sz); return p;
 }
 struct Memo;
-static struct Memo **memo; static int memocap;
+static struct Memo **memo; static int memocap, memon;
 static void arena_free(void) {
   for (int i = 0; i < narena; i++) free(arena[i]);
   narena = 0; ar_left = 0; ar_at = NULL; ar_chunk = 0; ach_cur = -1;   /* (the chunks stay: see above) */
   if (memocap) memset(memo, 0, (size_t)memocap * sizeof *memo);   /* its entries lived in the arena */
+  memon = 0;
 }
 
 static Net *N; static int64_t fuel; static int failed;
@@ -771,6 +772,21 @@ static V *apply(V *f, Lz *x) {
 /* A SHARED value is one value: reaching a producer through a fan (a `let`, a variable used twice) yields the
    same V every time in the same environment, so the expression it builds is one DAG node, kept shared in C. */
 typedef struct Memo { Port p; Env *env; V *v; struct Memo *next; } Memo;
+/* THE TABLE GROWS WITH WHAT IT HOLDS: a fixed one made every lookup a walk of a chain as long as the entries over the
+   buckets -- measured, examples/linden/courtyard.lin's bake evaluated millions of shared values, and its compile took
+   39 s, nearly all of it in these walks.  (Entries live in the arena; only the buckets are the table's.) */
+static unsigned memo_hash(Port q, const Env *env) {
+  uint64_t k = ((uint64_t)(unsigned)q.node << 1 | (unsigned)q.port) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)env * 0xC2B2AE3D27D4EB4Full;
+  return (unsigned)(k ^ k >> 29);
+}
+static void memo_grow(void) {
+  int nc = memocap * 4;
+  Memo **nm = calloc((size_t)nc, sizeof *nm);
+  if (!nm) return;                                   /* (longer chains, the same answers) */
+  for (int i = 0; i < memocap; i++)
+    for (Memo *m = memo[i], *nx; m; m = nx) { nx = m->next; unsigned h = memo_hash(m->p, m->env) & (unsigned)(nc - 1); m->next = nm[h]; nm[h] = m; }
+  free(memo); memo = nm; memocap = nc;
+}
 static V *eval_at(Port p, Env *env);
 static V *eval(Port p, Env *env) {
   if (failed) return NULL;
@@ -778,10 +794,15 @@ static V *eval(Port p, Env *env) {
   Port q = dhop(N, p);
   if (q.node == p.node && q.port == p.port) return eval_at(q, env);   /* not shared: nothing to remember */
   if (!memocap) { memocap = 4096; memo = calloc((size_t)memocap, sizeof *memo); }
-  unsigned h = ((unsigned)q.node * 2654435761u ^ (unsigned)(uintptr_t)env * 40503u ^ q.port) & (unsigned)(memocap - 1);
+  unsigned h = memo_hash(q, env) & (unsigned)(memocap - 1);
   for (Memo *m = memo[h]; m; m = m->next) if (m->p.node == q.node && m->p.port == q.port && m->env == env) return m->v;
   V *v = eval_at(q, env);
-  if (v) { Memo *m = A(sizeof *m); m->p = q; m->env = env; m->v = v; m->next = memo[h]; memo[h] = m; }
+  if (v) {
+    Memo *m = A(sizeof *m); m->p = q; m->env = env; m->v = v;
+    h = memo_hash(q, env) & (unsigned)(memocap - 1);   /* (the evaluation may have grown the table) */
+    m->next = memo[h]; memo[h] = m;
+    if (++memon > 2 * memocap) memo_grow();
+  }
   return v;
 }
 static V *eval_at(Port p, Env *env) {
