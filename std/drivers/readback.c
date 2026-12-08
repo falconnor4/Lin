@@ -357,14 +357,15 @@ static Val rb_rows(const char *fn, int argc, int64_t *c_args, const Val *fargs, 
      non-string arg yields a clean no-value instead of a crash. */
   if (fargs[0].kind != 2 && argc > 0 &&
       (!strcmp(fn, "lin_parse_float") || !strcmp(fn, "lin_streq") ||
-       !strcmp(fn, "dlopen") || !strcmp(fn, "puts") || !strcmp(fn, "getenv")))
+       !strcmp(fn, "dlopen") || !strcmp(fn, "lin_dlopen") || !strcmp(fn, "puts") || !strcmp(fn, "getenv")))
     return v;
   if (fargs[0].kind == 2) {
     if (!strcmp(fn, "lin_parse_float") && argc > 0) { double d = strtod((char *)c_args[0], NULL); int64_t rb; memcpy(&rb, &d, 8); v.kind = 4; v.iv = rb; return v; }
     if (!strcmp(fn, "lin_streq") && argc >= 2 && fargs[1].kind == 2) { v.kind = 3; v.iv = !strcmp((char *)c_args[0], (char *)c_args[1]); return v; }
 #ifdef LIN_STATIC
-    if (!strcmp(fn, "dlopen") && argc > 0) {   /* nothing to open: what a static build has is linked in, so the PATH names the
-                                                  plugin (its file name, less the extension) and that copy is started */
+    /* (`lin_dlopen` too: std/ffi.lin's load_lib, which natively finds the file as a source file is found) */
+    if ((!strcmp(fn, "dlopen") || !strcmp(fn, "lin_dlopen")) && argc > 0) {   /* nothing to open: what a static build has is linked
+                                                  in, so the PATH names the plugin (its file name, less the extension) and that copy is started */
       const char *path = (char *)c_args[0], *base = strrchr(path, '/'); base = base ? base + 1 : path;
       size_t len = strcspn(base, "."); char name[len + 1]; memcpy(name, base, len); name[len] = 0;
       v.kind = 1; v.iv = lin_static_plugin(name) != NULL; return v;
