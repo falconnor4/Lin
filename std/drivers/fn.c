@@ -59,11 +59,12 @@ static int dbg = -1;
    time one is, quietly, since a machine without a device or a Vulkan loader is the ordinary case -- runs it.  0: it
    did not (no driver, no device, no shader compiler, LIN_GPU=0, or fewer than LIN_GPU_MIN states: the threads are
    cheaper than a dispatch for a few), and the caller computes the states itself. */
-typedef int (*LinGpuKernel)(const char *, uint64_t, int64_t, int, const int64_t *, const unsigned char *, int64_t *);
+typedef int (*LinGpuKernel)(const char *, uint64_t, int64_t, int, const int64_t *, const unsigned char *, int64_t *, const int64_t *, int);
 static const char *cache_dir(char *out, size_t n);
-int lin_gpu_map(const char *src, uint64_t key, int64_t n, int na, const int64_t *st, const unsigned char *vecs, int64_t *out) {
+/* (hd, nh: the words every state shares -- WHAT AN ELEMENT IS HANDED -- which the kernel reads at vec[1..nh]) */
+int lin_gpu_map(const char *src, uint64_t key, int64_t n, int na, const int64_t *st, const unsigned char *vecs, int64_t *out, const int64_t *hd, int nh) {
 #if defined(__EMSCRIPTEN__) || defined(LIN_STATIC)
-  (void)src; (void)key; (void)n; (void)na; (void)st; (void)vecs; (void)out; return 0;
+  (void)src; (void)key; (void)n; (void)na; (void)st; (void)vecs; (void)out; (void)hd; (void)nh; return 0;
 #else
   static LinGpuKernel k; static int tried; static int64_t least = -1; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
   if (least < 0) { const char *e = getenv("LIN_GPU"), *mn = getenv("LIN_GPU_MIN"); least = e && e[0] == '0' ? INT64_MAX : mn && mn[0] ? atoll(mn) : 1024; }
@@ -87,7 +88,7 @@ int lin_gpu_map(const char *src, uint64_t key, int64_t n, int na, const int64_t 
       else if (getenv("LIN_GPU_DEBUG")) fprintf(stderr, "[gpu] no GPU driver (%s): kernels run on the CPU\n", dlerror()); }
   }
 run:;
-  int r = k ? k(src, key, n, na, st, vecs, out) : 0;
+  int r = k ? k(src, key, n, na, st, vecs, out, hd, nh) : 0;
   pthread_mutex_unlock(&m);
   return r;
 #endif
@@ -276,7 +277,7 @@ struct Lz;
 typedef struct ShArgs ShArgs;
 typedef struct { unsigned char k; const char *dt; const ShArgs *a; } Shape;     /* (see SHAPES below) */   /* a: the datatype's parameters' shapes (interned), NULL: not known */
 struct ShArgs { int n; Shape s[]; };
-typedef struct Env { int lam; struct Lz *t; struct Env *next; } Env;
+typedef struct Env { int lam; struct Lz *t; struct Env *next; int bar; } Env;   /* bar: a compiled function's own frame (see WHAT A SHARED VALUE READS) */
 typedef struct V { int k; int lam; Env *env; Expr *e; struct Lz *a, *b; struct Lz **args; int nargs; Expr *x; struct V *mk; int mk_done; int cells; struct Lz **ex; int nex; const LinCtor *ci; } V;   /* ex: V_MFULL's arguments so far */   /* cells: a match on the cell encoding */   /* x: to_expr's answer */   /* mk: its answer to the cell markers (markers) */
 typedef struct Lz { int state; Port p; Env *env; struct Lz *f, *x; V *v; int busy; int port; } Lz;   /* 0 port, 1 application, 2 value */   /* port: it was a port (p, env), forced or not */
 
@@ -289,12 +290,18 @@ typedef struct Lz { int state; Port p; Env *env; struct Lz *f, *x; V *v; int bus
 static void **arena; static int narena, arcap;
 static char *ar_at; static size_t ar_left, ar_chunk;
 static char **ach; static size_t *achsz; static int nach, achcap, ach_cur = -1;
+/* A BUDGET FOR AN ATTEMPT.  Fuel counts evaluations, but what an evaluation keeps is the memory: a compile that is
+   going to run out of fuel -- a loop on known values unrolled until it cannot be -- holds everything it made until
+   it does.  Measured: examples/linden/courtyard.lin's bake, specialised to its arguments, made 1.4 GB before its
+   fuel ran out and it was declined anyway.  So an attempt that has been handed FN_MEM_MB (LIN_FN_MEM_MB) declines
+   as one out of fuel does. */
+static size_t ar_used, ar_budget;
 static void *ar_keep(void *p) {
   if (narena >= arcap) arena = realloc(arena, (size_t)(arcap = arcap ? arcap * 2 : 1024) * sizeof *arena);
   arena[narena++] = p; return p;
 }
 static void *A(size_t sz) {
-  sz = (sz + 15) & ~(size_t)15;
+  sz = (sz + 15) & ~(size_t)15; ar_used += sz;
   if (sz > ar_left) {
     if (!ar_chunk) ar_chunk = 4096 * 16;
     if (sz > ar_chunk / 4) return ar_keep(calloc(1, sz));
@@ -311,11 +318,14 @@ static void *A(size_t sz) {
   void *p = ar_at; ar_at += sz; ar_left -= sz; memset(p, 0, sz); return p;
 }
 struct Memo;
-static struct Memo **memo; static int memocap;
+static void fv_reset(void);
+static struct Memo **memo; static int memocap, memon;
 static void arena_free(void) {
   for (int i = 0; i < narena; i++) free(arena[i]);
-  narena = 0; ar_left = 0; ar_at = NULL; ar_chunk = 0; ach_cur = -1;   /* (the chunks stay: see above) */
+  narena = 0; ar_left = 0; ar_at = NULL; ar_chunk = 0; ach_cur = -1; ar_used = 0;   /* (the chunks stay: see above) */
   if (memocap) memset(memo, 0, (size_t)memocap * sizeof *memo);   /* its entries lived in the arena */
+  memon = 0;
+  fv_reset();
 }
 
 static Net *N; static int64_t fuel; static int failed;
@@ -771,17 +781,125 @@ static V *apply(V *f, Lz *x) {
 /* A SHARED value is one value: reaching a producer through a fan (a `let`, a variable used twice) yields the
    same V every time in the same environment, so the expression it builds is one DAG node, kept shared in C. */
 typedef struct Memo { Port p; Env *env; V *v; struct Memo *next; } Memo;
+/* THE TABLE GROWS WITH WHAT IT HOLDS: a fixed one made every lookup a walk of a chain as long as the entries over the
+   buckets -- measured, examples/linden/courtyard.lin's bake evaluated millions of shared values, and its compile took
+   39 s, nearly all of it in these walks.  (Entries live in the arena; only the buckets are the table's.) */
+static unsigned memo_hash(Port q, const Env *env) {
+  uint64_t k = ((uint64_t)(unsigned)q.node << 1 | (unsigned)q.port) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)env * 0xC2B2AE3D27D4EB4Full;
+  return (unsigned)(k ^ k >> 29);
+}
+static void memo_grow(void) {
+  int nc = memocap * 4;
+  Memo **nm = calloc((size_t)nc, sizeof *nm);
+  if (!nm) return;                                   /* (longer chains, the same answers) */
+  for (int i = 0; i < memocap; i++)
+    for (Memo *m = memo[i], *nx; m; m = nx) { nx = m->next; unsigned h = memo_hash(m->p, m->env) & (unsigned)(nc - 1); m->next = nm[h]; nm[h] = m; }
+  free(memo); memo = nm; memocap = nc;
+}
+/* WHAT A SHARED VALUE READS.  The memo above is keyed by the environment, and an environment is every binder the
+   read is under -- also those of lambdas the value sits inside but never reads.  The core's own reduction puts
+   them there: a `let` whose value is an arithmetic operation, its operator inlined, has the value's operands
+   written inside the operand list's lambdas, and every reader of the list applies them afresh (op_peek, then
+   op_value; each use of the name).  Keyed by all of it, a value nested k lets deep was evaluated 2^k times --
+   measured, a chain of lets each used three times took 1, 4 and 19 MB at 6, 8 and 10 levels, and
+   examples/linden/marcher.lin's pixel 740 MB a compile attempt.  So a shared value is keyed, and evaluated, by
+   the innermost frame that binds one of its FREE lambdas (the lambdas whose variables it reads and is not
+   inside): the frames under that one cannot change what it reads.  Never past a compiled function's own frame,
+   though: a value read in a function's body is that function's (its parameters, its calls -- cur_fid), and one
+   shared with the unit outside it made the function read the unit's inputs as its own (measured: wisps.lin's
+   turn then wrote a C call short of an argument).  The free set of a port is the union of its
+   parts', memoised over the net; a part the evaluator does not read structurally, a cycle, or a set past FV_CAP
+   leaves the key as it was (the whole environment). */
+enum { FV_CAP = 512 };
+typedef struct { int n; int *l; } FvSet;             /* n < 0: unknown (read with the whole environment) */
+static FvSet *fv_tab; static unsigned char *fv_st; static unsigned *fv_gen; static unsigned fv_g = 1; static int fv_cap;
+/* per port: node*3+port; st 1 busy, 2 done, read only while its gen is fv_g.  A reset is a new generation, not a
+   pass over the table: printing a function compiles thousands of times over a large net (measured: clearing the
+   table each time took test/print_functions.sh's depth-200 accumulator from 3 s past 20 s). */
+/* And over a run it is never much more work than the evaluations it keys: past FV_FLOOR visits and FV_PER for
+   each eval so far (counted over every compile, not per one), a set not yet known is unknown, its value read with
+   the whole environment as before.  A function printed as a large term is compiled from its top again and again
+   (3400 attempts of 200 evals for test/print_functions.sh's depth-80 accumulator), and the set walks into every
+   body the evaluator does not: 11000 visits an attempt took the depth-200 accumulator from 3 s to past 20 s.  A
+   bound per attempt instead left a large first compile without its sets (marcher.lin's pixel past 5 GB). */
+enum { FV_PER = 8, FV_FLOOR = 1 << 22 };
+static int64_t fv_spent, ev_steps;
+static void fv_reset(void) { fv_g++; }
+static Port fv_hop(Port p) {                         /* (dhop without its notes: the set is the union over copies) */
+  for (int k = 0; k < N->nn && live(N, p) && N->tag[p.node] == DUP && p.port != 0; k++) p = W(N, (Port){p.node, 0});
+  return p;
+}
+static FvSet fv_union(FvSet a, FvSet b, int minus) {   /* sorted union, without `minus`; unknown if either is */
+  FvSet r = {0, NULL};
+  if (a.n < 0 || b.n < 0) { r.n = -1; return r; }
+  r.l = malloc(sizeof(int) * (size_t)(a.n + b.n + 1));
+  int i = 0, j = 0;
+  while (i < a.n || j < b.n) {
+    int x = j >= b.n || (i < a.n && a.l[i] <= b.l[j]) ? a.l[i] : b.l[j];
+    if (i < a.n && a.l[i] == x) i++;
+    if (j < b.n && b.l[j] == x) j++;
+    if (x != minus) r.l[r.n++] = x;
+  }
+  if (r.n > FV_CAP) { free(r.l); r.l = NULL; r.n = -1; }
+  return r;
+}
+static FvSet fv_of(Port p, int depth) {
+  FvSet unk = {-1, NULL}, none = {0, NULL};
+  p = fv_hop(p);
+  if (!live(N, p) || depth > 20000) return unk;
+  int64_t key = (int64_t)p.node * 3 + p.port;
+  if (key >= fv_cap) {
+    int nc = fv_cap ? fv_cap : 4096; while (nc <= key) nc *= 2;
+    fv_tab = realloc(fv_tab, sizeof *fv_tab * (size_t)nc); fv_st = realloc(fv_st, (size_t)nc); fv_gen = realloc(fv_gen, sizeof *fv_gen * (size_t)nc);
+    memset(fv_tab + fv_cap, 0, sizeof *fv_tab * (size_t)(nc - fv_cap)); memset(fv_st + fv_cap, 0, (size_t)(nc - fv_cap));
+    memset(fv_gen + fv_cap, 0, sizeof *fv_gen * (size_t)(nc - fv_cap));
+    fv_cap = nc;
+  }
+  if (fv_gen[key] != fv_g) { if (fv_st[key] == 2) free(fv_tab[key].l); fv_tab[key].l = NULL; fv_st[key] = 0; fv_gen[key] = fv_g; }
+  if (fv_st[key] == 2) return fv_tab[key];
+  if (fv_st[key] == 1) return unk;                   /* a cycle */
+  if (++fv_spent > FV_PER * ev_steps + FV_FLOOR) return unk;   /* (not remembered: a later, larger allowance may know it) */
+  fv_st[key] = 1;
+  int t = N->tag[p.node]; FvSet r;
+  if (t == LAM && p.port == 1) { r.n = 1; r.l = malloc(sizeof(int)); r.l[0] = p.node; }
+  else if (t == LAM && p.port == 0) r = fv_union(fv_of(W(N, (Port){p.node, 2}), depth + 1), none, p.node);
+  else if (t == APP && p.port == 1) r = fv_union(fv_of(W(N, (Port){p.node, 0}), depth + 1), fv_of(W(N, (Port){p.node, 2}), depth + 1), -1);
+  else if (t == DUP && p.port == 0) r = fv_union(fv_of(W(N, (Port){p.node, 1}), depth + 1), fv_of(W(N, (Port){p.node, 2}), depth + 1), -1);
+  else r = unk;
+  fv_tab[key] = r; fv_st[key] = 2;
+  return r;
+}
+static Env *fv_trim(Port q, Env *env) {              /* the innermost frame q can read; env itself if unknown */
+  if (!env) return env;
+  FvSet f = fv_of(q, 0);
+  if (f.n < 0) return env;
+  for (Env *e = env; e; e = e->next) {
+    int lo = 0, hi = f.n - 1;
+    while (lo <= hi) { int m = (lo + hi) >> 1; if (f.l[m] == e->lam) return e; if (f.l[m] < e->lam) lo = m + 1; else hi = m - 1; }
+    if (e->bar) return e;                            /* (not past a function being compiled: what a value is there is that function's) */
+  }
+  return NULL;                                       /* closed: one value wherever it is read */
+}
 static V *eval_at(Port p, Env *env);
 static V *eval(Port p, Env *env) {
   if (failed) return NULL;
   if (--fuel < 0) { ctx_fails++; fail("out of fuel"); return NULL; }
+  ev_steps++;
+  if (!ar_budget) { const char *b = getenv("LIN_FN_MEM_MB"); ar_budget = (size_t)(b && atoi(b) > 0 ? atoi(b) : 256) << 20; }
+  if (ar_used > ar_budget) { ctx_fails++; fuel = -1; fail("out of fuel (its memory)"); return NULL; }
   Port q = dhop(N, p);
   if (q.node == p.node && q.port == p.port) return eval_at(q, env);   /* not shared: nothing to remember */
+  env = fv_trim(q, env);
   if (!memocap) { memocap = 4096; memo = calloc((size_t)memocap, sizeof *memo); }
-  unsigned h = ((unsigned)q.node * 2654435761u ^ (unsigned)(uintptr_t)env * 40503u ^ q.port) & (unsigned)(memocap - 1);
+  unsigned h = memo_hash(q, env) & (unsigned)(memocap - 1);
   for (Memo *m = memo[h]; m; m = m->next) if (m->p.node == q.node && m->p.port == q.port && m->env == env) return m->v;
   V *v = eval_at(q, env);
-  if (v) { Memo *m = A(sizeof *m); m->p = q; m->env = env; m->v = v; m->next = memo[h]; memo[h] = m; }
+  if (v) {
+    Memo *m = A(sizeof *m); m->p = q; m->env = env; m->v = v;
+    h = memo_hash(q, env) & (unsigned)(memocap - 1);   /* (the evaluation may have grown the table) */
+    m->next = memo[h]; memo[h] = m;
+    if (++memon > 2 * memocap) memo_grow();
+  }
   return v;
 }
 static V *eval_at(Port p, Env *env) {
@@ -1918,7 +2036,9 @@ static int emit_arg(Buf *b, Buf *pre, const Expr *call, int i, int par, int budg
    the states first (the loop's own cheap part), computes every G on worker threads, and folds them into acc
    IN ORDER -- the same fold the loop makes, so the answer is the loop's whatever A is.  It is used where the
    caller is itself running in parallel (the entry, a parallel copy), with the depth `d` bounding the nesting. */
-typedef struct { int acc, base_then; const Expr *cond, *step, *G, *Gname, *base; const Expr **chain; int nchain; const Expr **in; int nin; } PL;   /* in: what G reads (a call: its arguments; an element written in place: the names it reads) */   /* Gname: G's name, when a let binds it (EXPLICIT BINDING) */
+typedef struct { int acc, base_then; const Expr *cond, *step, *G, *Gname, *base; const Expr **chain; int nchain; const Expr **in; int nin; const Expr *Gw; unsigned char *absorbed; } PL;   /* Gw: the element as written, with the lets of the chain only it reads (absorbed[i]: chain[i] is one) -- see THE ELEMENT'S OWN LETS */   /* in: what G reads (a call: its arguments; an element written in place: the names it reads) */   /* Gname: G's name, when a let binds it (EXPLICIT BINDING) */
+enum { PL_ROW, PL_ONCE, PL_STEP };
+static int *pl_md, *pl_col; static int64_t *pl_c; static int pl_ns;   /* (the loop being written: its inputs' modes) */
 static PL *plinfo; static unsigned char *pl_done; static int plpar, pl_unit;   /* pl_unit: writing a data unit (its runtime has the threads) */
 static int pl_ment(const Expr *e, int f, int k, unsigned char *seen) {   /* does e read parameter k of f? */
   if (!e || seen[e->id]) return 0;
@@ -1956,11 +2076,22 @@ static int pl_split(const Expr *e, int f, int acc, const Expr **G, unsigned char
 /* AN ELEMENT WRITTEN IN PLACE.  When A's part that does not read acc is not a call -- the function a per-pixel loop
    applies was small enough to be written into the loop -- that part is G itself, and what it reads (the state's
    parameters, the chain's names) are its arguments. */
+static const unsigned char *pl_cmark;               /* (the chain's lets, when the element may read their names: below) */
+static int pl_rdc(const Expr *e, unsigned char *seen) {   /* does e read a name pl_cmark marks? */
+  if (!e || seen[e->id]) return 0;
+  seen[e->id] = 1;
+  if (e->op == E_VAR) return e->bind && pl_cmark[e->bind->id];
+  if (pl_rdc(e->a, seen) || pl_rdc(e->b, seen) || (e->op != E_CTOR && pl_rdc(e->c, seen))) return 1;
+  for (int i = 0; i < e->nargs && e->args; i++) if (pl_rdc(e->args[i], seen)) return 1;
+  return 0;
+}
 static int pl_splitx(const Expr *e, int f, int acc, const Expr **G, unsigned char *seen) {
   if (!e || seen[e->id]) return 1;
   seen[e->id] = 1;
   if (!pl_m(e, f, acc)) {
-    unsigned char *s2 = calloc((size_t)eid + 1, 1); int r = !pl_params(e, f, s2); free(s2);
+    unsigned char *s2 = calloc((size_t)eid + 1, 1); int r = !pl_params(e, f, s2);
+    if (r && pl_cmark) { memset(s2, 0, (size_t)eid + 1); r = !pl_rdc(e, s2); }
+    free(s2);
     if (r && e->op != E_VAR) return 1;               /* (a constant) */
     if (*G && *G != e) return 0;
     *G = e; return 1;
@@ -2012,6 +2143,38 @@ static int pl_mskip(const Expr *e, int f, int k, const Expr *skip) {   /* pl_m, 
    one let's call, or the one call in A; the base is acc after the drops of the rest of the state.  The loop that
    walks the states evaluates the chain IN ORDER and keeps G's ARGUMENTS -- with whatever counts they took --
    so what the threads run is exactly the calls the loop would have made) */
+/* THE ELEMENT'S OWN LETS.  A function applied per element that was written into the loop leaves its lets in the
+   loop's chain -- a pixel's noise, its ray's hit -- and the element in A is then only what is made of them: the
+   colour packed from three names.  The lets that nothing but the element reads (not the step's other arguments, not
+   the rest of A, not a let of the chain that stays, not a drop) and that hold no data are the element's own: they go
+   with it, written before it, and the loop that walks the states binds only the rest.  What the threads then run is
+   the same expressions the loop would have evaluated, in the same order for each element. */
+static Shape shape_of(const Expr *e); static int data_drop(Shape s);
+static const Expr *pl_absorb(int f, int acc, const Expr *A, const Expr *B, const Expr *step, const Expr **chain, int nc, const Expr **Gp, unsigned char **absp) {
+  unsigned char *mark = calloc((size_t)eid + 1, 1), *ab = calloc((size_t)nc, 1);
+  for (int i = 0; i < nc; i++) if (chain[i]->op == E_LET) mark[chain[i]->id] = 1;
+  const Expr *G = *Gp; unsigned char *seen = calloc((size_t)eid + 1, 1);   /* (the element found already, or the part of A that reads the chain) */
+  if (!G) { pl_cmark = mark; if (!pl_splitx(A, f, acc, &G, seen)) G = NULL; pl_cmark = NULL; }
+  free(seen); free(mark);
+  if (!G || G->op == E_VAR || G->op == E_PARAM) { free(ab); return NULL; }
+  int any = 0;
+  for (int i = nc - 1; i >= 0; i--) {
+    const Expr *c = chain[i];
+    if (c->op != E_LET || pl_m(c->a, f, acc) || data_drop(shape_of(c->a)) >= 0) continue;
+    int read = pl_in(G, c->bind, NULL), out = pl_in(A, c->bind, G) || pl_in(B->a, c->bind, NULL);
+    for (int j = i + 1; j < nc && !out; j++) {
+      const Expr *d = chain[j];
+      if (d->op == E_DROP) { for (const struct Drop *x = d->drops; x; x = x->next) if (pl_in(x->p, c->bind, NULL)) out = 1; }
+      else if (pl_in(d->a, c->bind, NULL)) { if (ab[j]) read = 1; else out = 1; }
+    }
+    for (int k = 0; k < step->nargs && !out; k++) if (k != acc && pl_in(step->args[k], c->bind, NULL)) out = 1;
+    if (read && !out) ab[i] = 1, any = 1;
+  }
+  if (!any) { free(ab); return NULL; }
+  const Expr *w = G;                                 /* the lets, in order, around the element (each a copy of the chain's: its id, its name) */
+  for (int i = nc - 1; i >= 0; i--) if (ab[i]) { Expr *l = malloc(sizeof *l); *l = *chain[i]; l->b = (Expr *)w; w = l; }
+  *Gp = G; *absp = ab; return w;
+}
 static int pl_ok(int f) {
   if (!plinfo || f < 0 || f >= nfun || (hasd && hasd[f]) || nfv[f] || !funs[f].body) return 0;
   if (plinfo[f].acc >= 0) return plinfo[f].acc > 0 || plinfo[f].G;   /* (decided: acc 0 with G set is acc 0) */
@@ -2034,22 +2197,26 @@ static int pl_ok(int f) {
     const Expr *step = x;
     if (bad || step->op != E_CALL || step->k != f || step->nargs != funs[f].arity || pl_m(B->a, f, acc)) { free(chain); continue; }
     for (const struct Drop *d = base->op == E_DROP ? base->drops : NULL; d; d = d->next) if (pl_m(d->p, f, acc)) bad = 1;
-    const Expr *A = step->args[acc], *G = NULL, *Gname = NULL;
+    const Expr *A = step->args[acc], *G = NULL, *Gname = NULL, *Gw = NULL; unsigned char *absorbed = NULL;
     for (int i = 0; i < nc && !G; i++)                /* G named by a let, read by A */
       if (chain[i]->op == E_LET && chain[i]->a->op == E_CALL && chain[i]->a->k != f && pl_in(A, chain[i]->bind, NULL)) {
         /* (and A reads no other name of the chain: an element computed from several -- a ray's hit, then its
             light from the hit -- is the whole element, written in place, below) */
         int other = 0;
         for (int j = 0; j < nc && !other; j++) if (j != i && chain[j]->op == E_LET && pl_in(A, chain[j]->bind, NULL)) other = 1;
+        /* (nor the loop's other parameters: a colour made from the call's value and the time is made per element too) */
+        for (int k = 0; k < step->nargs && !other; k++) if (k != acc && pl_mskip(A, f, k, NULL)) other = 1;
         if (!other) { G = chain[i]->a; Gname = chain[i]->bind; }
       }
     if (!G) { unsigned char *seen = calloc((size_t)eid + 1, 1); if (!pl_split(A, f, acc, &G, seen)) G = NULL; free(seen); }
     const Expr **in = NULL; int nin = 0;
     if (!G) {                                        /* (see AN ELEMENT WRITTEN IN PLACE) */
       unsigned char *seen = calloc((size_t)eid + 1, 1); if (!pl_splitx(A, f, acc, &G, seen)) G = NULL; free(seen);
-      if (G && (G->op == E_PARAM || G->op == E_VAR || G->op == E_CONST || (!has_call(G) && pl_size(G, 12) < 12))) G = NULL;   /* (too little to be worth a thread) */
+      if (nc) Gw = pl_absorb(f, acc, A, B, step, chain, nc, &G, &absorbed);   /* (see THE ELEMENT'S OWN LETS) */
+      const Expr *Gs = Gw ? Gw : G;
+      if (G && (Gs->op == E_PARAM || G->op == E_VAR || G->op == E_CONST || (!has_call(Gs) && pl_size(Gs, 12) < 12))) G = NULL;   /* (too little to be worth a thread) */
       if (G) { unsigned char *sn = calloc((size_t)eid + 1, 1), *inner = calloc((size_t)eid + 1, 1); int cap = 0;
-        if (!pl_inputs(G, f, sn, inner, &in, &nin, &cap)) G = NULL;
+        if (!pl_inputs(Gs, f, sn, inner, &in, &nin, &cap)) G = NULL;
         free(sn); free(inner); }
       for (int i = 0; G && i < nin; i++) if (in[i]->op == E_PARAM && in[i]->k == acc) G = NULL;
     } else if (G->op == E_CALL) { in = malloc(sizeof *in * (size_t)(G->nargs + 1)); nin = G->nargs; for (int i = 0; i < nin; i++) in[i] = G->args[i]; }
@@ -2068,9 +2235,10 @@ static int pl_ok(int f) {
       if (pl_m(step->args[k], f, acc) || (Gname && pl_in(step->args[k], Gname, NULL)) || pl_in(step->args[k], G, NULL)) bad = 1;
       if (pl_mskip(A, f, k, G)) bad = 1;
     }
-    if (bad) { free(chain); free(in); continue; }
-    PL *L = &plinfo[f]; L->in = in; L->nin = nin;
+    if (bad) { free(chain); free(in); free(absorbed); continue; }
+    PL *L = &plinfo[f]; L->in = in; L->nin = nin; L->Gw = Gw; L->absorbed = absorbed;
     L->acc = acc; L->base_then = !side; L->cond = B->a; L->step = step; L->G = G; L->Gname = Gname; L->base = base; L->chain = chain; L->nchain = nc;
+    if (dbg && Gw) { int na = 0; for (int i = 0; i < nc; i++) na += absorbed[i]; DBG("f%d's elements take %d of its lets with them\n", f, na); }
     if (dbg) { if (G->op == E_CALL) DBG("f%d folds independent steps: its calls of f%" PRId64 " run in parallel\n", f, G->k); else DBG("f%d folds independent steps: its elements (of %d input%s) run in parallel\n", f, nin, nin == 1 ? "" : "s"); }
     return 1;
   }
@@ -2273,55 +2441,103 @@ static char *gl_kernel(int f, const Expr *G, const Expr *const *in, int na, unsi
       Buf x = nbuf(256); gl_x(&x, &b, G, f); put(&b, "return %s;\n}\n", x.s); free(x.s);
       put(&b, "void main() {\nuint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * pc.wx;\nif (i >= pc.n) return;\nres[i] = gx(");
     } else put(&b, "void main() {\nuint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * pc.wx;\nif (i >= pc.n) return;\nres[i] = g%d(", g);
-    for (int k = 0; k < na; k++) put(&b, "%sst[i * %du + %du]", k ? ", " : "", NA, k);
+    (void)NA;                                                   /* (an input's place: its row, or the header the driver puts first in V) */
+    for (int k = 0; k < na; k++) {
+      if (k) put(&b, ", ");
+      if (pl_md[k] == PL_ROW) put(&b, "st[i * %du + %du]", pl_ns, pl_col[k]);
+      else if (pl_md[k] == PL_ONCE) put(&b, "vec[%du]", 1 + pl_col[k]);
+      else put(&b, "(vec[%du] + (%" PRId64 "l) * int64_t(i))", 1 + pl_col[k], pl_c[k]);
+    }
     put(&b, ");\n}\n");
     free(gl_vn); r = b.s;
   }
   free(gl_st); free(gl_order); gl_st = NULL;
   return r;
 }
+/* WHAT AN ELEMENT IS HANDED.  The loop that walks the states keeps each element's inputs, a row of words per
+   element -- but a per-pixel loop's inputs are mostly the same in every row (the picture's size, the time, the
+   uniforms) or its counter, and a 1080p frame's rows were 100 MB written and read again for 2 M pixels.  So an
+   input that is a word parameter the step passes on unchanged is kept ONCE, in a header; one the step counts on by
+   a constant is the header's first value plus that constant times the element's index (the same wrapping
+   arithmetic the step does); only the rest -- names of the chain, data, vectors -- take a row.  (LIN_PL_ROWS: every
+   input a row, as before.)  An element's value is the same whichever way it was handed. */
+static int pl_imode(const PL *L, int f, const Expr *a, int64_t *c) {
+  if (a->op != E_PARAM || a->nargs != f || a->k == L->acc || a->k < 0 || a->k >= funs[f].arity) return PL_ROW;
+  if (shape_of(a).k == 5) return PL_ROW;                     /* (data: counted, and a row's reference its own) */
+  const Expr *x = L->step->args[a->k];
+  if (x->op == E_PARAM && x->nargs == f && x->k == a->k) { *c = 0; return PL_ONCE; }
+  if (x->op == E_BIN && (x->k == LIN_OP_ADD || x->k == LIN_OP_SUB)) {
+    const Expr *p = x->a, *k = x->b;
+    if (x->k == LIN_OP_ADD && p->op == E_CONST) { const Expr *t = p; p = k; k = t; }
+    if (p->op == E_PARAM && p->nargs == f && p->k == a->k && k->op == E_CONST && k->kind == 1 && !k->box) {
+      *c = x->k == LIN_OP_ADD ? k->k : (int64_t)(0 - (uint64_t)k->k); return PL_STEP;
+    }
+  }
+  return PL_ROW;
+}
+static void pl_arg(Buf *b, int i, const char *st, const char *hd, const char *ix) {   /* input i of element ix, in C */
+  if (pl_md[i] == PL_ROW) put(b, "%s[%s * %d + %d]", st, ix, pl_ns, pl_col[i]);
+  else if (pl_md[i] == PL_ONCE) put(b, "%s[%d]", hd, pl_col[i]);
+  else put(b, "(int64_t)((uint64_t)%s[%d] + (uint64_t)%" PRId64 "LL * (uint64_t)(%s))", hd, pl_col[i], pl_c[i], ix);
+}
 static int emit_region(Buf *b, Buf *pre, const Expr *e, int par, int budget);
 static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per unit into `pre` */
   if (pl_done[f]) return 1;
   pl_done[f] = 1;
   const PL *L = &plinfo[f]; int ar = funs[f].arity, ok = 1, se = emitting; emitting = f;
-  const Expr *G = L->G; int na = L->nin; const Expr *const *GA = L->in; int inplace = G->op != E_CALL;
+  const Expr *G = L->G, *Gw = L->Gw ? L->Gw : G; int na = L->nin; const Expr *const *GA = L->in; int inplace = G->op != E_CALL;
   Buf g = nbuf(1024), w = nbuf(2048);
+  /* (see WHAT AN ELEMENT IS HANDED) */
+  int *md = calloc((size_t)na + 1, sizeof *md), *col = calloc((size_t)na + 1, sizeof *col); int64_t *cs = calloc((size_t)na + 1, sizeof *cs);
+  int NS = 0, NH = 0; static int rows = -1; if (rows < 0) rows = getenv("LIN_PL_ROWS") != NULL;
+  for (int i = 0; i < na; i++) { md[i] = rows ? PL_ROW : pl_imode(L, f, GA[i], &cs[i]); col[i] = md[i] == PL_ROW ? NS++ : NH++; }
+  /* (the modes are this loop's while it is written, and writing its element can write a loop of its own -- binary
+     trees' `iter` builds and checks a tree an element, both loops of independent steps: that one's modes replace
+     these, and are let go when it is written.  So the outer loop's are saved, set again before each use, and put
+     back at the end; measured without: bench/binarytrees.lin read a freed table and the compiler crashed) */
+  int *sv_md = pl_md, *sv_col = pl_col; int64_t *sv_c = pl_c; int sv_ns = pl_ns;
+  #define PL_MODES() (pl_md = md, pl_col = col, pl_c = cs, pl_ns = NS)
+  #define PL_MODES_BACK() (pl_md = sv_md, pl_col = sv_col, pl_c = sv_c, pl_ns = sv_ns)
+  PL_MODES();
   /* G, as a function of its arguments (their nodes stand for them while it is written) */
   put(&g, "static int64_t f%d_g(", f); for (int i = 0; i < na; i++) put(&g, "int64_t a%d, ", i); put(&g, "int d) { return ");
   fscope++;
   { int a0 = nvar; nvar += na; int *sv = malloc(sizeof *sv * (size_t)(2 * na + 1));
     for (int i = 0; i < na; i++) { Expr *a = (Expr *)GA[i]; sv[2 * i] = a->var; sv[2 * i + 1] = a->vscope; a->var = a0 + i; a->vscope = fscope; }
     put(&g, "({ "); for (int i = 0; i < na; i++) put(&g, "int64_t v%d = a%d; ", a0 + i, i);
-    ok = emitx(&g, pre, G, 1, budget - 1); put(&g, "; })");
+    ok = emitx(&g, pre, Gw, !L->Gw, budget - 1); put(&g, "; })");   /* (an element with its lets runs on a thread of its own already: its loops are its own, not folded across threads again) */
     for (int i = 0; i < na; i++) { Expr *a = (Expr *)GA[i]; a->var = sv[2 * i]; a->vscope = sv[2 * i + 1]; }
     free(sv); }
   put(&g, "; }\n");
   /* (the threads claim the elements in CHUNKS, not one by one: one atomic add an element is the threads taking a
      cache line from each other a million times over -- measured on bench/words.lin, 17 ms on one thread and 80 ms on
      four.  About sixteen claims a thread keeps uneven elements balanced, and 4096 bounds a claim's share) */
-  put(&g, "typedef struct { const int64_t *st; int64_t *g; int64_t n, next; int d; int64_t grain; } PL%d;\n", f);
+  put(&g, "typedef struct { const int64_t *st, *hd; int64_t *g; int64_t n, next; int d; int64_t grain; } PL%d;\n", f);
   put(&g, "static void *plrun%d(void *v) { PL%d *s = v; LIN_TASK_START((size_t)256 << 20);\n", f, f);
   put(&g, "  for (int64_t b; (b = __sync_fetch_and_add(&s->next, s->grain)) < s->n; ) for (int64_t i = b, e = b + s->grain < s->n ? b + s->grain : s->n; i < e; i++) s->g[i] = f%d_g(", f);
-  for (int k = 0; k < na; k++) put(&g, "s->st[i * %d + %d], ", na ? na : 1, k);
+  PL_MODES(); for (int k = 0; k < na; k++) { pl_arg(&g, k, "s->st", "s->hd", "i"); put(&g, ", "); }
   put(&g, "s->d + 1);\n  return 0; }\n");
   put(pre, "%s", g.s); free(g.s);
-  int NA = na ? na : 1;
+  /* (the rows: NS words an element; the header: NH, the same for all) */
   put(&w, "static int lin_threads_; static int lin_live;\n");
   put(&w, "static int64_t f%d_pl(", f); plistn(&w, 1, ar); put(&w, ", int d) {\n");
   put(&w, "  if (d >= dmax) return f%d(", f); plistn(&w, 0, ar); put(&w, ");\n");
-  put(&w, "  int64_t cap = 16, n = 0; int64_t *st = malloc(sizeof(int64_t) * (size_t)cap * %d);\n", NA);
+  if (NS) put(&w, "  int64_t cap = 16, n = 0; int64_t *st = malloc(sizeof(int64_t) * (size_t)cap * %d);\n", NS);
+  else put(&w, "  int64_t n = 0; int64_t *st = NULL;\n");
+  put(&w, "  int64_t hd[%d];", NH ? NH : 1);
+  for (int i = 0; i < na; i++) if (md[i] != PL_ROW) put(&w, " hd[%d] = p%" PRId64 ";", col[i], GA[i]->k);
+  put(&w, " (void)hd;\n");
   put(&w, "  { int64_t "); for (int k = 0; k < ar; k++) put(&w, "%sq%d = p%d", k ? ", " : "", k, k); put(&w, ";\n    for (;;) {\n      int64_t ");
   for (int k = 0; k < ar; k++) put(&w, "%sp%d = q%d", k ? ", " : "", k, k); put(&w, ";\n      if (%s(", L->base_then ? "" : "!");
   fscope++; ok = ok && emit_region(&w, pre, L->cond, 0, budget - 1); put(&w, ")) { ");
   for (const Expr *x = L->base; ok && x->op == E_DROP; x = x->b)   /* (the end: the rest of the state goes) */
     for (const struct Drop *d = x->drops; ok && d; d = d->next) { put(&w, "lin_drop%d(", d->fn); ok = emitx(&w, pre, d->p, 0, budget - 1); put(&w, "); "); }
   put(&w, "break; }\n");
-  put(&w, "      if (n == cap) st = realloc(st, sizeof(int64_t) * (size_t)(cap *= 2) * %d);\n", NA);
+  if (NS) put(&w, "      if (n == cap) st = realloc(st, sizeof(int64_t) * (size_t)(cap *= 2) * %d);\n", NS);
   int *bound_v = malloc(sizeof *bound_v * (size_t)(L->nchain + 1)), gdone = 0;
   /* (an element written in place reads names the loop goes on holding: what it is handed is a reference of its own,
      let go once it has run -- below) */
-  #define PL_GARGS() do { for (int i = 0; ok && i < na; i++) { int dd = inplace ? data_drop(shape_of(GA[i])) : -1; put(&w, dd >= 0 ? "      st[n * %d + %d] = lin_dup(" : "      st[n * %d + %d] = (", NA, i); ok = emit_region(&w, pre, GA[i], 0, budget - 1); put(&w, ");\n"); } gdone = 1; } while (0)
+  #define PL_GARGS() do { for (int i = 0; ok && i < na; i++) { if (md[i] != PL_ROW) continue; int dd = inplace ? data_drop(shape_of(GA[i])) : -1; put(&w, dd >= 0 ? "      st[n * %d + %d] = lin_dup(" : "      st[n * %d + %d] = (", NS, col[i]); ok = emit_region(&w, pre, GA[i], 0, budget - 1); put(&w, ");\n"); } gdone = 1; } while (0)
   for (int i = 0; ok && i < L->nchain; i++) {
     const Expr *c = L->chain[i];
     if (c->op == E_DROP) {
@@ -2329,6 +2545,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
       continue;
     }
     if (c->bind == L->Gname) { PL_GARGS(); continue; }
+    if (L->absorbed && L->absorbed[i]) continue;    /* (the element's own: see THE ELEMENT'S OWN LETS) */
     int v = nvar++; put(&w, "      int64_t v%d = ", v); ok = ok && emitx(&w, pre, c->a, 0, budget - 1); put(&w, ";\n");
     c->bind->var = v; c->bind->vscope = fscope;
   }
@@ -2343,43 +2560,69 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   free(bound_v);
   put(&w, "      "); for (int k = 0; k < ar; k++) if (k != L->acc) put(&w, "q%d = n%d; ", k, k);
   put(&w, "\n    } }\n");
-  /* every G at once: the threads and this one take states in turn */
-  put(&w, "  int64_t *g = malloc(sizeof(int64_t) * (size_t)(n + 1));\n");
-  { unsigned char *vecs = calloc((size_t)na + 1, 1); char *ker = getenv("LIN_GPU_OFF") ? NULL : gl_kernel(f, G, GA, na, vecs);   /* (see THE GPU) */
+  /* every G at once: the threads and this one take states in turn.  A fold that only pushes each element onto acc --
+     a picture's pixels, a table's rows -- is acc with room for them all made once (as its pushes would have made it,
+     a copy if it is shared), and the elements are written into it where the pushes would have put them: no array of
+     them to fold afterwards, and no vector copied as it doubles. */
+  const Expr *A = L->step->args[L->acc]; int direct = 0, vd = -1, ed = -1;
+  if (A->op == E_VOP && A->k == LIN_VOP_PUSH && A->nargs == 2 && A->args[0]->op == E_PARAM && A->args[0]->nargs == f && A->args[0]->k == L->acc &&
+      (A->args[1] == G || (L->Gname && A->args[1]->op == E_VAR && A->args[1]->bind == L->Gname)) && !getenv("LIN_PL_FOLD")) {
+    Shape vs = shape_of(A), es = vs.k == 5 && vs.dt == VEC_DT && vs.a && vs.a->n ? vs.a->s[0] : (Shape){ 0, NULL, NULL };
+    vd = vs.k == 5 && vs.dt == VEC_DT ? drop_fn(vs) : -1; ed = es.k == 5 && es.dt ? drop_fn(es) : -1;
+    direct = vd >= 0;
+  }
+  if (direct) {
+    put(&w, "  int64_t *_v = (int64_t *)p%d, _n0 = _v[0];\n", L->acc);
+    put(&w, "  if (!lin_uniq(_v) || _n0 + n > _v[1]) { int64_t _c = _n0 + n < 4 ? 4 : _n0 + n, *_w = lin_alloc(_c + 2); __builtin_memcpy(_w, _v, (size_t)(_n0 + 2) * 8); _w[1] = _c;\n");
+    put(&w, "    if (lin_uniq(_v)) lin_free(_v, _v[1] + 2); else { ");
+    if (ed >= 0) put(&w, "for (int64_t _j = 0; _j < _n0; _j++) lin_dup(_w[_j + 2]); ");
+    put(&w, "lin_drop%d((int64_t)_v); } _v = _w; }\n  int64_t *g = _v + 2 + _n0;\n", vd);
+    if (dbg) DBG("f%d's elements are written into the vector it pushes them onto\n", f);
+  } else put(&w, "  int64_t *g = malloc(sizeof(int64_t) * (size_t)(n + 1));\n");
+  PL_MODES();
+  { unsigned char *vecs = calloc((size_t)na + 1, 1); char *ker = getenv("LIN_GPU_OFF") ? NULL : gl_kernel(f, Gw, GA, na, vecs);   /* (see THE GPU) */
     if (ker) {
       uint64_t h = 1469598103934665603ULL; for (const char *c = ker; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ULL;
       Buf q = nbuf(strlen(ker) * 2 + 64);
       put(&q, "static const char f%d_gl[] = \"", f);
       for (const char *c = ker; *c; c++) { if (*c == '\n') put(&q, "\\n\"\n\""); else if (*c == '"' || *c == '\\') put(&q, "\\%c", *c); else put(&q, "%c", *c); }
-      put(&q, "\";\nstatic const unsigned char f%d_glv[] = { ", f); for (int i = 0; i < NA; i++) put(&q, "%d, ", i < na ? vecs[i] : 0); put(&q, "};\n");
+      put(&q, "\";\nstatic const unsigned char f%d_glv[] = { ", f);
+      { int any = 0; for (int i = 0; i < na; i++) if (md[i] == PL_ROW) { put(&q, "%d, ", vecs[i]); any = 1; } if (!any) put(&q, "0, "); }
+      put(&q, "};\n");
       put(pre, "%s", q.s); free(q.s);
       if (dbg) DBG("f%d's elements are a GPU kernel:\n%s", f, ker);
-      put(&w, "  int gpu = lin_gpu_map(f%d_gl, 0x%016" PRIx64 "ULL, n, %d, st, f%d_glv, g);\n", f, h, NA, f);
+      put(&w, "  int gpu = lin_gpu_map(f%d_gl, 0x%016" PRIx64 "ULL, n, %d, st, f%d_glv, g, hd, %d);\n", f, h, NS, f, NH);
       Buf dr = nbuf(64);                     /* (an argument G owns is let go where G would have) */
-      for (int i = 0; i < na && !inplace; i++) if (vecs[i] && !rc_borrowed((int)G->k, i)) { int df = data_drop(sh_par[G->k][i]); if (df >= 0) put(&dr, "lin_drop%d(st[i * %d + %d]); ", df, NA, i); }
+      for (int i = 0; i < na && !inplace; i++) if (vecs[i] && !rc_borrowed((int)G->k, i)) { int df = data_drop(sh_par[G->k][i]); if (df >= 0) put(&dr, "lin_drop%d(st[i * %d + %d]); ", df, NS, col[i]); }
       if (dr.len) put(&w, "  if (gpu) for (int64_t i = 0; i < n; i++) { %s}\n", dr.s);
       free(dr.s); free(ker);
       put(&w, "  if (!gpu) {\n");
     } else put(&w, "  {\n");
     free(vecs); }
   put(&w, "  int T = lin_threads_ > 0 ? lin_threads_ : 1; int64_t gr = n / ((int64_t)T * 16); gr = gr < 1 ? 1 : gr > 4096 ? 4096 : gr;\n");
-  put(&w, "  PL%d s = { st, g, n, 0, d, gr }; pthread_t t[T]; int nt = 0;\n", f);
+  put(&w, "  PL%d s = { st, hd, g, n, 0, d, gr }; pthread_t t[T]; int nt = 0;\n", f);
   {                                     /* (counted: what the threads are given, frozen -- they may share blocks, and no count of them is taken again) */
     Buf sh = nbuf(64);
-    for (int i = 0; i < na; i++) { const Expr *ga = GA[i]; while (ga->op == E_DUP || ga->op == E_AFTER) ga = ga->a; int sf = rc_share_fn(shape_of(ga)); if (sf >= 0) { put(&sh, "lin_%s%d(st[i * %d + %d]); ", rc_mark, sf, NA, i); } }
+    for (int i = 0; i < na; i++) { const Expr *ga = GA[i]; while (ga->op == E_DUP || ga->op == E_AFTER) ga = ga->a; int sf = rc_share_fn(shape_of(ga)); if (sf >= 0 && md[i] == PL_ROW) { put(&sh, "lin_%s%d(st[i * %d + %d]); ", rc_mark, sf, NS, col[i]); } }
     if (sh.len) put(&w, "  if (T > 1 && n > 1) for (int64_t i = 0; i < n; i++) { %s}\n", sh.s);
     free(sh.s);
   }
   put(&w, "  for (int k = 1; k < T && k < n; k++) { if (__sync_add_and_fetch(&lin_live, 1) > 2 * T) { __sync_sub_and_fetch(&lin_live, 1); break; }\n");
   put(&w, "    if (pthread_create(&t[nt], &attr, plrun%d, &s)) { __sync_sub_and_fetch(&lin_live, 1); break; } nt++; }\n", f);
   put(&w, "  for (int64_t b; (b = __sync_fetch_and_add(&s.next, gr)) < n; ) for (int64_t i = b, e = b + gr < n ? b + gr : n; i < e; i++) g[i] = f%d_g(", f);
-  for (int k = 0; k < na; k++) put(&w, "st[i * %d + %d], ", NA, k);
+  PL_MODES(); for (int k = 0; k < na; k++) { pl_arg(&w, k, "st", "hd", "i"); put(&w, ", "); }
   put(&w, "d + 1);\n  for (int k = 0; k < nt; k++) { pthread_join(t[k], 0); __sync_sub_and_fetch(&lin_live, 1); }\n  (void)LIN_JOINED;\n  }\n");
   if (inplace) {                                         /* (the elements' own references, let go) */
     Buf dr = nbuf(64);
-    for (int i = 0; i < na; i++) { int dd = data_drop(shape_of(GA[i])); if (dd >= 0) put(&dr, "lin_drop%d(st[i * %d + %d]); ", dd, NA, i); }
+    for (int i = 0; i < na; i++) { int dd = data_drop(shape_of(GA[i])); if (dd >= 0 && md[i] == PL_ROW) put(&dr, "lin_drop%d(st[i * %d + %d]); ", dd, NS, col[i]); }
     if (dr.len) put(&w, "  for (int64_t i = 0; i < n; i++) { %s}\n", dr.s);
     free(dr.s);
+  }
+  if (direct) {
+    put(&w, "  _v[0] = _n0 + n;\n  free(st);\n  return (int64_t)_v;\n}\n");
+    put(pre, "%s", w.s); free(w.s); free(md); free(col); free(cs); PL_MODES_BACK();
+    emitting = se;
+    return ok;
   }
   /* the fold, in order (A reads only acc and G) */
   int gv = nvar++;
@@ -2389,9 +2632,11 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   ok = ok && emit_region(&w, pre, L->step->args[L->acc], 0, budget - 1);
   Gx->var = sv; Gx->vscope = ss; if (L->Gname) ((Expr *)L->Gname)->var = -1;
   put(&w, ";\n  }\n  free(st); free(g);\n  return acc;\n}\n");
-  put(pre, "%s", w.s); free(w.s);
+  put(pre, "%s", w.s); free(w.s); free(md); free(col); free(cs); PL_MODES_BACK();
   emitting = se;
   return ok;
+  #undef PL_MODES
+  #undef PL_MODES_BACK
 }
 static Shape shape_of(const Expr *e);
 static Shape **sh_fld; static int64_t sh_nctor;
@@ -2448,6 +2693,78 @@ static int emit_ixu(Buf *b, Buf *pre, const Expr *e, const Expr *K, const Expr *
   put(b, "; if (!_r || _n != v%d) _o[v%d + %d] = _n; %s(int64_t)_o%s; })", ov, kv, off, tp ? "LIN_PUT(dst, " : "", tp ? ")" : ""); return 1;
 }
 static int emit_fn_body(Buf *fb, Buf *pre, const Expr *body) { put(fb, "return "); return emit_region(fb, pre, body, 0, 4096); }
+/* A VECTOR'S WORDS, HANDED OVER AS THEY ARE.  A turn's call is made with a list of words (a game's frame), and a
+   picture goes into that list a pixel a cell: the library walks its vector from the end, consing each element onto
+   the rest -- `f v i r = if i == 0 then r else f v (i-1) (cons (aget v (i-1)) r)` -- and the driver walks the cells
+   straight back into words (part_words).  Measured: at 1080p that was 2 M cells built and read, 20 ms of a 26 ms
+   frame.  So where the unit makes the call's words (flat_unit: a turn's ARGS part, whose list nothing but
+   part_words reads) and such a walk is the TAIL of the list it answers, the call is not made: the list's tail is a
+   note -- a pointer tagged 2, to {v, i, r}, holding a reference of its own to v -- and part_words copies v's first i
+   words where the cells would have been, then goes on with r.  The words are the same, in the same order. */
+static int flat_unit; static unsigned char *vl_mark; static int vl_cap;
+static const Expr *vl_sk(const Expr *e) {
+  for (;;) { if (e->op == E_DUP || e->op == E_AFTER) e = e->a; else if (e->op == E_DROP) e = e->b; else return e; }
+}
+static const Expr *vl_rv(const Expr *e) {           /* (through counts, and names to what they name) */
+  e = vl_sk(e);
+  for (int k = 0; e->op == E_VAR && e->bind && e->bind->op == E_LET && k < eid; k++) e = vl_sk(e->bind->a);
+  return e;
+}
+static int vl_p(const Expr *e, int g, int k) { e = vl_rv(e); return e->op == E_PARAM && e->nargs == g && e->k == k; }
+static int vl_c(const Expr *e, int64_t c) { e = vl_rv(e); return e->op == E_CONST && !e->box && e->k == c; }
+static int vl_dec(const Expr *e, int g, int k) { e = vl_rv(e); return e->op == E_BIN && e->k == LIN_OP_SUB && vl_p(e->a, g, k) && vl_c(e->b, 1); }
+static int vl_fun(int g, int *kv, int *ki, int *kr) {   /* is g the walk above? its parameters' places */
+  if (g < 0 || g >= nfun || !funs[g].body || funs[g].arity != 3 || (g < lifted && nfv[g]) || !cell_cons || !sh_par) return 0;
+  const Expr *B = vl_sk(funs[g].body);
+  while (B->op == E_LET) B = vl_sk(B->b);
+  if (B->op != E_IF) return 0;
+  const Expr *c = vl_rv(B->a);
+  if (c->op != E_BIN || c->k != LIN_OP_EQ) return 0;
+  int i = -1; for (int k = 0; k < 3; k++) if ((vl_p(c->a, g, k) && vl_c(c->b, 0)) || (vl_p(c->b, g, k) && vl_c(c->a, 0))) i = k;
+  if (i < 0) return 0;
+  const Expr *base = vl_sk(B->b), *rec = vl_sk(B->c);
+  while (base->op == E_LET) base = vl_sk(base->b);
+  while (rec->op == E_LET) rec = vl_sk(rec->b);
+  int r = -1; for (int k = 0; k < 3; k++) if (k != i && vl_p(base, g, k)) r = k;
+  if (r < 0 || rec->op != E_CALL || rec->k != g || rec->nargs != 3) return 0;
+  int v = 3 - i - r;
+  if (!vl_p(rec->args[v], g, v) || !vl_dec(rec->args[i], g, i)) return 0;
+  const Expr *cell = vl_rv(rec->args[r]);
+  if (cell->op != E_CTOR || cell->ci != cell_cons || cell->nargs != 2 || !vl_p(cell->args[1], g, r)) return 0;
+  const Expr *get = vl_rv(cell->args[0]);
+  if (get->op != E_VOP || get->k != LIN_VOP_GET || get->nargs != 2 || !vl_p(get->args[0], g, v) || !vl_dec(get->args[1], g, i)) return 0;
+  if (!gl_vec(sh_par[g][v])) return 0;               /* (a vector of words: its words are the list's) */
+  *kv = v; *ki = i; *kr = r; return 1;
+}
+static int vl_sites(const Expr *e, int g, unsigned char *seen) {   /* the calls of g in e */
+  if (!e || seen[e->id]) return 0;
+  seen[e->id] = 1;
+  int n = e->op == E_CALL && e->k == g;
+  n += vl_sites(e->a, g, seen) + vl_sites(e->b, g, seen) + (e->op != E_CTOR ? vl_sites(e->c, g, seen) : 0);
+  for (int i = 0; e->args && i < e->nargs; i++) n += vl_sites(e->args[i], g, seen);
+  return n;
+}
+static const Expr *vl_entry;
+static int vl_once(int g) {                          /* is g called once in the whole unit (and not by itself)? */
+  unsigned char *seen = calloc((size_t)eid + 1, 1);
+  int n = vl_sites(vl_entry, g, seen);
+  for (int i = 0; i < nfun && n <= 1; i++) n += vl_sites(funs[i].body, g, seen);
+  free(seen); return n == 1;
+}
+static void vl_tail(const Expr *e, int depth) {     /* mark the walks that are the tail of the list e answers */
+  for (; depth < eid; depth++) {
+    e = vl_sk(e);
+    if (e->op == E_LET) { e = e->b; continue; }
+    if (e->op == E_IF) { vl_tail(e->b, depth + 1); e = e->c; continue; }
+    if (e->op == E_MATCH) { for (int i = 0; i < e->nargs; i++) vl_tail(e->args[i], depth + 1); return; }
+    if (e->op == E_SPEC) { e = e->b; continue; }
+    if (e->op == E_CTOR && e->ci == cell_cons && e->nargs == 2) { e = e->args[1]; continue; }
+    int kv, ki, kr;
+    if (e->op == E_CALL && vl_fun((int)e->k, &kv, &ki, &kr) && e->id < vl_cap) { vl_mark[e->id] = 1; DBG("the list's tail from f%" PRId64 " handed over as its vector's words\n", e->k); }
+    else if (e->op == E_CALL && e->k >= 0 && e->k < nfun && funs[e->k].body && !(e->k < lifted && nfv[e->k]) && vl_once((int)e->k)) { e = funs[e->k].body; continue; }   /* (the one call of a function: its tail is ours) */
+    return;
+  }
+}
 static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
   int tp = tailpos; tailpos = 0;
   if (budget <= 0) return 0;
@@ -2698,6 +3015,13 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
     for (int i = 0; i < e->nargs; i++) { if (i) put(b, ", "); if (!emitx(b, pre, e->args[i], par, budget - 1)) return 0; }
     put(b, ")"); return 1;
   case E_CALL:
+    if (vl_mark && e->id < vl_cap && vl_mark[e->id]) {   /* (see A VECTOR'S WORDS, HANDED OVER AS THEY ARE) */
+      int kv, ki, kr; vl_fun((int)e->k, &kv, &ki, &kr);
+      put(b, "({ int64_t *_b = lin_alloc(3); _b[0] = lin_dup("); if (!emit_arg(b, pre, e, kv, 0, budget - 1)) return 0;
+      put(b, "); _b[1] = ("); if (!emit_arg(b, pre, e, ki, 0, budget - 1)) return 0;
+      put(b, "); _b[2] = ("); if (!emit_arg(b, pre, e, kr, 0, budget - 1)) return 0;
+      put(b, "); (int64_t)_b | 2; })"); return 1;
+    }
     { int calls = 0, entry = par && emitting == -1 && e->k != 0;   /* (the entry: any call's independent loops) */
       plpar = par && (e->k != 0 || emitting == -1);   /* (f0 has its own parallel copy, but the entry may fold it) */
       par = par && e->k == 0;                      /* only the entry function has a parallel version */
@@ -3204,7 +3528,7 @@ static int compile_body_spec(int G, Env *outer, V **known) {
   if (known) { funs[fid].known = A(sizeof(V *) * (size_t)(ar ? ar : 1)); memcpy(funs[fid].known, known, sizeof(V *) * (size_t)ar); }
   funs[fid].arity = ar;
   if (ar == 0) { fail("a function with no parameters"); return -1; }
-  Env *env = A(sizeof *env); env->lam = G; V *self = mkv(V_SELF); self->lam = fid; env->t = ready(self); env->next = outer;
+  Env *env = A(sizeof *env); env->lam = G; V *self = mkv(V_SELF); self->lam = fid; env->t = ready(self); env->next = outer; env->bar = 1;
   funs[fid].pnode = A(sizeof(Expr *) * (size_t)ar);
   for (int i = 0; i < ar; i++) {
     Env *e = A(sizeof *e); e->lam = params[i]; V *s = mkv(V_SYM); s->e = mke(E_PARAM, 1); s->e->k = i; s->e->nargs = fid;
@@ -4366,7 +4690,7 @@ static const char *DATA_RT =
   "#include <setjmp.h>\n#include <stdlib.h>\n#include <stdio.h>\n"
   "#define LIN_TLS __thread __attribute__((tls_model(\"initial-exec\")))\n"
   "extern LIN_TLS jmp_buf lin_jb; extern LIN_TLS char *lin_stack_lo; int lin_fn_aborted;\n"
-  "extern int lin_gpu_map(const char *, uint64_t, int64_t, int, const int64_t *, const unsigned char *, int64_t *);\n"
+  "extern int lin_gpu_map(const char *, uint64_t, int64_t, int, const int64_t *, const unsigned char *, int64_t *, const int64_t *, int);\n"
   "extern LIN_TLS int64_t *lin_hp, *lin_he; static int64_t lin_used; static void **lin_ch; static int lin_nch, lin_cch; \n"
   "static pthread_mutex_t lin_chm = PTHREAD_MUTEX_INITIALIZER;\n"
   /* A CHUNK POOL.  A task's thread ends with most of its chunk unused; the rest is put here for the next thread, so
@@ -5220,6 +5544,8 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
       }
       Buf b = nbuf(4096), fb = nbuf(4096), pre = nbuf(1024), pb = nbuf(1024);
       lift();
+      vl_mark = NULL; vl_cap = 0;
+      if (flat_unit && unit_data && !getenv("LIN_FLAT_VEC_OFF")) { cells_init(); vl_cap = eid + 1; vl_mark = A((size_t)vl_cap); vl_entry = entry; vl_tail(entry, 0); }
       for (int i = 0; i < nfun; i++) { put(&fb, "static int64_t f%d(", i); plistn(&fb, 1, funs[i].arity); fv_params(&fb, i, 1, funs[i].arity > 0); put(&fb, ");\n"); }
       int ok = 1;
       unsigned char *hd = A((size_t)nfun + 1);         /* which functions get a destination-passing form */
@@ -6728,7 +7054,9 @@ static int step_part(Net *n, int holder, Port arg, int an, int part, StepPart *o
   int rm = root_mode; root_mode = 0; cx_n = 0;
   Port ap[2] = { arg, arg }; int ann[2] = { an, 1 }, car = part == SP_CONT ? 2 : 1;
   failed = 0; fuel = 1000000;                           /* (the arity reads a returned constructor's marker: an evaluation) */
+  flat_unit = part == SP_ARGS;                         /* (its list is read by part_words alone) */
   Compiled *c = fun_arity(G.node) == car ? compile_pref(n, G.node, ap, ann, car) : NULL;
+  flat_unit = 0; vl_mark = NULL; vl_cap = 0;
   root_mode = rm;
   net_link(n, (Port){holder, 0}, W(n, (Port){As.node, 0}), 0);   /* (the step back on its holder) */
   n->wire[As.node * 3] = NONE;                          /* (the wrapper is garbage now: the sweep takes it) */
@@ -6806,6 +7134,12 @@ static int64_t *part_words(StepPart *p, int64_t r, int64_t *len) {
     v = malloc(sizeof *v * (size_t)cap);
     for (int64_t w = r;;) {
       const int64_t *f;
+      if ((w & 7) == 2) {                             /* (a vector's words: A VECTOR'S WORDS, HANDED OVER AS THEY ARE) */
+        const int64_t *nb = (const int64_t *)(w & ~(int64_t)7), *vv = (const int64_t *)nb[0];
+        int64_t m = nb[1] < 0 ? 0 : nb[1] > vv[0] ? vv[0] : nb[1];
+        if (k + m > cap) { while (k + m > cap) cap *= 2; v = realloc(v, sizeof *v * (size_t)cap); }
+        memcpy(v + k, vv + 2, sizeof *v * (size_t)m); k += m; w = nb[2]; continue;
+      }
       if (w & 1) { if ((w >> 1) != cell_nil->i) { free(v); v = NULL; } break; }
       if (!w) { free(v); v = NULL; break; }
       const int64_t *blk = (const int64_t *)w;

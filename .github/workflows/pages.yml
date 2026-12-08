@@ -31,7 +31,7 @@ jobs:
           version: 4.0.10
       - name: WebAssembly build, the games' units compiled ahead
         run: |
-          LINDEN_FRAMES=300 bash web/build.sh -o web/dist examples/linden/wisps.lin examples/linden/leaves.lin examples/linden/garden.lin examples/linden/three.lin examples/linden/courtyard.lin
+          LINDEN_FRAMES=300 bash web/build.sh -o web/dist examples/linden/wisps.lin examples/linden/leaves.lin examples/linden/garden.lin examples/linden/three.lin examples/linden/courtyard.lin examples/linden/nebula.lin examples/linden/mandel.lin examples/linden/marcher.lin
           mkdir -p _site && cp web/index.html web/linden.html web/coi.js _site/ && cp -r web/dist _site/dist
       - name: The build runs (node)
         run: |
@@ -46,6 +46,13 @@ jobs:
         run: |
           for mt in 0 1; do LIN_WEB_MT=$mt LINDEN_FRAMES=6 LINDEN_PPM=/tmp/court-$mt.ppm node web/run.mjs web/dist examples/linden/courtyard.lin; done
           cmp /tmp/court-0.ppm /tmp/court-1.ppm
+      - name: The shaders draw at the size asked, the same with threads as without (node)
+        run: |
+          for g in nebula mandel marcher; do
+            for mt in 0 1; do LIN_WEB_MT=$mt LINDEN_FRAMES=3 LINDEN_RES=192x108 LINDEN_PPM=/tmp/$g-$mt.ppm node web/run.mjs web/dist examples/linden/$g.lin; done
+            cmp /tmp/$g-0.ppm /tmp/$g-1.ppm
+            head -c 20 /tmp/$g-0.ppm | tr '\n' ' ' | grep -q '^P6 192 108 '
+          done
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

@@ -111,9 +111,18 @@ static int fan_encloses(const Net *n, int fan, int at) {
    walking on to see it cost the walk every fan behind: a call's binder shared by every later call is one
    fan-in per call, and a lazy left fold read across all of them on each addition (#43). */
 static int fw_stop;
+/* A CHOSEN COPY IS CHOSEN FOR EVERY WALK.  The plain walk does not cross a fan -- a spine reached through one stands
+   for one value (cell_layer) -- but a fan the reader has CHOSEN is no guess, and the plain walk takes that copy as
+   the crossing walk does.  Measured: `(fmul (fcos (i2f i)) K)` in a loop body the recursion copies.  The fold split
+   the fmul per copy (op_split) and read each copy's operand under its choice, but the operand list's cell, at the
+   chosen fan-in, was read by the plain walk, which went back out of the fan: no value, so the fold went to the soft
+   float's pure-Lin body, and one copy's `(add X X)` gave X + 0 where the compiled code gives 2X.  An unchosen fan is
+   still not crossed, and not named here either: naming it split redexes the plain readers had always left whole
+   (measured: test/fuzz_net.py's program 45 then read a discarded node). */
 static inline Port fstep(Net *n, Port q, int cross) {
-  if (!cross || q.port != 0) return wr(n, (Port){q.node, 0});
+  if (q.port != 0) return wr(n, (Port){q.node, 0});
   for (int i = fch_n - 1; i >= 0; i--) if (fch_node[i] == q.node) return wr(n, (Port){q.node, fch_port[i]});
+  if (!cross) return wr(n, (Port){q.node, 0});
   lin_fan_ambiguous++;
   if (lin_fan_undecided < 0) lin_fan_undecided = q.node;
   if (lin_read_at >= 0 && !fan_encloses(n, q.node, lin_read_at)) { lin_read_crossed = 1; fw_stop = 1; return q; }

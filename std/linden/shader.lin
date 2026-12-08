@@ -1,0 +1,43 @@
+; ==============================================================================
+; shader.lin -- a per-pixel shader in a Linden window, at the window's own size
+; ------------------------------------------------------------------------------
+; The shader itself -- the pixel function, the helpers it is written with, and the loop
+; that asks it for every pixel -- is the standard library's (std/shader.lin, which this
+; loads: its names are here too).  This file is what puts it in a window:
+;
+;     (define px (\w (\h (\t (\a (\b (\c (\x (\y
+;       (shader.rgb (fdiv (i2f x) (i2f w)) (fdiv (i2f y) (i2f h)) (shader.wave t))))))))))))
+;     (shader.run px)
+;
+; at whatever size the window is, up to 4K (a frame of size 0 0 is the window's: see
+; linden.lin), t in seconds (the frame count / 60, so a replay is exact).
+;
+;   (run px)                         the shader, full window, animated
+;   (run_with px control start)      a b c from the keys: control is (\u (\keys u'))
+;                                    over (uniforms a b c); see examples/linden/mandel.lin
+;   (layer px w h t a b c r)         the shader as a frame command (an image at 0 0)
+;
+; The picture's words reach the window without being built into a list a pixel at a
+; time (std/drivers/fn.c, A VECTOR'S WORDS, HANDED OVER AS THEY ARE).
+; ==============================================================================
+(load "std/linden/linden.lin")
+(load "std/shader.lin")
+
+(namespace shader)
+
+(define layer (\px (\w (\h (\t (\a (\b (\c (\r (linden.image 0 0 w h (shader.pixels px w h t a b c) r))))))))))
+
+; ---- games ----
+(datatype uniforms (uniforms (a float) (b float) (c float)))
+(datatype view (view (w num) (h num) (frame num) (u uniforms)))
+(define time (\frame (fmul (i2f frame) 0.016666666666666666)))
+(define draw (\px (\v (match v ((view w h k u) (match u ((uniforms a b c)
+  (linden.frame 0 0 (shader.layer px w h (shader.time k) a b c nil)))))))))
+(define run_with (\px (\control (\start
+  (linden.game (shader.draw px)
+    (\v (\keys (match v ((view w h k u) (view (linden.width keys) (linden.height keys) (add k 1) (control u keys))))))
+    (view 0 0 0 start))))))
+(define run (\px (shader.run_with px (\u (\keys u)) (uniforms 0.0 0.0 0.0))))
+
+(namespace _)
+(export shader)

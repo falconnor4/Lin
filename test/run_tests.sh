@@ -202,6 +202,24 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_3d.sh"; cat "$L3_LOG"
 fi
 rm -f "$L3_LOG"
+# Tier 2.7961: per-pixel Lin shaders (std/linden/shader.lin): three examples at two window sizes, each picture the
+# window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
+LS_LOG=$(mktemp)
+if bash test/linden_shader.sh "$LIN_BIN" >"$LS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 26)); echo "PASS test/linden_shader.sh ($(tail -1 "$LS_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_shader.sh"; cat "$LS_LOG"
+fi
+rm -f "$LS_LOG"
+# Tier 2.7962: std/shader.lin without an engine -- its picture compiled equals the net's by every loop form (rows or
+# a header, fold or written in place), and lets ten deep compile in bounded memory (test/std_shader.sh).
+SS_LOG=$(mktemp)
+if bash test/std_shader.sh "$LIN_BIN" >"$SS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/std_shader.sh ($(tail -1 "$SS_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/std_shader.sh"; cat "$SS_LOG"
+fi
+rm -f "$SS_LOG"
 # Linden's 3D engine: the courtyard bakes its light field in Lin, uploads its world and renders at LINDEN_RES; the
 # light field carries the walls' colours onto the sand (test/linden_courtyard.sh).
 LC_LOG=$(mktemp)
@@ -376,6 +394,30 @@ else
   fail=$((fail+1)); echo "FAIL test/print_functions.sh"; cat "$PF_LOG"
 fi
 rm -f "$PF_LOG"
+
+# ----------------------------------------------------------------------------
+# Tier 2.809: a foreign call's value (fsin, fcos, fpow ...) in a loop body is each copy's own, on the net as
+# compiled (test/ffi_copies.sh).
+# ----------------------------------------------------------------------------
+FC_LOG=$(mktemp)
+if bash test/ffi_copies.sh "$LIN_BIN" >"$FC_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/ffi_copies.sh ($(tail -1 "$FC_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/ffi_copies.sh"; cat "$FC_LOG"
+fi
+rm -f "$FC_LOG"
+
+# ----------------------------------------------------------------------------
+# Tier 2.8095: a loop of independent steps whose element holds such loops compiles and answers as the net does
+# (test/pl_nested.sh; bench/binarytrees.lin crashed the compiler).
+# ----------------------------------------------------------------------------
+PN_LOG=$(mktemp)
+if bash test/pl_nested.sh "$LIN_BIN" >"$PN_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/pl_nested.sh ($(tail -1 "$PN_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/pl_nested.sh"; cat "$PN_LOG"
+fi
+rm -f "$PN_LOG"
 
 # ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).

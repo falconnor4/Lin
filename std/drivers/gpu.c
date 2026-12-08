@@ -317,12 +317,14 @@ static VkPipeline k_pipeline(const char *src, uint64_t key) {
   k->bad = 0; return k->pipe;
 }
 static pthread_mutex_t k_mu = PTHREAD_MUTEX_INITIALIZER;
-int lin_gpu_kernel(const char *src, uint64_t key, int64_t n, int na, const int64_t *st, const unsigned char *vecs, int64_t *out) {
+/* st: n rows of na words (na may be 0: every input is in the header); hd: nh words every row shares, which go first
+   in the vectors' buffer (vec[1..nh]), the vectors after them */
+int lin_gpu_kernel(const char *src, uint64_t key, int64_t n, int na, const int64_t *st, const unsigned char *vecs, int64_t *out, const int64_t *hd, int nh) {
   pthread_mutex_lock(&k_mu);
   int ok = 0;
-  if (n <= 0 || na <= 0 || !k_init()) goto done;
+  if (n <= 0 || na < 0 || nh < 0 || !k_init()) goto done;
   /* the vectors: one per argument that is one, the same in every row (else not this kernel's: 0) */
-  int64_t vw = 1;                                               /* (word 0 is unused: no offset is 0) */
+  int64_t vw = 1 + nh;                                          /* (word 0 is unused: no offset is 0) */
   for (int j = 0; j < na; j++) if (vecs[j]) {
     for (int64_t i = 1; i < n; i++) if (st[i * na + j] != st[j]) goto done;
     vw += ((const int64_t *)st[j])[0] + 1;
@@ -331,10 +333,11 @@ int lin_gpu_kernel(const char *src, uint64_t key, int64_t n, int na, const int64
   if ((uint64_t)n * (uint64_t)na >= (1ull << 31) || (uint64_t)vw >= (1ull << 31) || (uint64_t)n >= (1ull << 31)) goto done;
   VkPipeline pipe = k_pipeline(src, key);
   if (!pipe) goto done;
-  if (!buf_need(&k_st, (VkDeviceSize)(n * na) * 8) || !buf_need(&k_out, (VkDeviceSize)n * 8) || !buf_need(&k_vec, (VkDeviceSize)vw * 8)) goto done;
-  int64_t *S = k_st.map, *Vv = k_vec.map, at = 1;
-  memcpy(S, st, (size_t)(n * na) * 8);
+  if (!buf_need(&k_st, (VkDeviceSize)(n * na + 1) * 8) || !buf_need(&k_out, (VkDeviceSize)n * 8) || !buf_need(&k_vec, (VkDeviceSize)vw * 8)) goto done;
+  int64_t *S = k_st.map, *Vv = k_vec.map, at = 1 + nh;
+  if (na) memcpy(S, st, (size_t)(n * na) * 8);
   Vv[0] = 0;
+  if (nh) memcpy(Vv + 1, hd, (size_t)nh * 8);
   for (int j = 0; j < na; j++) if (vecs[j]) {
     const int64_t *v = (const int64_t *)st[j]; int64_t len = v[0];
     Vv[at] = len; memcpy(&Vv[at + 1], v + 2, (size_t)len * 8);

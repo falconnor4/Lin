@@ -1,0 +1,52 @@
+; ==============================================================================
+; mandel.lin -- a deep zoom into the Mandelbrot set, at the window's resolution
+; ------------------------------------------------------------------------------
+; Each pixel iterates z := z^2 + c until it escapes and is coloured by how long it
+; took, smoothly (the fractional count from log2 log2 |z|^2, written in Lin in
+; std/linden/shader.lin), through a cosine palette.  The view is three uniforms --
+; the centre and the zoom -- that the keys move: the pixel function is handed them.
+;
+;   arrows   move          A / B   zoom in / out
+;   (left alone, it dives into the seahorse valley by itself)
+;
+;   Run (from the repository root):  make linden && ./lin examples/linden/mandel.lin
+;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_RES=1920x1080 LINDEN_FRAMES=3 LINDEN_PPM=mandel.ppm ./lin ...
+; ==============================================================================
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(load "std/linden/shader.lin")
+
+; z := z^2 + c, from z = c: the smooth escape count, or -1000 inside the set
+(define orbit (\cx (\cy (\zx (\zy (\n (\most
+  (let ((xx (fmul zx zx)) (yy (fmul zy zy)))
+    (if (fgt (fadd xx yy) 256.0)
+      (fsub (i2f n) (shader.log2 (shader.log2 (fadd xx yy))))
+      (if (eq n most) -1000.0
+        (orbit cx cy (fadd (fsub xx yy) cx) (fadd (fmul 2.0 (fmul zx zy)) cy) (add n 1) most)))))))))))
+
+; a: centre x, b: centre y, c: zoom (the view is e^-c tall)
+(define px (\w (\h (\t (\a (\b (\c (\x (\y
+  (let ((s (fdiv (shader.exp (fneg c)) (i2f h))))
+  (let ((cx (fadd a (fmul s (fsub (i2f x) (fmul 0.5 (i2f w))))))
+        (cy (fadd b (fmul s (fsub (i2f y) (fmul 0.5 (i2f h)))))))
+  (let ((k (orbit cx cy cx cy 0 (add 200 (f2i (fmul 40.0 c))))))
+    (if (flt k -100.0) 0
+      (let ((u (fadd (fmul 0.09 (fsqrt (fmax 0.0 (fadd k 3.0)))) (fmul 0.02 t))))
+        (shader.rgb (shader.palette u 0.5 0.5 1.0 0.0)
+                    (shader.palette u 0.5 0.5 1.0 0.15)
+                    (shader.palette u 0.5 0.5 1.0 0.3))))))))))))))))
+
+(define target_x -0.743643887037158704752191506114774)
+(define target_y 0.131825904205311970493132056385139)
+
+(define control (\u (\keys (match u ((shader.uniforms a b c)
+  (let ((s (fmul 0.02 (shader.exp (fneg c)))))
+  (let ((dx (fsub (if (linden.down keys linden.key_right) s 0.0) (if (linden.down keys linden.key_left) s 0.0)))
+        (dy (fsub (if (linden.down keys linden.key_down) s 0.0) (if (linden.down keys linden.key_up) s 0.0)))
+        (dz (fsub (if (linden.down keys linden.key_a) 0.03 0.0) (if (linden.down keys linden.key_b) 0.03 0.0))))
+    (if (eq (band keys 63) 0)
+      ; alone: drift towards the valley and dive (to a zoom of e^-28, where doubles run out)
+      (shader.uniforms (shader.mix a target_x 0.04) (shader.mix b target_y 0.04) (fmin 28.0 (fadd c 0.01)))
+      (shader.uniforms (fadd a dx) (fadd b dy) (shader.clamp (fadd c dz) -1.0 30.0))))))))))
+
+(shader.run_with px control (shader.uniforms -0.6 0.0 -0.9))

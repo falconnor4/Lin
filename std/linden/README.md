@@ -21,7 +21,9 @@ Gaussian splats on a checkered ground, rendered per pixel by a shader written in
 Lin that runs on the GPU (see [3D, and the GPU](#3d-and-the-gpu)).
 `examples/linden/garden.lin` uses sprites (pixel art and a PNG) and sound, and
 [docs/linden-tutorial.md](../../docs/linden-tutorial.md) builds it up from an empty
-file: start there for your first game.
+file: start there for your first game. `examples/linden/nebula.lin`,
+`mandel.lin` and `marcher.lin` are per-pixel shaders that draw at the window's
+own size, up to 4K (see [Shaders at the window's size](#shaders-at-the-windows-size)).
 
 ## Files
 
@@ -32,6 +34,7 @@ the games are in [`examples/linden/`](../../examples/linden).
 |------|----------|
 | `linden.lin` | The Lin side: `game`, `run`, `game_rewind`, the drawing commands, keys and mouse |
 | `linden.c` | The plugin: a rasteriser into a `0xRRGGBB` buffer, shown in a window, a PPM file or a canvas |
+| `shader.lin` | A per-pixel shader in a window at the window's size: `shader.run`, `run_with`, `layer` (the shader itself, and its helpers, are `std/shader.lin`) |
 | `linden3d.lin` | The 3D engine, Lin side (`l3.`): scene commands, mesh builders, the light-field bake |
 | `linden3d.c` | The 3D renderer: a threaded rasteriser, shadows, the light field, fog, bloom, tone mapping |
 | `dev.sh` | The development loop: edit a running game and keep its world (below) |
@@ -160,6 +163,17 @@ load native code at run time), links Linden in, and copies the game into
 frame of the game per animation frame, with the keyboard, a gamepad, on-screen
 touch buttons (on touch screens) and the mouse as input. Sound starts with the
 Start button, since browsers only play it after a click.
+
+The picture fills the window. A game that draws `frame 0 0` is drawn at the
+resolution the page chooses: the window's size in display pixels times a
+fraction (a quarter, a half, all of it), or 3840x2160 whatever the window
+(the "4K" choice). On "auto" the page picks the fraction that keeps a frame of
+Lin between 20 and 45 ms, lower when frames are slow and higher when there is
+room. The page tells the engine with `linden_resize`, and the game reads the size
+from its keys (`width`, `height`). A game of a fixed size is scaled up whole and
+letterboxed. The frame buffer goes to the screen as a WebGL texture, so no pass
+over the pixels runs in JavaScript. `F` is full screen, `H` hides the panel, and
+`linden.html?game=nebula` opens on a game.
 
 The build makes two engines: `lin.js`, on one thread, and `lin-mt.js`, which
 splits a compiled loop such as `three.lin`'s per-pixel shader across Web Workers.
@@ -357,6 +371,80 @@ compile from the cache and 0.5 s to run. Four things made the difference:
 Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
 a compiled kernel), dynamic objects as meshes and the static world as Gaussian
 splats, and the engine moving into Lin's standard library.
+
+## Shaders at the window's size
+
+A per-pixel shader is a Lin function of one pixel. The standard library's
+`std/shader.lin` holds what a shader is written with and the loop that asks it
+for every pixel (`shader.pixels`, see [the standard library](../../docs/stdlib.md#shader)).
+It needs no engine. `std/linden/shader.lin` loads it and draws its picture at the
+window's resolution, whatever that is:
+
+```scheme
+(load "std/linden/shader.lin")
+(define px (\w (\h (\t (\a (\b (\c (\x (\y
+  (shader.rgb (fdiv (i2f x) (i2f w)) (fdiv (i2f y) (i2f h)) (shader.wave t))))))))))))
+(shader.run px)
+```
+
+`w` and `h` are the picture's size, `t` the time in seconds, `x` and `y` the
+pixel. `a`, `b` and `c` are three floats of the program's own (uniforms, as a GPU
+shader has them): `(shader.run_with px control start)` moves them from the keys,
+where `control` is `(\u (\keys u'))` over `(shader.uniforms a b c)`. Values that
+change from frame to frame reach the pixel function as these arguments rather
+than through a closure: a closure over the state would make the per-pixel loop
+one with free variables, which the compiler runs one pixel at a time.
+
+The library has the helpers a shader needs, all written so that they run in a
+kernel: `mix`, `clamp`, `smoothstep`, `len2`/`len3`/`dot3`, `exp` and `log2` in
+Lin (and `powf` from them), value `noise` and `fbm`, a cosine `palette`, a filmic
+`tone` curve and `rgb`.
+
+The examples:
+
+| Example | What it draws |
+|---------|---------------|
+| `nebula.lin` | Domain-warped fractal noise: gas, dust lanes and stars, tone mapped |
+| `mandel.lin` | The Mandelbrot set, smoothly coloured. The arrows move, A and B zoom, and left alone it dives into the seahorse valley |
+| `marcher.lin` | A raymarched scene (a melted sphere and ring, a cube, a ball, a checkered floor) with soft shadows, ambient occlusion, specular light and fog. The arrows turn and raise the camera |
+
+What a frame costs besides its shading is small. A shader that only mixes two
+gradients takes about 13 ms a frame at 1920x1080 (4 cores), against 130 ms
+before. Three things changed:
+
+- An element is handed only what changes from pixel to pixel. A loop's
+  parameter that stays the same (the size, the time, the uniforms) reaches the
+  kernel once, as a header, and its counter as the start and step of `i`. No
+  state is stored per pixel.
+- A loop that pushes its results onto a vector writes each one into place, with
+  no serial fold after the threads.
+- The picture's words reach the window as the vector they are in. They are not
+  built into a list a pixel at a time and read back (A VECTOR'S WORDS, HANDED
+  OVER AS THEY ARE).
+
+The same machine, with the old build and the new: a 1080p nebula frame takes
+585 → 450 ms on the CPU's threads and 280 → 183 ms on the software Vulkan device
+(lavapipe). With the new build the Mandelbrot set takes 85 ms on the threads
+and 65 ms on lavapipe, and the raymarcher 505 ms and 280 ms. With a hardware GPU
+the kernels take a few milliseconds. In the browser's threaded engine, measured
+before these changes, a 640x360 frame took about 92 ms for the nebula, 31 ms for
+the Mandelbrot set and 67 ms for the raymarcher, so the page's "auto" resolution
+settles at about a third of a 1280x720 window.
+
+The per-pixel function is written into the loop that asks for it, and its lets
+become the loop's. The function compiler takes the lets that only the pixel reads
+back into the element (`std/drivers/fn.c`, THE ELEMENT'S OWN LETS), so the whole
+pixel runs on a thread or as one GPU invocation. It does not stay in the serial
+walk over the states. `test/linden_shader.sh` checks that each example's loop is
+a kernel and that its picture is the same from the device and the threads, at two
+window sizes.
+
+Compiling a shader takes little memory. The function compiler keys a shared
+value by the innermost frame it reads, not by the whole environment
+(`std/drivers/fn.c`, WHAT A SHARED VALUE READS), so ten lets deep compile in
+about 13 MB and the raymarcher in about 74 MB. Before this change they took memory
+exponential in their depth, and about 800 MB. A compile that still goes past
+`LIN_FN_MEM_MB` (256 by default) is declined and the program runs on the net.
 
 ## 3D, and the GPU
 
