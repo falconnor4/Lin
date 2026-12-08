@@ -1,0 +1,113 @@
+; ==============================================================================
+; shader.lin -- per-pixel pictures: the math a shader is written with, and the loop
+; ------------------------------------------------------------------------------
+; A SHADER IS A FUNCTION OF A PIXEL.  `pixels` asks a pixel function for every pixel of
+; a w x h picture, row by row, and answers the colours as a vector:
+;
+;     (define px (\w (\h (\t (\a (\b (\c (\x (\y
+;       (shader.rgb (fdiv (i2f x) (i2f w)) (fdiv (i2f y) (i2f h)) (shader.wave t))))))))))))
+;     (shader.pixels px 1920 1080 t a b c)       ; 2 M colours, 0xRRGGBB
+;
+;   w h    the picture's size in pixels
+;   t      time (a float, whatever the program counts it in)
+;   a b c  three floats of the program's own -- a camera, a zoom: UNIFORMS
+;   x y    the pixel, from the top left
+;
+; Nothing marks the function as a shader, and nothing here is a driver's: each pixel is
+; a pure function of its arguments, so the function compiler (std/drivers/fn.c) writes
+; the loop that asks for them as a parallel loop -- on the CPU's threads, and as a GPU
+; compute kernel (GLSL, from these same definitions) when there is a device -- and the
+; picture is the same bit for bit either way.  The values every pixel shares (w h t a b
+; c) are handed to it once, the pixel's x y are its index, and the colours are written
+; straight into the vector.  On the net, without the drivers, it is the same loop.
+; What a kernel can compute is what the definitions say: + - * / on floats and
+; numbers, min max floor fract abs sqrt sin cos, comparisons, loops that end in
+; themselves.  pow, atan2 and tan stay on the CPU, so exp and log are written here in Lin.
+;
+; THE UNIFORMS ARE PASSED, NOT CAPTURED.  A pixel function is a top-level definition;
+; what changes from frame to frame reaches it as arguments (a b c), the way a GPU
+; shader is handed its uniforms.  (A closure over the state would make the loop one
+; with free variables, which the compiler runs one pixel at a time.)
+;
+;   (pixels px w h t a b c)              the w*h colours, a vector
+;
+; THE HELPERS (all floats unless said):
+;   (mix a b t) (clamp x lo hi) (sat x) (smoothstep e0 e1 x) (step e x)
+;   (len2 x y) (len3 x y z) (dot3 ..)
+;   (exp x) (log2 x) (powf x p)          exp and log written in Lin (powf: x > 0)
+;   (hash x y) (noise x y) (fbm x y n)   value noise in [0,1), fractal sum of n octaves
+;   (palette t a b c d)                  a + b cos(2 pi (c t + d)): one channel of a cosine palette
+;   (tone x)                             filmic tone curve: light in, display value in [0,1)
+;   (rgb r g b)                          a colour (0xRRGGBB) from three channel values in [0,1]
+;   (wave t)                             0.5 + 0.5 sin t
+;
+; Linden draws them in a window (std/linden/shader.lin: run, run_with, layer).
+; ==============================================================================
+(load "std/std.lin")
+
+(namespace shader)
+
+; ---- arithmetic ----
+(define mix (\a (\b (\t (fadd a (fmul (fsub b a) t))))))
+(define clamp (\x (\lo (\hi (fmin hi (fmax lo x))))))
+(define sat (\x (fmin 1.0 (fmax 0.0 x))))
+(define smoothstep (\e0 (\e1 (\x
+  (let ((t (shader.sat (fdiv (fsub x e0) (fsub e1 e0)))))
+    (fmul (fmul t t) (fsub 3.0 (fmul 2.0 t))))))))
+(define step (\e (\x (if (flt x e) 0.0 1.0))))
+(define len2 (\x (\y (fsqrt (fadd (fmul x x) (fmul y y))))))
+(define len3 (\x (\y (\z (fsqrt (fadd (fmul x x) (fadd (fmul y y) (fmul z z))))))))
+(define dot3 (\ax (\ay (\az (\bx (\by (\bz (fadd (fmul ax bx) (fadd (fmul ay by) (fmul az bz))))))))))
+(define wave (\t (fadd 0.5 (fmul 0.5 (fsin t)))))
+
+; exp: e^(x/8) by its series, then squared three times (good to a few parts in 10^7 for |x| < 20)
+(define exp (\x
+  (let ((y (fmul (shader.clamp x -80.0 80.0) 0.125)))
+  (let ((p (fadd 1.0 (fmul y (fadd 1.0 (fmul y (fadd 0.5 (fmul y (fadd 0.16666666666666666
+             (fmul y (fadd 0.041666666666666664 (fmul y 0.008333333333333333))))))))))))
+  (let ((p2 (fmul p p)))
+  (let ((p4 (fmul p2 p2)))
+    (fmul p4 p4)))))))
+
+; log2: a float is its bits -- the exponent is read off them, the mantissa m in [1,2) is
+; log2'd by a series in s = (m-1)/(m+1): log2 m = 2/ln 2 (s + s^3/3 + s^5/5 + s^7/7 + s^9/9)
+(define log2 (\x
+  (let ((b (bits (fmax x (of_bits 4503599627370496)))))
+  (let ((e (sub (band (shr b 52) 2047) 1023)))
+  (let ((m (of_bits (bor (band b 4503599627370495) 4607182418800017408))))
+  (let ((s (fdiv (fsub m 1.0) (fadd m 1.0))))
+  (let ((s2 (fmul s s)))
+    (fadd (i2f e) (fmul 2.8853900817779268 (fmul s (fadd 1.0 (fmul s2 (fadd 0.3333333333333333
+      (fmul s2 (fadd 0.2 (fmul s2 (fadd 0.14285714285714285 (fmul s2 0.1111111111111111))))))))))))))))))
+(define powf (\x (\p (shader.exp (fmul 0.6931471805599453 (fmul p (shader.log2 x)))))))
+
+; ---- noise ----
+(define hash (\x (\y (ffract (fmul (fsin (fadd (fmul x 127.1) (fmul y 311.7))) 43758.5453)))))
+(define noise (\x (\y
+  (let ((ix (ffloor x)) (iy (ffloor y)))
+  (let ((fx (fsub x ix)) (fy (fsub y iy)))
+  (let ((ux (fmul (fmul fx fx) (fsub 3.0 (fmul 2.0 fx)))) (uy (fmul (fmul fy fy) (fsub 3.0 (fmul 2.0 fy)))))
+  (let ((ix1 (fadd ix 1.0)) (iy1 (fadd iy 1.0)))
+    (shader.mix (shader.mix (shader.hash ix iy) (shader.hash ix1 iy) ux)
+                (shader.mix (shader.hash ix iy1) (shader.hash ix1 iy1) ux) uy))))))))
+; each octave: twice the frequency, half the amplitude, the plane turned (by about 37 degrees) so the grids do not line up
+(define fbm_at (\x (\y (\k (\amp (\acc
+  (if (eq k 0) acc
+    (shader.fbm_at (fadd (fmul 1.6 x) (fmul 1.2 y)) (fsub (fmul 1.6 y) (fmul 1.2 x)) (sub k 1) (fmul amp 0.5)
+                   (fadd acc (fmul amp (shader.noise x y)))))))))))
+(define fbm (\x (\y (\n (shader.fbm_at x y n 0.5 0.0)))))
+
+; ---- colour ----
+(define palette (\t (\a (\b (\c (\d (fadd a (fmul b (fcos (fmul 6.283185307179586 (fadd (fmul c t) d)))))))))))
+(define tone (\x (let ((v (fmax 0.0 x)))
+  (shader.sat (fdiv (fmul v (fadd (fmul 2.51 v) 0.03)) (fadd (fmul v (fadd (fmul 2.43 v) 0.59)) 0.14))))))
+(define rgb (\r (\g (\b
+  (add (mul (f2i (fmul (shader.sat r) 255.0)) 65536) (add (mul (f2i (fmul (shader.sat g) 255.0)) 256) (f2i (fmul (shader.sat b) 255.0))))))))
+
+; ---- the loop: one colour per pixel, row by row ----
+(define fill (\px (\w (\h (\t (\a (\b (\c (\i (\n (\acc
+  (if (eq i n) acc
+    (shader.fill px w h t a b c (add i 1) n (apush acc (px w h t a b c (mod i w) (div i w))))))))))))))))
+(define pixels (\px (\w (\h (\t (\a (\b (\c (shader.fill px w h t a b c 0 (mul w h) (array 0 0))))))))))
+(namespace _)
+(export shader)

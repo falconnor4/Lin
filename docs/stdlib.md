@@ -378,6 +378,30 @@ the `regexredux` benchmark).
 | `(load_lib path)` | Open a shared library; a relative path is found as `load` finds one (`std/...` in the standard library) |
 | `(getenv name)`, `(system command)`, `(exit code)` | The C functions of the same names |
 
+### shader
+
+`std/shader.lin` (not loaded by `std.lin`: load it). A shader is a function of
+one pixel, `(\w (\h (\t (\a (\b (\c (\x (\y colour))))))))`, and
+`(shader.pixels px w h t a b c)` asks it for every pixel of a w by h picture, row
+by row, answering a vector of `0xRRGGBB` colours. `a`, `b` and `c` are three
+floats of the program's own, passed rather than captured.
+
+Nothing marks it as a shader. The function compiler sees a loop whose steps are
+independent and runs it on the CPU's threads, or as a GPU compute kernel when
+there is a device, with the same picture bit for bit. On the net, without
+drivers, it is the same loop and the same answer.
+
+| Name | Meaning |
+|------|---------|
+| `(mix a b t)`, `(clamp x lo hi)`, `(sat x)`, `(smoothstep e0 e1 x)`, `(step e x)` | Interpolation and bounds |
+| `(len2 x y)`, `(len3 x y z)`, `(dot3 ax ay az bx by bz)`, `(wave t)` | Geometry; `0.5 + 0.5 sin t` |
+| `(exp x)`, `(log2 x)`, `(powf x p)` | Written in Lin, so that they run in a kernel |
+| `(hash x y)`, `(noise x y)`, `(fbm x y n)` | Value noise and its fractal sum |
+| `(palette t a b c d)`, `(tone x)`, `(rgb r g b)` | A cosine palette channel, a filmic curve, a colour |
+
+`std/linden/shader.lin` draws a shader in a Linden window at the window's size
+(`shader.run`, `shader.run_with`).
+
 ## Other modules
 
 | Module | Contents |

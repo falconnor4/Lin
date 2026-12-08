@@ -206,11 +206,20 @@ rm -f "$L3_LOG"
 # window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
 LS_LOG=$(mktemp)
 if bash test/linden_shader.sh "$LIN_BIN" >"$LS_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 25)); echo "PASS test/linden_shader.sh ($(tail -1 "$LS_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 26)); echo "PASS test/linden_shader.sh ($(tail -1 "$LS_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/linden_shader.sh"; cat "$LS_LOG"
 fi
 rm -f "$LS_LOG"
+# Tier 2.7962: std/shader.lin without an engine -- its picture compiled equals the net's by every loop form (rows or
+# a header, fold or written in place), and lets ten deep compile in bounded memory (test/std_shader.sh).
+SS_LOG=$(mktemp)
+if bash test/std_shader.sh "$LIN_BIN" >"$SS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/std_shader.sh ($(tail -1 "$SS_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/std_shader.sh"; cat "$SS_LOG"
+fi
+rm -f "$SS_LOG"
 # Linden's 3D engine: the courtyard bakes its light field in Lin, uploads its world and renders at LINDEN_RES; the
 # light field carries the walls' colours onto the sand (test/linden_courtyard.sh).
 LC_LOG=$(mktemp)

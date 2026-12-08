@@ -5,7 +5,8 @@
 # Each is drawn headless for a few frames, at two window sizes, and:
 #   - the picture is the window's size (a `frame 0 0` follows LINDEN_RES, and each frame's answer carries it);
 #   - the per-pixel loop is a parallel loop and a GPU kernel -- the pixel function written into the loop, its
-#     lets taken with it (std/drivers/fn.c, THE ELEMENT'S OWN LETS);
+#     lets taken with it (std/drivers/fn.c, THE ELEMENT'S OWN LETS) -- and its colours reach the frame as the
+#     vector's words, not a list cell a pixel (A VECTOR'S WORDS, HANDED OVER AS THEY ARE);
 #   - the picture is IDENTICAL, bit for bit, from the device (LIN_GPU=1: a software one too) and from the CPU's
 #     threads (LIN_GPU=0).
 # usage: test/linden_shader.sh [LIN_BIN] [LIN_STD_DIR]
@@ -38,6 +39,7 @@ for game in nebula mandel marcher; do
     n=$((n + 1))
   done
 done
+grep -q "handed over as its vector's words" "$TMP/nebula-192x108-gpu.log" || { echo "FAIL: the picture went to the frame a list cell a pixel"; fail=1; }
 grep -q "take [0-9]* of its lets with them" "$TMP/nebula-192x108-gpu.log" || { echo "FAIL: the nebula's pixel did not take its lets into the element"; fail=1; }
 where="the CPU's threads (no Vulkan device)"
 g=$(sed -n "s/.*kernels run on \(.*\)/\1/p" "$TMP"/*-gpu.log | head -1); [ -n "$g" ] && where="the GPU ($g)"

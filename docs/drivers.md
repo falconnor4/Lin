@@ -354,10 +354,37 @@ count word itself, which makes a two-word cell three.
   compiler declines or the program's result. Vectors in the state are kept
   too: a vector the turn did not change is shared, and one it changed is copied
   in. `LIN_STEP_KEEP_OFF=1` turns this off.
+- **A loop whose steps are independent** (a per-pixel picture, a table built
+  row by row) computes its elements on threads or as a GPU kernel, then folds
+  them in order. An input every element shares (the picture's size, the time) is
+  handed over once, not stored per element. An input the step counts by a
+  constant (the pixel index) is computed from the element's index. When the fold
+  only pushes each element onto a vector, the vector is made large enough once
+  and the elements are written straight into it. `LIN_PL_ROWS=1` and
+  `LIN_PL_FOLD=1` turn these off. At 1080p this took a trivial shader's frame
+  from about 130 ms of Lin to about 6 ms for the pixels.
+- **A vector handed to a call as words.** A turn's call (Linden's frame) takes a
+  list of words. A list's tail built by walking a vector from the end
+  (`f v i r = if i == 0 then r else f v (i-1) (cons (aget v (i-1)) r)`) is not
+  built: the call's arguments get the vector's words directly, in the same
+  order. At 1080p that was 2 million list cells a frame. `LIN_FLAT_VEC_OFF=1`
+  turns it off.
 
 ### Sharing
 
-Compiled code computes a shared value once, as the net does.
+Compiled code computes a shared value once, as the net does. While a call is
+being compiled, a shared value is remembered by the variables it reads rather
+than by every binder it sits under. The core's reduction can leave a `let`'s
+value inside lambdas that it never reads (an inlined operator's operand list),
+and keyed by those, a value nested `k` lets deep was evaluated `2^k` times. A
+compile attempt also stops at 256 MB of its own memory (`LIN_FN_MEM_MB`), as it
+stops when it runs out of fuel: an attempt that unrolls a loop on known values
+until it gives up used to hold everything it made until then. Working out what
+a value reads is bounded over a run by the evaluation it serves (eight visits
+per evaluation step, after a floor), so a term that is compiled from the top
+thousands of times, as printing a function does, costs no more than before. The
+raymarcher example went from about 800 MB to 74 MB to compile, and the courtyard
+from 2 GB to 590 MB.
 
 - **One unit for the whole expression.** Before reduction starts, the compiler
   tries the entire expression the program observes as a single unit, so a value
@@ -467,6 +494,10 @@ whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
 | `LIN_FN_REPORT=1` | At exit, summarise declined calls (place, count, reason) and C compile time; the same as `lin --explain` |
 | `LIN_FN_NO_KT=1` | Always write a call's constants as literals, building a unit per value (for comparison) |
 | `LIN_FN_NOFUSE=1` | Do not fuse loops (for comparison) |
+| `LIN_FN_MEM_MB` | The memory one compile attempt may use before it declines, in MB (default 256) |
+| `LIN_PL_ROWS=1` | Store every input of a parallel loop's elements per element (for comparison) |
+| `LIN_PL_FOLD=1` | Fold a parallel loop's elements one push at a time instead of writing them into the vector (for comparison) |
+| `LIN_FLAT_VEC_OFF=1` | Build the list cells of a vector handed to a turn's call (for comparison) |
 | `LIN_STEP_KEEP_OFF=1` | Read a loop's state in from the net every turn instead of keeping it in compiled memory (for comparison) |
 | `LIN_Y_OFF=1` | Leave declined recursive calls to the Y combinator's own copying (for comparison) |
 | `LIN_FN_POISON=1` | Fill freed blocks with an invalid address, so that memory read after it is freed fails instead of working by chance. The whole test suite and every benchmark pass under it |
