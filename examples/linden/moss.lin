@@ -1,0 +1,123 @@
+; ==============================================================================
+; moss.lin -- a grid game: cover the clearing in moss before the time runs out
+; ------------------------------------------------------------------------------
+; Walk with the arrows (or WASD); every cell you step on is planted, and moss
+; spreads by itself from what is planted and darkens as it grows.  The frost
+; spirit drifts across the clearing and clears the moss around it; touch it
+; and you freeze for a moment.  When the time is up the clearing is counted, and
+; Enter starts again.
+;
+;   Run (from the repository root):  make all && ./lin examples/linden/moss.lin
+;   With rewind (hold Backspace):    LINDEN_REWIND=120 ./lin examples/linden/moss.lin
+;   With hot reload:                 std/linden/dev.sh examples/linden/moss.lin
+;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=moss.ppm ./lin ...
+;
+; The clearing is a vector of cells (`array`, `aget`, `aset`) inside the world.
+; The world stays in the compiled step's memory between frames: a frame copies
+; the cells only when it changed them, and never reads the world in from the net.
+; ==============================================================================
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+
+(define GW 32)                   ; the clearing, in cells
+(define GH 22)
+(define N 704)                   ; GW * GH
+(define CELL 5)                  ; a cell's size in pixels
+(define TOP 12)                  ; the strip at the top that holds the score
+(define W 160)
+(define H 122)                   ; TOP + GH * CELL
+(define LIMIT 1800)              ; frames in a round: 30 seconds
+
+(define NONE 0)
+(define CHIME 1)
+(define STING 2)
+(define OVER 3)
+
+; the walker (px py), the frost spirit (fx fy) and its heading (dx dy), the cells (0: bare, 1-3: moss, older
+; is darker), how long the walker stays frozen, the random seed, the frame count, and this frame's sound
+(datatype World (world (px num) (py num) (fx num) (fy num) (dx num) (dy num) (cells vec num)
+                       (frozen num) (seed num) (t num) (sfx num)))
+
+; a linear congruential generator: the world carries its seed, so the game is a function of its input
+(define rnd (\s (mod (add (mul s 1103515245) 12345) 2147483648)))
+
+(define start (\seed (world 4 11 24 5 1 1 (array N 0) 0 (rnd seed) 0 NONE)))
+
+; --- the cells -----------------------------------------------------------------------
+(define idx (\x (\y (add x (mul y GW)))))
+(define cell (\v (\x (\y
+  (if (or (or (lt x 0) (geq x GW)) (or (lt y 0) (geq y GH))) 0 (aget v (idx x y)))))))
+(define plant (\v (\x (\y (if (eq (cell v x y) 0) (aset v (idx x y) 1) v)))))
+(define bare (\v (\x (\y (if (eq (cell v x y) 0) v (aset v (idx x y) 0))))))
+; the frost clears its cell and the four next to it
+(define chill (\v (\x (\y (bare (bare (bare (bare (bare v x y) (sub x 1) y) (add x 1) y) x (sub y 1)) x (add y 1))))))
+(define beside (\v (\x (\y (or (or (gt (cell v (sub x 1) y) 0) (gt (cell v (add x 1) y) 0))
+                               (or (gt (cell v x (sub y 1)) 0) (gt (cell v x (add y 1)) 0)))))))
+; moss spreads: `n` cells picked at random, and each bare one next to moss is planted
+(define spread (\v (\s (\n (if (eq n 0) v
+  (let ((x (mod (shr s 8) GW)) (y (mod (shr s 16) GH)))
+    (spread (if (and (eq (cell v x y) 0) (beside v x y)) (aset v (idx x y) 1) v) (rnd s) (sub n 1))))))))
+; moss grows: every cell of moss gets one shade darker, up to 3
+(define ripen (\v (\i (if (geq i N) v
+  (ripen (let ((c (aget v i))) (if (and (gt c 0) (lt c 3)) (aset v i (add c 1)) v)) (add i 1))))))
+(define mossy (\v (afold (\a (\c (if (gt c 0) (add a 1) a))) 0 v)))
+
+; --- one step of the world -------------------------------------------------------------
+(define abs (\v (if (lt v 0) (sub 0 v) v)))
+(define clamp (\lo (\hi (\v (if (lt v lo) lo (if (gt v hi) hi v))))))
+(define axis (\keys (\neg (\pos (sub (if (down keys pos) 1 0) (if (down keys neg) 1 0))))))
+(define bounce (\p (\d (\size (if (or (lt (add p d) 0) (geq (add p d) size)) (sub 0 d) d)))))
+
+(define step (\w (\keys (match w ((world px py fx fy dx dy cs frozen seed t sfx)
+  (if (geq t LIMIT)
+    (if (pressed keys key_start) (start seed) (world px py fx fy dx dy cs frozen seed t NONE))
+    (let ((walks (and (eq frozen 0) (eq (mod t 4) 0)))
+          (drifts (eq (mod t 6) 0)))
+      (let ((nx (if walks (clamp 0 (sub GW 1) (add px (axis keys key_left key_right))) px))
+            (ny (if walks (clamp 0 (sub GH 1) (add py (axis keys key_up key_down))) py))
+            (ndx (if drifts (bounce fx dx GW) dx))
+            (ndy (if drifts (bounce fy dy GH) dy)))
+        (let ((nfx (if drifts (add fx ndx) fx))
+              (nfy (if drifts (add fy ndy) fy)))
+          (let ((touched (and (eq frozen 0) (and (lt (abs (sub nx nfx)) 2) (lt (abs (sub ny nfy)) 2))))
+                (c1 (chill (plant cs nx ny) nfx nfy)))
+            (let ((c2 (spread c1 seed 6)))
+              (world nx ny nfx nfy ndx ndy (if (eq (mod t 40) 0) (ripen c2 0) c2)
+                     (if touched 45 (if (gt frozen 0) (sub frozen 1) 0))
+                     (rnd seed) (add t 1)
+                     (if touched STING (if (eq (add t 1) LIMIT) OVER (if (eq (mod t 300) 299) CHIME NONE)))))))))))))))
+
+; --- the picture: each part drawn onto the rest (r) --------------------------------------
+(define soil 6045495)            ; #5c3f37
+(define navy 1911386)            ; #1d2a5a
+(define gold 16111943)           ; #f5d547
+(define white 16777215)
+(define frost 11003903)          ; #a7e6ff
+(define shade (\c (if (eq c 1) 10213992 (if (eq c 2) 5745736 3245352))))   ; #9bd968 #57ac48 #318528
+
+(define cells_pic (\v (\i (\r (if (geq i N) r
+  (let ((c (aget v i)))
+    (cells_pic v (add i 1)
+      (if (eq c 0) r (rect (mul (mod i GW) CELL) (add TOP (mul (div i GW) CELL)) CELL CELL (shade c) r)))))))))
+(define at (\x (\y (\inset (\c (\r (rect (add (mul x CELL) inset) (add TOP (add (mul y CELL) inset))
+                                       (sub CELL (mul 2 inset)) (sub CELL (mul 2 inset)) c r)))))))
+; (the walker blinks while it is frozen)
+(define walker_pic (\x (\y (\frozen (\r (if (eq (mod (shr frozen 2) 2) 1) r (at x y 0 gold (at x y 1 navy r))))))))
+(define clock (\t (\r (rect 100 4 (div (mul 56 (sub LIMIT t)) LIMIT) 4 gold r))))
+(define hud (\cs (\t (\r (rect 0 0 W TOP navy (text 4 4 "MOSS" 1 gold (number 32 4 (mossy cs) 1 white (clock t r))))))))
+(define over (\cs (\t (\r (if (lt t LIMIT) r
+  (rect 26 44 108 34 navy (text 38 50 "TIME" 2 white (number 92 50 (mossy cs) 2 gold (text 34 68 "ENTER: AGAIN" 1 gold r)))))))))
+(define noise_of (\sfx (\r (if (eq sfx CHIME) (coin r) (if (eq sfx STING) (hit r) (if (eq sfx OVER) (boom r) r))))))
+
+(define scene (\w (match w ((world px py fx fy dx dy cs frozen seed t sfx)
+  (frame W H
+    (clear soil
+    (cells_pic cs 0
+    (at fx fy 0 frost
+    (walker_pic px py frozen
+    (hud cs t
+    (over cs t
+    (noise_of sfx nil))))))))))))
+
+; --- the game ----------------------------------------------------------------------
+(game_with nil scene step (start 7))

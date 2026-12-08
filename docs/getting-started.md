@@ -74,6 +74,12 @@ lin build <file.lin> [-o <file.line>]
 
 With no file and no `-e`, Lin starts the REPL.
 
+A form that fails (it does not parse, a file it loads cannot be read, it does
+not type-check, or it finds no value within the step limit) prints `error: ...`
+as its outcome, and the forms after it still run. The run then exits with
+status 1 instead of 0, so a script or CI job can tell a broken program from a
+working one. The REPL always exits with status 0.
+
 ### The REPL
 
 ```console

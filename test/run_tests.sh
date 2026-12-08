@@ -306,11 +306,21 @@ rm -f "$IL_LOG"
 # ----------------------------------------------------------------------------
 LK_LOG=$(mktemp)
 if bash test/loop_keep.sh "$LIN_BIN" >"$LK_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/loop_keep.sh ($(tail -1 "$LK_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/loop_keep.sh ($(tail -1 "$LK_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/loop_keep.sh"; cat "$LK_LOG"
 fi
 rm -f "$LK_LOG"
+
+# Tier 2.797: a game whose world holds a vector, kept between frames, with rewind (test/linden_moss.sh).
+# ----------------------------------------------------------------------------
+LM_LOG=$(mktemp)
+if bash test/linden_moss.sh "$LIN_BIN" >"$LM_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/linden_moss.sh ($(tail -1 "$LM_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_moss.sh"; cat "$LM_LOG"
+fi
+rm -f "$LM_LOG"
 
 # ----------------------------------------------------------------------------
 # Tier 2.8: the net's demand walk stays proportional to the work (test/net_walk.sh).
@@ -660,7 +670,7 @@ fi
 # Tier 6: Budget, Command Line Interface & Flag Invariants
 # ----------------------------------------------------------------------------
 if bash test/test_cli_flags.sh "$LIN_BIN" >/dev/null 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/test_cli_flags.sh (7 checks)"
+  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/test_cli_flags.sh (8 checks)"
 else
   fail=$((fail+1)); echo "FAIL test/test_cli_flags.sh"; bash test/test_cli_flags.sh "$LIN_BIN"
 fi
