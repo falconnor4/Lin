@@ -65,6 +65,10 @@
 ;     key_left key_right key_up key_down   arrows (and WASD)
 ;     key_a (space, z)  key_b (x, shift)  key_start (enter)  key_quit (Escape, closing)
 ; In the browser a gamepad and the touch buttons give the same keys.
+; (width keys) and (height keys) are the window's size in pixels as of this frame -- a frame of
+; size 0 0 is drawn at that size, so a game that says `(frame 0 0 ...)` fills the window, whatever it
+; is: a resized window, a browser page's chosen resolution (up to 4K), LINDEN_RES headless.  Per-pixel
+; pictures at that size: std/linden/shader.lin.
 ; (mouse) and (ticks) are effects too: (io_wait (mouse) (\m ...)) with
 ; mouse_x/mouse_y/mouse_buttons, and (io_wait (ticks) (\ms ...)) for milliseconds.
 ;
@@ -149,6 +153,10 @@
 (define mouse_x (\m (band m 65535)))
 (define mouse_y (\m (band (shr m 16) 65535)))
 (define mouse_buttons (\m (shr m 32)))
+; the window's size, in pixels, as of this frame: every answer carries it (a frame of size 0 0 is drawn at it), so a
+; game that renders at the screen's resolution -- a shader, std/linden/shader.lin -- keeps it in its state from update
+(define width (\keys (band (shr keys 32) 65535)))
+(define height (\keys (band (shr keys 48) 32767)))
 
 ; --- the loop ------------------------------------------------------------------------
 (define run (\turn (\s (io_wait (load_lib linden.plugin) (\_ (io_loop s turn))))))

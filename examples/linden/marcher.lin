@@ -1,0 +1,116 @@
+; ==============================================================================
+; marcher.lin -- a raymarched scene: soft shadows, occlusion, fog, one function a pixel
+; ------------------------------------------------------------------------------
+; The scene is a distance function -- how far is the nearest surface from here? --
+; and a ray walks it, each step as long as that distance, until it touches.  The
+; light is the same walk again (a soft shadow: how near the ray to the sun passes to
+; anything), the normal is four more reads of the distance, the ambient light is
+; dimmed by how enclosed the point is.  All of it Lin; all of it, per pixel, a GPU
+; kernel when there is a GPU (std/linden/shader.lin), the CPU's threads when not.
+;
+;   arrows   turn and raise the camera     A / B   nearer / further
+;   (left alone, it circles the scene)
+;
+;   Run (from the repository root):  make linden && ./lin examples/linden/marcher.lin
+;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_RES=960x540 LINDEN_FRAMES=3 LINDEN_PPM=marcher.ppm ./lin ...
+; ==============================================================================
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(load "std/linden/shader.lin")
+
+; ---- the shapes ----
+(define smin (\a (\b (\k
+  (let ((h (shader.sat (fadd 0.5 (fdiv (fmul 0.5 (fsub b a)) k)))))
+    (fsub (shader.mix b a h) (fmul k (fmul h (fsub 1.0 h)))))))))
+(define box (\x (\y (\z (\r
+  (let ((qx (fsub (fabs x) r)) (qy (fsub (fabs y) r)) (qz (fsub (fabs z) r)))
+    (fadd (shader.len3 (fmax qx 0.0) (fmax qy 0.0) (fmax qz 0.0)) (fmin (fmax qx (fmax qy qz)) 0.0))))))))
+(define torus (\x (\y (\z (\big (\small (fsub (shader.len2 (fsub (shader.len2 x z) big) y) small)))))))
+
+(define FLOOR 0.85)
+; the blob: a bobbing sphere melted into a ring
+(define blob (\x (\y (\z (\s
+  (smin (fsub (shader.len3 x (fsub y (fmul 0.25 (fsin (fmul 1.3 s)))) z) 1.0) (torus x (fadd y 0.55) z 2.0 0.28) 0.45))))))
+(define cube (\x (\y (\z (fsub (box (fsub x 2.7) (fadd y 0.25) (fsub z 1.3) 0.52) 0.08)))))
+(define ball (\x (\y (\z (fsub (shader.len3 (fadd x 2.5) (fadd y 0.4) (fadd z 1.6)) 0.45)))))
+(define scene (\x (\y (\z (\s
+  (fmin (fmin (blob x y z s) (cube x y z)) (fmin (ball x y z) (fadd y FLOOR))))))))
+; which surface a point on one is: 0 floor, 1 blob, 2 cube, 3 ball (by where it is: cheaper than asking each)
+(define which (\x (\y (\z
+  (if (flt y (fsub 0.01 FLOOR)) 0 (if (fgt x 2.0) 2 (if (flt x -1.85) 3 1)))))))
+
+; ---- the walks ----
+(define march (\ox (\oy (\oz (\dx (\dy (\dz (\t (\s (\n
+  (if (eq n 0) -1.0
+    (let ((d (scene (fadd ox (fmul dx t)) (fadd oy (fmul dy t)) (fadd oz (fmul dz t)) s)))
+      (if (flt d (fmul 0.0004 t)) t
+        (if (fgt t 40.0) -1.0
+          (march ox oy oz dx dy dz (fadd t d) s (sub n 1))))))))))))))))
+(define shadow (\px (\py (\pz (\lx (\ly (\lz (\t (\lit (\s (\n
+  (if (eq n 0) lit
+    (if (fgt t 14.0) lit
+      (let ((h (scene (fadd px (fmul lx t)) (fadd py (fmul ly t)) (fadd pz (fmul lz t)) s)))
+        (if (flt h 0.0005) 0.0
+          (shadow px py pz lx ly lz (fadd t (shader.clamp h 0.02 0.6)) (fmin lit (fdiv (fmul 9.0 h) t)) s (sub n 1)))))))))))))))))
+(define occlusion (\px (\py (\pz (\nx (\ny (\nz (\s (\i (\acc
+  (if (eq i 6) (shader.sat (fsub 1.0 (fmul 1.6 acc)))
+    (let ((h (fadd 0.02 (fmul 0.11 (i2f i)))))
+      (occlusion px py pz nx ny nz s (add i 1)
+        (fadd acc (fdiv (fsub h (scene (fadd px (fmul nx h)) (fadd py (fmul ny h)) (fadd pz (fmul nz h)) s)) (i2f i))))))))))))))))
+
+; ---- the light ----
+(define SUNX 0.577) (define SUNY 0.62) (define SUNZ -0.53)
+(define pick (\m (\c0 (\c1 (\c2 (\c3 (if (eq m 0) c0 (if (eq m 1) c1 (if (eq m 2) c2 c3)))))))))
+(define pow32 (\x (let ((a (fmul x x))) (let ((b (fmul a a))) (let ((c (fmul b b))) (let ((d (fmul c c))) (fmul d d)))))))
+(define out (\x (fsqrt (fdiv x (fadd 1.0 x)))))   ; light to display: x/(1+x), then gamma 2
+
+(define shade (\ox (\oy (\oz (\dx (\dy (\dz (\s
+  (let ((sun (fmax 0.0 (shader.dot3 dx dy dz SUNX SUNY SUNZ))))
+  (let ((glow (fmul 0.6 (pow32 (pow32 sun)))) (g (shader.sat (fadd 0.1 (fmul 2.2 dy)))))
+  (let ((sr (fadd (shader.mix 0.62 0.1 g) glow)) (sg (fadd (shader.mix 0.66 0.26 g) (fmul glow 0.8))) (sb (fadd (shader.mix 0.72 0.62 g) (fmul glow 0.5))))
+  (let ((t (march ox oy oz dx dy dz 0.05 s 110)))
+    (if (flt t 0.0) (shader.rgb (out sr) (out sg) (out sb))
+      (let ((x (fadd ox (fmul dx t))) (y (fadd oy (fmul dy t))) (z (fadd oz (fmul dz t))) (e 0.001))
+      (let ((a (scene (fadd x e) (fsub y e) (fsub z e) s)) (b (scene (fsub x e) (fsub y e) (fadd z e) s))
+            (c (scene (fsub x e) (fadd y e) (fsub z e) s)) (d (scene (fadd x e) (fadd y e) (fadd z e) s)))
+      (let ((gx (fsub (fadd a d) (fadd b c))) (gy (fsub (fadd c d) (fadd a b))) (gz (fsub (fadd b d) (fadd a c))))
+      (let ((gl (shader.len3 gx gy gz)))
+      (let ((nx (fdiv gx gl)) (ny (fdiv gy gl)) (nz (fdiv gz gl)))
+      (let ((m (which x y z)))
+      (let ((ndl (fmax 0.0 (shader.dot3 nx ny nz SUNX SUNY SUNZ))))
+      (let ((sh (if (fgt ndl 0.0) (shadow (fadd x (fmul nx 0.003)) (fadd y (fmul ny 0.003)) (fadd z (fmul nz 0.003)) SUNX SUNY SUNZ 0.02 1.0 s 48) 0.0)))
+      (let ((dif (fmul (fmul ndl sh) 2.2)) (amb (fmul (fmul (fadd 0.55 (fmul 0.45 ny)) (occlusion x y z nx ny nz s 1 0.0)) 0.32)))
+      (let ((hx (fsub SUNX dx)) (hy (fsub SUNY dy)) (hz (fsub SUNZ dz)))
+      (let ((spec (fmul (fmul sh (if (eq m 0) 0.12 0.9)) (pow32 (fmax 0.0 (fdiv (shader.dot3 nx ny nz hx hy hz) (shader.len3 hx hy hz)))))))
+      (let ((fog (fsub 1.0 (shader.exp (fmul -0.00015 (fmul t (fmul t t))))))
+            (chk (if (flt (ffract (fmul 0.5 (fadd (ffloor x) (ffloor z)))) 0.25) 0.32 0.55)))
+      (let ((ar (pick m chk 0.95 0.08 0.8)) (ag (pick m chk 0.42 0.5 0.8)) (ab (pick m chk 0.12 0.55 0.85)))
+        (shader.rgb
+          (out (shader.mix (fadd (fmul ar (fadd dif (fmul amb 0.8))) spec) sr fog))
+          (out (shader.mix (fadd (fmul ag (fadd (fmul dif 0.92) amb)) spec) sg fog))
+          (out (shader.mix (fadd (fmul ab (fadd (fmul dif 0.8) (fmul amb 1.4))) spec) sb fog)))))))))))))))))))))))))))))
+
+; a: the camera's angle round the scene, b: its height, c: its distance
+(define px (\w (\h (\s (\a (\b (\c (\x (\y
+  (let ((ox (fmul c (fsin a))) (oy b) (oz (fmul c (fcos a))))
+  (let ((fl (shader.len3 ox (fsub oy 0.2) oz)))
+  (let ((fx (fdiv (fneg ox) fl)) (fy (fdiv (fsub 0.2 oy) fl)) (fz (fdiv (fneg oz) fl)))
+  (let ((rl (shader.len2 fx fz)))
+  (let ((rx (fdiv (fneg fz) rl)) (rz (fdiv fx rl)))
+  (let ((ux (fneg (fmul rz fy))) (uy (fsub (fmul rz fx) (fmul rx fz))) (uz (fmul rx fy)))
+  (let ((u (fdiv (fsub (fmul 2.0 (i2f x)) (i2f w)) (i2f h))) (v (fdiv (fsub (i2f h) (fmul 2.0 (i2f y))) (i2f h))))
+  (let ((dx (fadd (fmul 1.7 fx) (fadd (fmul u rx) (fmul v ux))))
+        (dy (fadd (fmul 1.7 fy) (fmul v uy)))
+        (dz (fadd (fmul 1.7 fz) (fadd (fmul u rz) (fmul v uz)))))
+  (let ((dl (shader.len3 dx dy dz)))
+    (shade ox oy oz (fdiv dx dl) (fdiv dy dl) (fdiv dz dl) s)))))))))))))))))))
+
+(define control (\u (\keys (match u ((shader.uniforms a b c)
+  (if (eq (band keys 63) 0)
+    (shader.uniforms (fadd a 0.004) b c)
+    (shader.uniforms
+      (fadd a (fsub (if (linden.down keys linden.key_right) 0.03 0.0) (if (linden.down keys linden.key_left) 0.03 0.0)))
+      (shader.clamp (fadd b (fsub (if (linden.down keys linden.key_up) 0.05 0.0) (if (linden.down keys linden.key_down) 0.05 0.0))) -0.5 6.0)
+      (shader.clamp (fadd c (fsub (if (linden.down keys linden.key_b) 0.08 0.0) (if (linden.down keys linden.key_a) 0.08 0.0))) 3.0 14.0))))))))
+
+(shader.run_with px control (shader.uniforms 0.6 1.6 7.5))

@@ -1,0 +1,41 @@
+; ==============================================================================
+; nebula.lin -- a drifting nebula, one Lin function per pixel, at the window's size
+; ------------------------------------------------------------------------------
+; Domain-warped fractal noise: the noise is read at a point the noise itself moved,
+; twice over, and the distance it moved colours it -- gas, dust lanes, and a few
+; stars, under a filmic tone curve.  The window is the canvas: make it 4K and the
+; nebula is drawn at 4K (std/linden/shader.lin).
+;
+;   Run (from the repository root):  make linden && ./lin examples/linden/nebula.lin
+;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_RES=1920x1080 LINDEN_FRAMES=3 LINDEN_PPM=nebula.ppm ./lin ...
+; ==============================================================================
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(load "std/linden/shader.lin")
+
+(define stars (\x (\y
+  (let ((gx (ffloor (fmul x 90.0))) (gy (ffloor (fmul y 90.0))))
+  (let ((r (shader.hash gx gy)))
+    (if (flt r 0.996) 0.0
+      (let ((dx (fsub (ffract (fmul x 90.0)) 0.5)) (dy (fsub (ffract (fmul y 90.0)) 0.5)))
+        (fmul (fmul (fsub r 0.996) 250.0) (shader.exp (fmul -40.0 (fadd (fmul dx dx) (fmul dy dy))))))))))))
+
+(define px (\w (\h (\t (\a (\b (\c (\x (\y
+  (let ((s (fdiv 1.0 (i2f h))))
+  (let ((u (fmul (fsub (i2f x) (fmul 0.5 (i2f w))) s)) (v (fmul (fsub (i2f y) (fmul 0.5 (i2f h))) s)))
+  (let ((p (fadd (fmul u 2.2) (fmul t 0.03))) (q (fadd (fmul v 2.2) 3.1)))
+  (let ((wx (shader.fbm p q 5)) (wy (shader.fbm (fadd p 5.2) (fadd q (fmul t 0.02)) 5)))
+  (let ((zx (shader.fbm (fadd p (fmul 3.0 wx)) (fadd q (fmul 3.0 wy)) 5))
+        (zy (shader.fbm (fadd (fadd p (fmul 3.0 wx)) 1.7) (fsub (fadd q (fmul 3.0 wy)) 2.8) 4)))
+  (let ((n (shader.fbm (fadd p (fmul 3.5 zx)) (fadd q (fmul 3.5 zy)) 6)))
+  (let ((d (shader.smoothstep 0.34 0.9 n)) (k (shader.smoothstep 0.25 0.75 zx)) (dust (shader.smoothstep 0.45 0.8 zy)))
+  (let ((glow (fmul (fmul (fmul d d) 3.6) (fsub 1.0 (fmul 0.75 dust))))
+        (rim (fmul 0.6 (fmul (shader.smoothstep 0.3 0.7 (fmul wx wy)) d)))
+        (vig (fsub 1.0 (fmul 0.45 (fadd (fmul u u) (fmul v v))))))
+  (let ((st (stars (fadd u 7.0) (fadd v 7.0))))
+  (let ((r (fadd 0.012 (fadd (fmul glow (shader.mix 0.18 1.25 k)) (fmul rim 0.9))))
+        (g (fadd 0.016 (fadd (fmul glow (shader.mix 0.5 0.48 k)) (fmul rim 0.35))))
+        (bl (fadd 0.045 (fadd (fmul glow (shader.mix 1.3 0.22 k)) (fmul rim 0.15)))))
+    (shader.rgb (shader.tone (fadd (fmul r vig) st)) (shader.tone (fadd (fmul g vig) st)) (shader.tone (fadd (fmul bl vig) st))))))))))))))))))))))
+
+(shader.run px)

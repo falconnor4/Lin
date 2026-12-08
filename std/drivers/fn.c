@@ -1939,7 +1939,7 @@ static int emit_arg(Buf *b, Buf *pre, const Expr *call, int i, int par, int budg
    the states first (the loop's own cheap part), computes every G on worker threads, and folds them into acc
    IN ORDER -- the same fold the loop makes, so the answer is the loop's whatever A is.  It is used where the
    caller is itself running in parallel (the entry, a parallel copy), with the depth `d` bounding the nesting. */
-typedef struct { int acc, base_then; const Expr *cond, *step, *G, *Gname, *base; const Expr **chain; int nchain; const Expr **in; int nin; } PL;   /* in: what G reads (a call: its arguments; an element written in place: the names it reads) */   /* Gname: G's name, when a let binds it (EXPLICIT BINDING) */
+typedef struct { int acc, base_then; const Expr *cond, *step, *G, *Gname, *base; const Expr **chain; int nchain; const Expr **in; int nin; const Expr *Gw; unsigned char *absorbed; } PL;   /* Gw: the element as written, with the lets of the chain only it reads (absorbed[i]: chain[i] is one) -- see THE ELEMENT'S OWN LETS */   /* in: what G reads (a call: its arguments; an element written in place: the names it reads) */   /* Gname: G's name, when a let binds it (EXPLICIT BINDING) */
 static PL *plinfo; static unsigned char *pl_done; static int plpar, pl_unit;   /* pl_unit: writing a data unit (its runtime has the threads) */
 static int pl_ment(const Expr *e, int f, int k, unsigned char *seen) {   /* does e read parameter k of f? */
   if (!e || seen[e->id]) return 0;
@@ -1977,11 +1977,22 @@ static int pl_split(const Expr *e, int f, int acc, const Expr **G, unsigned char
 /* AN ELEMENT WRITTEN IN PLACE.  When A's part that does not read acc is not a call -- the function a per-pixel loop
    applies was small enough to be written into the loop -- that part is G itself, and what it reads (the state's
    parameters, the chain's names) are its arguments. */
+static const unsigned char *pl_cmark;               /* (the chain's lets, when the element may read their names: below) */
+static int pl_rdc(const Expr *e, unsigned char *seen) {   /* does e read a name pl_cmark marks? */
+  if (!e || seen[e->id]) return 0;
+  seen[e->id] = 1;
+  if (e->op == E_VAR) return e->bind && pl_cmark[e->bind->id];
+  if (pl_rdc(e->a, seen) || pl_rdc(e->b, seen) || (e->op != E_CTOR && pl_rdc(e->c, seen))) return 1;
+  for (int i = 0; i < e->nargs && e->args; i++) if (pl_rdc(e->args[i], seen)) return 1;
+  return 0;
+}
 static int pl_splitx(const Expr *e, int f, int acc, const Expr **G, unsigned char *seen) {
   if (!e || seen[e->id]) return 1;
   seen[e->id] = 1;
   if (!pl_m(e, f, acc)) {
-    unsigned char *s2 = calloc((size_t)eid + 1, 1); int r = !pl_params(e, f, s2); free(s2);
+    unsigned char *s2 = calloc((size_t)eid + 1, 1); int r = !pl_params(e, f, s2);
+    if (r && pl_cmark) { memset(s2, 0, (size_t)eid + 1); r = !pl_rdc(e, s2); }
+    free(s2);
     if (r && e->op != E_VAR) return 1;               /* (a constant) */
     if (*G && *G != e) return 0;
     *G = e; return 1;
@@ -2033,6 +2044,38 @@ static int pl_mskip(const Expr *e, int f, int k, const Expr *skip) {   /* pl_m, 
    one let's call, or the one call in A; the base is acc after the drops of the rest of the state.  The loop that
    walks the states evaluates the chain IN ORDER and keeps G's ARGUMENTS -- with whatever counts they took --
    so what the threads run is exactly the calls the loop would have made) */
+/* THE ELEMENT'S OWN LETS.  A function applied per element that was written into the loop leaves its lets in the
+   loop's chain -- a pixel's noise, its ray's hit -- and the element in A is then only what is made of them: the
+   colour packed from three names.  The lets that nothing but the element reads (not the step's other arguments, not
+   the rest of A, not a let of the chain that stays, not a drop) and that hold no data are the element's own: they go
+   with it, written before it, and the loop that walks the states binds only the rest.  What the threads then run is
+   the same expressions the loop would have evaluated, in the same order for each element. */
+static Shape shape_of(const Expr *e); static int data_drop(Shape s);
+static const Expr *pl_absorb(int f, int acc, const Expr *A, const Expr *B, const Expr *step, const Expr **chain, int nc, const Expr **Gp, unsigned char **absp) {
+  unsigned char *mark = calloc((size_t)eid + 1, 1), *ab = calloc((size_t)nc, 1);
+  for (int i = 0; i < nc; i++) if (chain[i]->op == E_LET) mark[chain[i]->id] = 1;
+  const Expr *G = *Gp; unsigned char *seen = calloc((size_t)eid + 1, 1);   /* (the element found already, or the part of A that reads the chain) */
+  if (!G) { pl_cmark = mark; if (!pl_splitx(A, f, acc, &G, seen)) G = NULL; pl_cmark = NULL; }
+  free(seen); free(mark);
+  if (!G || G->op == E_VAR || G->op == E_PARAM) { free(ab); return NULL; }
+  int any = 0;
+  for (int i = nc - 1; i >= 0; i--) {
+    const Expr *c = chain[i];
+    if (c->op != E_LET || pl_m(c->a, f, acc) || data_drop(shape_of(c->a)) >= 0) continue;
+    int read = pl_in(G, c->bind, NULL), out = pl_in(A, c->bind, G) || pl_in(B->a, c->bind, NULL);
+    for (int j = i + 1; j < nc && !out; j++) {
+      const Expr *d = chain[j];
+      if (d->op == E_DROP) { for (const struct Drop *x = d->drops; x; x = x->next) if (pl_in(x->p, c->bind, NULL)) out = 1; }
+      else if (pl_in(d->a, c->bind, NULL)) { if (ab[j]) read = 1; else out = 1; }
+    }
+    for (int k = 0; k < step->nargs && !out; k++) if (k != acc && pl_in(step->args[k], c->bind, NULL)) out = 1;
+    if (read && !out) ab[i] = 1, any = 1;
+  }
+  if (!any) { free(ab); return NULL; }
+  const Expr *w = G;                                 /* the lets, in order, around the element (each a copy of the chain's: its id, its name) */
+  for (int i = nc - 1; i >= 0; i--) if (ab[i]) { Expr *l = malloc(sizeof *l); *l = *chain[i]; l->b = (Expr *)w; w = l; }
+  *Gp = G; *absp = ab; return w;
+}
 static int pl_ok(int f) {
   if (!plinfo || f < 0 || f >= nfun || (hasd && hasd[f]) || nfv[f] || !funs[f].body) return 0;
   if (plinfo[f].acc >= 0) return plinfo[f].acc > 0 || plinfo[f].G;   /* (decided: acc 0 with G set is acc 0) */
@@ -2055,22 +2098,26 @@ static int pl_ok(int f) {
     const Expr *step = x;
     if (bad || step->op != E_CALL || step->k != f || step->nargs != funs[f].arity || pl_m(B->a, f, acc)) { free(chain); continue; }
     for (const struct Drop *d = base->op == E_DROP ? base->drops : NULL; d; d = d->next) if (pl_m(d->p, f, acc)) bad = 1;
-    const Expr *A = step->args[acc], *G = NULL, *Gname = NULL;
+    const Expr *A = step->args[acc], *G = NULL, *Gname = NULL, *Gw = NULL; unsigned char *absorbed = NULL;
     for (int i = 0; i < nc && !G; i++)                /* G named by a let, read by A */
       if (chain[i]->op == E_LET && chain[i]->a->op == E_CALL && chain[i]->a->k != f && pl_in(A, chain[i]->bind, NULL)) {
         /* (and A reads no other name of the chain: an element computed from several -- a ray's hit, then its
             light from the hit -- is the whole element, written in place, below) */
         int other = 0;
         for (int j = 0; j < nc && !other; j++) if (j != i && chain[j]->op == E_LET && pl_in(A, chain[j]->bind, NULL)) other = 1;
+        /* (nor the loop's other parameters: a colour made from the call's value and the time is made per element too) */
+        for (int k = 0; k < step->nargs && !other; k++) if (k != acc && pl_mskip(A, f, k, NULL)) other = 1;
         if (!other) { G = chain[i]->a; Gname = chain[i]->bind; }
       }
     if (!G) { unsigned char *seen = calloc((size_t)eid + 1, 1); if (!pl_split(A, f, acc, &G, seen)) G = NULL; free(seen); }
     const Expr **in = NULL; int nin = 0;
     if (!G) {                                        /* (see AN ELEMENT WRITTEN IN PLACE) */
       unsigned char *seen = calloc((size_t)eid + 1, 1); if (!pl_splitx(A, f, acc, &G, seen)) G = NULL; free(seen);
-      if (G && (G->op == E_PARAM || G->op == E_VAR || G->op == E_CONST || (!has_call(G) && pl_size(G, 12) < 12))) G = NULL;   /* (too little to be worth a thread) */
+      if (nc) Gw = pl_absorb(f, acc, A, B, step, chain, nc, &G, &absorbed);   /* (see THE ELEMENT'S OWN LETS) */
+      const Expr *Gs = Gw ? Gw : G;
+      if (G && (Gs->op == E_PARAM || G->op == E_VAR || G->op == E_CONST || (!has_call(Gs) && pl_size(Gs, 12) < 12))) G = NULL;   /* (too little to be worth a thread) */
       if (G) { unsigned char *sn = calloc((size_t)eid + 1, 1), *inner = calloc((size_t)eid + 1, 1); int cap = 0;
-        if (!pl_inputs(G, f, sn, inner, &in, &nin, &cap)) G = NULL;
+        if (!pl_inputs(Gs, f, sn, inner, &in, &nin, &cap)) G = NULL;
         free(sn); free(inner); }
       for (int i = 0; G && i < nin; i++) if (in[i]->op == E_PARAM && in[i]->k == acc) G = NULL;
     } else if (G->op == E_CALL) { in = malloc(sizeof *in * (size_t)(G->nargs + 1)); nin = G->nargs; for (int i = 0; i < nin; i++) in[i] = G->args[i]; }
@@ -2089,9 +2136,10 @@ static int pl_ok(int f) {
       if (pl_m(step->args[k], f, acc) || (Gname && pl_in(step->args[k], Gname, NULL)) || pl_in(step->args[k], G, NULL)) bad = 1;
       if (pl_mskip(A, f, k, G)) bad = 1;
     }
-    if (bad) { free(chain); free(in); continue; }
-    PL *L = &plinfo[f]; L->in = in; L->nin = nin;
+    if (bad) { free(chain); free(in); free(absorbed); continue; }
+    PL *L = &plinfo[f]; L->in = in; L->nin = nin; L->Gw = Gw; L->absorbed = absorbed;
     L->acc = acc; L->base_then = !side; L->cond = B->a; L->step = step; L->G = G; L->Gname = Gname; L->base = base; L->chain = chain; L->nchain = nc;
+    if (dbg && Gw) { int na = 0; for (int i = 0; i < nc; i++) na += absorbed[i]; DBG("f%d's elements take %d of its lets with them\n", f, na); }
     if (dbg) { if (G->op == E_CALL) DBG("f%d folds independent steps: its calls of f%" PRId64 " run in parallel\n", f, G->k); else DBG("f%d folds independent steps: its elements (of %d input%s) run in parallel\n", f, nin, nin == 1 ? "" : "s"); }
     return 1;
   }
@@ -2306,7 +2354,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   if (pl_done[f]) return 1;
   pl_done[f] = 1;
   const PL *L = &plinfo[f]; int ar = funs[f].arity, ok = 1, se = emitting; emitting = f;
-  const Expr *G = L->G; int na = L->nin; const Expr *const *GA = L->in; int inplace = G->op != E_CALL;
+  const Expr *G = L->G, *Gw = L->Gw ? L->Gw : G; int na = L->nin; const Expr *const *GA = L->in; int inplace = G->op != E_CALL;
   Buf g = nbuf(1024), w = nbuf(2048);
   /* G, as a function of its arguments (their nodes stand for them while it is written) */
   put(&g, "static int64_t f%d_g(", f); for (int i = 0; i < na; i++) put(&g, "int64_t a%d, ", i); put(&g, "int d) { return ");
@@ -2314,7 +2362,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   { int a0 = nvar; nvar += na; int *sv = malloc(sizeof *sv * (size_t)(2 * na + 1));
     for (int i = 0; i < na; i++) { Expr *a = (Expr *)GA[i]; sv[2 * i] = a->var; sv[2 * i + 1] = a->vscope; a->var = a0 + i; a->vscope = fscope; }
     put(&g, "({ "); for (int i = 0; i < na; i++) put(&g, "int64_t v%d = a%d; ", a0 + i, i);
-    ok = emitx(&g, pre, G, 1, budget - 1); put(&g, "; })");
+    ok = emitx(&g, pre, Gw, !L->Gw, budget - 1); put(&g, "; })");   /* (an element with its lets runs on a thread of its own already: its loops are its own, not folded across threads again) */
     for (int i = 0; i < na; i++) { Expr *a = (Expr *)GA[i]; a->var = sv[2 * i]; a->vscope = sv[2 * i + 1]; }
     free(sv); }
   put(&g, "; }\n");
@@ -2350,6 +2398,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
       continue;
     }
     if (c->bind == L->Gname) { PL_GARGS(); continue; }
+    if (L->absorbed && L->absorbed[i]) continue;    /* (the element's own: see THE ELEMENT'S OWN LETS) */
     int v = nvar++; put(&w, "      int64_t v%d = ", v); ok = ok && emitx(&w, pre, c->a, 0, budget - 1); put(&w, ";\n");
     c->bind->var = v; c->bind->vscope = fscope;
   }
@@ -2366,7 +2415,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   put(&w, "\n    } }\n");
   /* every G at once: the threads and this one take states in turn */
   put(&w, "  int64_t *g = malloc(sizeof(int64_t) * (size_t)(n + 1));\n");
-  { unsigned char *vecs = calloc((size_t)na + 1, 1); char *ker = getenv("LIN_GPU_OFF") ? NULL : gl_kernel(f, G, GA, na, vecs);   /* (see THE GPU) */
+  { unsigned char *vecs = calloc((size_t)na + 1, 1); char *ker = getenv("LIN_GPU_OFF") ? NULL : gl_kernel(f, Gw, GA, na, vecs);   /* (see THE GPU) */
     if (ker) {
       uint64_t h = 1469598103934665603ULL; for (const char *c = ker; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ULL;
       Buf q = nbuf(strlen(ker) * 2 + 64);

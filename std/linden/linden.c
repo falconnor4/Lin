@@ -42,6 +42,9 @@
  * THE ANSWER (keys): the buttons held, and in bits 8..15 the ones pressed since the last frame.
  *     1 left  2 right  4 up  8 down  16 A (space, z)  32 B (x, shift)  64 start (enter)  128 quit
  * `quit` is the window closing or Escape -- or, headless, the frame budget running out.
+ * Bits 32..47 and 48..62 are the WINDOW'S SIZE in pixels (the size a frame of size 0 0 is drawn at): a game that
+ * draws at the screen's resolution learns it as input, like a key -- so a frame is still a pure function of what
+ * the game was told, and a page that resizes its canvas changes only an input (linden.lin: width, height).
  *
  *     linden_mouse   x + 65536*y + 2^32*buttons, in frame pixels
  *     linden_rewind  LINDEN_REWIND: how many frames game_with keeps to rewind through (0: none)
@@ -548,11 +551,12 @@ static void tape(void) {
 #endif
 }
 
-static int answer(void) {
+static int64_t answer(void) {
   tape();
   int pressed = held & ~prev_held;
   prev_held = held;
-  return held | pressed << 8;
+  native_size();
+  return (int64_t)(held | pressed << 8) | (int64_t)native_w << 32 | (int64_t)native_h << 48;
 }
 
 /* ---------------- the browser: the page reads the buffer and writes the input ---------------- */
@@ -561,6 +565,8 @@ LD_EXPORT uint32_t *linden_fb(void) { return fb; }
 LD_EXPORT int linden_w(void) { return W; }
 LD_EXPORT int linden_h(void) { return H; }
 LD_EXPORT void linden_input(int keys, int mx, int my, int mb) { held = keys; mouse_x = mx; mouse_y = my; mouse_b = mb; }
+/* the canvas's size in device pixels, as the page renders it: a frame of size 0 0 is drawn at it from the next frame */
+LD_EXPORT void linden_resize(int w, int h) { native_size(); if (w > 0 && h > 0 && w <= 16384 && h <= 16384) { native_w = w; native_h = h; } }
 /* the page's Web Audio asks for the next n samples (at linden_rate a second); 0 while nothing has sounded */
 static int16_t *audio_buf; static int audio_cap;
 LD_EXPORT int linden_rate(void) { return RATE; }
@@ -570,7 +576,7 @@ LD_EXPORT int16_t *linden_audio(int n) {
   sound_mix(audio_buf, n);
   return audio_buf;
 }
-static int present(void) { lin_io_yield = 1; return answer(); }   /* the page's turn: show it, then resume */
+static int64_t present(void) { lin_io_yield = 1; return answer(); }   /* the page's turn: show it, then resume */
 #else
 
 /* ---------------- headless ---------------- */
@@ -723,7 +729,7 @@ static void x_present(void) {
 }
 #endif
 
-static int present(void) {
+static int64_t present(void) {
   if (headless < 0) {
     const char *h = getenv("LINDEN_HEADLESS"), *fr = getenv("LINDEN_FRAMES");
     headless = h && *h && strcmp(h, "0");

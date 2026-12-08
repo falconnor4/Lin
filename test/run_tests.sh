@@ -202,6 +202,15 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_3d.sh"; cat "$L3_LOG"
 fi
 rm -f "$L3_LOG"
+# Tier 2.7961: per-pixel Lin shaders (std/linden/shader.lin): three examples at two window sizes, each picture the
+# window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
+LS_LOG=$(mktemp)
+if bash test/linden_shader.sh "$LIN_BIN" >"$LS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 25)); echo "PASS test/linden_shader.sh ($(tail -1 "$LS_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_shader.sh"; cat "$LS_LOG"
+fi
+rm -f "$LS_LOG"
 # Linden's 3D engine: the courtyard bakes its light field in Lin, uploads its world and renders at LINDEN_RES; the
 # light field carries the walls' colours onto the sand (test/linden_courtyard.sh).
 LC_LOG=$(mktemp)

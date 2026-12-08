@@ -2,53 +2,72 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Linden</title>
 <script src="coi.js"></script>
 <style>
-  :root { --bg: #fbfaf7; --fg: #1d1d1b; --muted: #6b6a66; --line: #e3e0d8; --panel: #ffffff; --accent: #2f5d50; --err: #a3342b; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #161615; --fg: #e9e7e1; --muted: #9a978f; --line: #2c2b28; --panel: #1e1e1c; --accent: #7fb8a4; --err: #e0786e; } }
+  :root { --fg: #ecebe6; --muted: #a9a69e; --line: rgba(255,255,255,.14); --panel: rgba(18,18,17,.72); --accent: #7fb8a4; --err: #f0938a; }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
-  main { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  p.sub { margin: 0 0 16px; color: var(--muted); }
-  .bar { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
-  select, button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); }
-  button.run { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--fg); font: 14px/1.45 system-ui, sans-serif; overflow: hidden; }
+  /* the picture fills the window; a game of a fixed size is scaled up whole, letterboxed */
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; outline: none; }
+  .ui { position: fixed; top: 12px; left: 12px; max-width: min(560px, calc(100vw - 24px)); padding: 10px 12px; border-radius: 10px;
+        background: var(--panel); border: 1px solid var(--line); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: opacity .25s; }
+  .ui.hide { opacity: 0; pointer-events: none; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 15px; margin: 0; font-weight: 650; }
+  h1 a { color: var(--muted); font-weight: 400; font-size: 13px; text-decoration: none; margin-left: 6px; }
+  select, button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: rgba(255,255,255,.06); color: var(--fg); }
+  select option { background: #222; }
+  button.run { background: var(--accent); color: #10201b; border-color: var(--accent); font-weight: 650; }
   button:disabled { opacity: .5; }
-  canvas { display: block; width: 100%; max-width: 800px; image-rendering: pixelated; background: #000; border-radius: 8px; border: 1px solid var(--line); touch-action: none; }
-  #status { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
-  pre { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--err); white-space: pre-wrap; margin: 8px 0 0; }
-  /* touch controls: a d-pad on the left, the buttons on the right; shown on touch screens only */
-  .pad { display: none; justify-content: space-between; align-items: center; margin-top: 12px; gap: 16px; user-select: none; -webkit-user-select: none; touch-action: none; }
+  label { color: var(--muted); font-size: 13px; }
+  #status { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; margin-top: 6px; }
+  .help { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+  kbd { font: 11.5px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+  pre { font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--err); white-space: pre-wrap; margin: 6px 0 0; max-height: 30vh; overflow: auto; }
+  pre:empty { display: none; }
+  /* touch controls, over the picture: a d-pad on the left, the buttons on the right; touch screens only */
+  .pad { position: fixed; left: 0; right: 0; bottom: 0; display: none; justify-content: space-between; align-items: flex-end; padding: 16px;
+         padding-bottom: max(16px, env(safe-area-inset-bottom)); user-select: none; -webkit-user-select: none; touch-action: none; pointer-events: none; }
   @media (pointer: coarse) { .pad { display: flex; } }
-  .dpad { display: grid; grid-template-columns: repeat(3, 56px); grid-template-rows: repeat(3, 56px); gap: 4px; }
+  .dpad { display: grid; grid-template-columns: repeat(3, 54px); grid-template-rows: repeat(3, 54px); gap: 4px; }
   .dpad [data-k="4"] { grid-column: 2; grid-row: 1; } .dpad [data-k="1"] { grid-column: 1; grid-row: 2; }
   .dpad [data-k="2"] { grid-column: 3; grid-row: 2; } .dpad [data-k="8"] { grid-column: 2; grid-row: 3; }
-  .acts { display: grid; grid-template-columns: repeat(2, 64px); gap: 8px; }
+  .acts { display: grid; grid-template-columns: repeat(2, 62px); gap: 8px; }
   .acts [data-k="64"] { grid-column: span 2; min-height: 40px; }
-  .pad button { min-width: 0; min-height: 56px; font-size: 18px; touch-action: none; }
-  kbd { font: 12px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; background: var(--panel); }
+  .pad button { pointer-events: auto; min-height: 54px; font-size: 18px; touch-action: none; background: rgba(20,20,20,.45); }
 </style>
 </head>
 <body>
-<main>
-  <h1>Linden</h1>
-  <p class="sub"><a href="index.html">Lin playground</a></p>
-  <p class="sub">A Lin game, its frames computed by the Lin engine compiled to WebAssembly. Arrows or <kbd>WASD</kbd> to move, <kbd>Space</kbd>/<kbd>Z</kbd>, <kbd>X</kbd>, <kbd>Enter</kbd> -- or a gamepad, or the buttons on a touch screen.</p>
-  <div class="bar">
+<canvas id="screen" tabindex="0" aria-label="Game screen"></canvas>
+<div class="ui" id="ui">
+  <div class="row">
+    <h1>Linden<a href="index.html">Lin playground</a></h1>
+  </div>
+  <div class="row" style="margin-top:8px">
     <select id="game" aria-label="Game"></select>
     <button class="run" id="start" disabled>Start</button>
-    <span id="status">loading…</span>
+    <label for="scale">resolution</label>
+    <select id="scale" aria-label="Render resolution">
+      <option value="auto">auto</option>
+      <option value="0.25">¼ window</option>
+      <option value="0.5">½ window</option>
+      <option value="1">window</option>
+      <option value="4k">4K (3840×2160)</option>
+    </select>
+    <button id="full" title="Full screen (F)">⛶</button>
+    <button id="hide" title="Hide this panel (H)">hide</button>
   </div>
-  <canvas id="screen" width="160" height="120" tabindex="0" aria-label="Game screen"></canvas>
-  <div class="pad" aria-label="Touch controls">
-    <div class="dpad"><button data-k="4" aria-label="Up">▲</button><button data-k="1" aria-label="Left">◀</button><button data-k="2" aria-label="Right">▶</button><button data-k="8" aria-label="Down">▼</button></div>
-    <div class="acts"><button data-k="32">B</button><button data-k="16">A</button><button data-k="64">Start</button></div>
-  </div>
+  <div class="help">Arrows / <kbd>WASD</kbd> move, <kbd>Space</kbd>/<kbd>Z</kbd> A, <kbd>X</kbd> B, <kbd>Enter</kbd> start, a gamepad, or touch.
+    <kbd>F</kbd> full screen, <kbd>H</kbd> this panel.</div>
+  <div id="status">loading…</div>
   <pre id="err"></pre>
-</main>
+</div>
+<div class="pad" aria-label="Touch controls">
+  <div class="dpad"><button data-k="4" aria-label="Up">▲</button><button data-k="1" aria-label="Left">◀</button><button data-k="2" aria-label="Right">▶</button><button data-k="8" aria-label="Down">▼</button></div>
+  <div class="acts"><button data-k="32">B</button><button data-k="16">A</button><button data-k="64">Start</button></div>
+</div>
 <script type="module">
 // Threads when the page is cross-origin isolated (coi.js arranges that on a host that sends no headers), else one:
 // the same engine, the same pictures (web/build.sh, THREADS).
@@ -61,12 +80,14 @@ const { default: createLin } = await import(at(MT ? 'lin-mt.js' : 'lin.js'));
 // keeps the old length)
 const heap = () => lin.wasmMemory ? lin.wasmMemory.buffer : lin.HEAPU8.buffer;
 const $ = (id) => document.getElementById(id);
+const MAXW = 3840, MAXH = 2160;   // the largest picture asked for: 4K
+
+// ---- input ----
 // Keys as linden.lin numbers them (key_left 1 ... key_quit 128); Linden works out what was pressed since the last frame.
 const KEYS = { ArrowLeft: 1, KeyA: 1, ArrowRight: 2, KeyD: 2, ArrowUp: 4, KeyW: 4, ArrowDown: 8, KeyS: 8,
                Space: 16, KeyZ: 16, KeyX: 32, ShiftLeft: 32, ShiftRight: 32, Enter: 64 };
 let held = 0, touch = 0, lin = null, raf = 0, mouse = [0, 0, 0];
-// A gamepad, in the standard mapping: the left stick or the d-pad, A/B, Start.
-function pad() {
+function pad() {   // a gamepad, in the standard mapping: the left stick or the d-pad, A/B, Start
   let k = 0;
   for (const g of navigator.getGamepads ? navigator.getGamepads() : []) {
     if (!g) continue;
@@ -76,8 +97,36 @@ function pad() {
   }
   return k;
 }
-// Sound: Linden mixes it (std/linden/linden.c, SOUND); the page asks for the next samples a little ahead of
-// the audio clock and queues them.  The context starts on the Start click: a page may not make sound before one.
+addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'SELECT') return;
+  if (e.code === 'KeyF' && !e.repeat) { fullscreen(); return; }
+  if (e.code === 'KeyH' && !e.repeat) { $('ui').classList.toggle('hide'); return; }
+  const k = KEYS[e.code]; if (k && lin) { held |= k; e.preventDefault(); }
+});
+addEventListener('keyup', (e) => { const k = KEYS[e.code]; if (k) held &= ~k; });
+addEventListener('blur', () => { held = 0; touch = 0; });
+for (const b of document.querySelectorAll('.pad button')) {
+  const k = +b.dataset.k;
+  b.addEventListener('pointerdown', (e) => { touch |= k; e.preventDefault(); });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, () => { touch &= ~k; });
+}
+const cv = $('screen');
+let view = { x: 0, y: 0, w: 1, h: 1 };   // where the picture is on the canvas, in canvas pixels (the letterbox)
+cv.addEventListener('pointermove', (e) => {   // the mouse, in the picture's own pixels
+  const r = cv.getBoundingClientRect(), sx = cv.width / r.width, sy = cv.height / r.height;
+  const fw = lin ? lin._linden_w() : 1, fh = lin ? lin._linden_h() : 1;
+  mouse[0] = Math.max(0, Math.min(fw - 1, ((e.clientX - r.left) * sx - view.x) * fw / view.w | 0));
+  mouse[1] = Math.max(0, Math.min(fh - 1, ((e.clientY - r.top) * sy - view.y) * fh / view.h | 0));
+});
+cv.addEventListener('pointerdown', () => { mouse[2] = 1; cv.focus(); }); cv.addEventListener('pointerup', () => { mouse[2] = 0; });
+function fullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen?.().catch(() => {});
+}
+$('full').onclick = fullscreen; $('hide').onclick = () => $('ui').classList.add('hide');
+
+// ---- sound ----
+// Linden mixes it (std/linden/linden.c, SOUND); the page asks for the next samples a little ahead of the audio
+// clock and queues them.  The context starts on the Start click: a page may not make sound before one.
 let audio = null, audioAt = 0;
 function sound() {
   if (!audio || !lin) return;
@@ -92,38 +141,100 @@ function sound() {
     audioAt += n / rate;
   }
 }
-addEventListener('keydown', (e) => { const k = KEYS[e.code]; if (k && lin) { held |= k; e.preventDefault(); } });
-addEventListener('keyup', (e) => { const k = KEYS[e.code]; if (k) held &= ~k; });
-addEventListener('blur', () => { held = 0; touch = 0; });
-for (const b of document.querySelectorAll('.pad button')) {
-  const k = +b.dataset.k;
-  b.addEventListener('pointerdown', (e) => { touch |= k; e.preventDefault(); });
-  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, () => { touch &= ~k; });
+
+// ---- the picture ----
+// Linden's frame buffer is 0x00RRGGBB words: little-endian bytes B, G, R, 0.  They go to the GPU as they are, an RGBA
+// texture, and the shader reads them back as .bgr -- no pass over the pixels in JavaScript, which at 4K is eight
+// million of them a frame.  (Copied first into a buffer of the page's own: a texture is not made from shared memory.)
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false })
+        || cv.getContext('webgl', { antialias: false, alpha: false });
+let tex = null, stage = null, texW = 0, texH = 0, c2d = null, img = null;
+if (gl) {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const pr = gl.createProgram();
+  gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 p; varying vec2 uv; void main() { uv = vec2(p.x * .5 + .5, .5 - p.y * .5); gl_Position = vec4(p, 0., 1.); }'));
+  gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 uv; uniform sampler2D t; void main() { gl_FragColor = vec4(texture2D(t, uv).bgr, 1.); }'));
+  gl.linkProgram(pr); gl.useProgram(pr);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+} else c2d = cv.getContext('2d');
+
+function fitCanvas() {   // the canvas has the display's own pixels
+  const dpr = devicePixelRatio || 1, w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
 }
-const cv = $('screen'), cx = cv.getContext('2d');
-cv.addEventListener('pointermove', (e) => { const r = cv.getBoundingClientRect(); mouse[0] = (e.clientX - r.left) * cv.width / r.width | 0; mouse[1] = (e.clientY - r.top) * cv.height / r.height | 0; });
-cv.addEventListener('pointerdown', () => { mouse[2] = 1; }); cv.addEventListener('pointerup', () => { mouse[2] = 0; });
-
-const games = (await (await fetch(at('games.txt'))).text()).split('\n').filter(Boolean);
-for (const g of games) $('game').add(new Option(g.replace(/\.lin$/, ''), g));
-if (!games.length) $('status').textContent = 'no game built: run web/build.sh examples/linden/leaves.lin';
-else { $('start').disabled = false; $('status').textContent = 'ready'; }
-
-let img = null;
 function blit() {
   const w = lin._linden_w(), h = lin._linden_h();
   if (!w || !h) return;
-  if (cv.width !== w || cv.height !== h || !img) { cv.width = w; cv.height = h; img = cx.createImageData(w, h); }
-  const px = new Uint32Array(heap(), lin._linden_fb() >>> 0, w * h), d = img.data;   // 0xRRGGBB
-  for (let i = 0, j = 0; i < w * h; i++, j += 4) { const p = px[i]; d[j] = p >> 16 & 255; d[j + 1] = p >> 8 & 255; d[j + 2] = p & 255; d[j + 3] = 255; }
-  cx.putImageData(img, 0, 0);
+  fitCanvas();
+  // the picture as large as fits, its shape kept; a game of its own small size has its pixels a whole number of the
+  // display's where they can be (one drawn at the size the page asked for fills the window)
+  let s = Math.min(cv.width / w, cv.height / h); if (s >= 2 && !(w === asked[0] && h === asked[1])) s = Math.floor(s);
+  view = { w: Math.round(w * s), h: Math.round(h * s) }; view.x = (cv.width - view.w) >> 1; view.y = (cv.height - view.h) >> 1;
+  const src = new Uint8Array(heap(), lin._linden_fb() >>> 0, w * h * 4);
+  if (gl) {
+    if (!stage || stage.length !== w * h * 4) stage = new Uint8Array(w * h * 4);
+    stage.set(src);
+    if (texW !== w || texH !== h) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, stage); texW = w; texH = h; }
+    else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, stage);
+    gl.viewport(0, 0, cv.width, cv.height); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.viewport(view.x, cv.height - view.y - view.h, view.w, view.h); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  } else {                                                    // (no WebGL: the pixels by hand)
+    if (!img || img.width !== w || img.height !== h) img = new ImageData(w, h);
+    const d = img.data;
+    for (let i = 0; i < w * h * 4; i += 4) { d[i] = src[i + 2]; d[i + 1] = src[i + 1]; d[i + 2] = src[i]; d[i + 3] = 255; }
+    const off = new OffscreenCanvas(w, h); off.getContext('2d').putImageData(img, 0, 0);
+    c2d.imageSmoothingEnabled = false; c2d.fillStyle = '#000'; c2d.fillRect(0, 0, cv.width, cv.height);
+    c2d.drawImage(off, view.x, view.y, view.w, view.h);
+  }
 }
+
+// ---- the resolution a full-window game draws at ----
+// A game that says `frame 0 0` draws at the size the page tells Linden (linden_resize).  That is the window's size in
+// display pixels times the chosen fraction, at most 4K -- or, on "auto", the fraction that keeps a frame of Lin near
+// a target time: lowered when frames are slow, raised again when there is room.
+const STEPS = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1];
+let autoStep = 3;
+function renderSize() {
+  const mode = $('scale').value, dpr = devicePixelRatio || 1;
+  if (mode === '4k') return [MAXW, MAXH];
+  const f = mode === 'auto' ? STEPS[autoStep] : +mode;
+  let w = Math.max(16, Math.round(innerWidth * dpr * f)), h = Math.max(16, Math.round(innerHeight * dpr * f));
+  const k = Math.min(1, MAXW / Math.max(w, h), MAXH / Math.min(w, h));   // (the long side at most 4K's, the short too)
+  return [Math.max(16, Math.round(w * k)), Math.max(16, Math.round(h * k))];
+}
+let asked = [0, 0];
+function resize() { if (lin) { asked = renderSize(); lin._linden_resize(asked[0], asked[1]); } }
+addEventListener('resize', resize);
+$('scale').onchange = () => { resize(); cv.focus(); };
+function adapt(ms) {   // (auto: aim for a frame of Lin in 20-45 ms)
+  if ($('scale').value !== 'auto') return;
+  const was = autoStep;
+  if (ms > 45 && autoStep > 0) autoStep--;
+  else if (ms < 20 && autoStep < STEPS.length - 1) autoStep++;
+  if (autoStep !== was) resize();
+}
+
+// ---- the games ----
+const games = (await (await fetch(at('games.txt'))).text()).split('\n').filter(Boolean);
+for (const g of games) $('game').add(new Option(g.replace(/\.lin$/, ''), g));
+const want = new URLSearchParams(location.search).get('game');
+if (want && games.includes(want + '.lin')) $('game').value = want + '.lin';
+if (!games.length) $('status').textContent = 'no game built: run web/build.sh examples/linden/leaves.lin';
+else { $('start').disabled = false; $('status').textContent = 'ready'; }
+
 async function start() {
   cancelAnimationFrame(raf); $('err').textContent = '';
-  try { if (!audio) audio = new AudioContext(); if (audio.state === 'suspended') audio.resume(); audioAt = 0; } catch { audio = null; } $('start').disabled = true; $('status').textContent = 'starting…';
+  try { if (!audio) audio = new AudioContext(); if (audio.state === 'suspended') audio.resume(); audioAt = 0; } catch { audio = null; }
+  $('start').disabled = true; $('status').textContent = 'starting…';
   try {
     const src = await (await fetch(at('games/' + $('game').value))).text();
     lin = await createLin({ locateFile: at, mainScriptUrlOrBlob: at(MT ? 'lin-mt.js' : 'lin.js'), print: () => {}, printErr: (s) => { $('err').textContent += s + '\n'; } });
+    resize();                                                 // (before the first frame: the game's first size is the page's)
     try { lin.FS.mkdir('/examples'); } catch {} try { lin.FS.mkdir('/examples/linden'); } catch {}
     lin.FS.writeFile('/examples/linden/game.lin', src); lin.FS.chdir('/');
     try { lin.callMain(['examples/linden/game.lin']); } catch (e) { if (!(e && e.name === 'ExitStatus')) throw e; }
@@ -135,7 +246,12 @@ async function start() {
       lin._linden_input(held | touch | pad(), mouse[0], mouse[1], mouse[2]);
       const t0 = performance.now(), alive = lin._lin_resume(); ms += performance.now() - t0; n++;
       blit(); sound();
-      if (performance.now() - last > 500) { $('status').textContent = `${(ms / n).toFixed(1)} ms of Lin per frame, ${MT ? navigator.hardwareConcurrency + ' threads' : 'one thread'}`; window.linMs = ms / n; n = 0; ms = 0; last = performance.now(); }
+      const now = performance.now();
+      if (now - last > 500) {
+        const per = ms / n; window.linMs = per; adapt(per);
+        $('status').textContent = `${lin._linden_w()}×${lin._linden_h()}, ${per.toFixed(1)} ms of Lin a frame, ${(1000 * n / (now - last)).toFixed(0)} fps, ${MT ? navigator.hardwareConcurrency + ' threads' : 'one thread'}`;
+        n = 0; ms = 0; last = now;
+      }
       if (alive) raf = requestAnimationFrame(tick); else { $('status').textContent = 'the game ended'; $('start').disabled = false; }
     };
     raf = requestAnimationFrame(tick);
@@ -144,6 +260,7 @@ async function start() {
   $('start').disabled = false;
 }
 $('start').onclick = start;
+fitCanvas();
 </script>
 </body>
 </html>
