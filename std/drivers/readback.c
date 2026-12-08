@@ -607,16 +607,26 @@ static StepRun step_run(void) {
    reader cannot tell one copy from the other (measured: the loop's state read as the copy it came from, or not
    at all).  The copy takes everything wired to the step -- what it shares with the rest of the net through fans
    comes along, as structure nothing will ask for again -- unless that reaches a holder: then it stops at the
-   step's SHARES (a fan entered at an auxiliary port) and treats each by what the share leads to.  A share of
-   something the step USES (a definition, a value) gives the copy a share of its own, a fresh fan; a share the
-   step FEEDS (the argument or body of an application or abstraction still waiting) gets an eraser on the copy:
-   the step's own contribution is there already, and a copy adds nothing to it.  A wire to a node already gone
+   step's SHARES (a fan entered at an auxiliary port).  A share of something the step USES (a definition, a
+   value) gives the copy a share of its own, a fresh fan.  A share the step FEEDS (the argument or body of an
+   application or abstraction still waiting) is not copied at all: what the step puts into it may be the step's
+   own VARIABLE, which the copy binds to a state of its own, and an eraser on the copy's side leaves the
+   application waiting for the original's variable, which nothing ever binds (measured: a loop whose state was
+   a vector, on the net, printed a stuck term -- forcing the state split operators in the trie code the step
+   shares with it, and the step fed those through the splits' fans).  The turn is then the lazy copy below,
+   the calculus's own duplication, which is right whatever the step shares.  A wire to a node already gone
    (left by a rewrite that discarded what it led to) is neither: the copy's end gets an eraser, and it no longer
    costs the turn its closed copy (measured: one such wire made every turn of a loop share its step's
    constants through fans, and the fans tangled the state with the step).  Returns the copy's root port,
    or {-1} when the step is gone. */
 static int *cp_map, *cp_list; static size_t cp_cap;
 static int node_arity(const Net *n, int i) { int t = n->tag[i]; return t == ERA || t == ROOT ? 1 : 3; }
+/* a share the step FEEDS: the fans' principals lead to the argument or body port of an application or abstraction */
+static int share_fed(const Net *n, Port x) {
+  for (int k = 0; k < n->nn && x.node >= 0 && x.node < n->nn && !n->dead[x.node] && n->tag[x.node] == DUP && x.port != 0; k++)
+    x = n->wire[x.node * 3];
+  return x.node >= 0 && x.node < n->nn && !n->dead[x.node] && x.port == 2 && (n->tag[x.node] == APP || n->tag[x.node] == LAM);
+}
 static Port copy_closed(Net *n, int holder) {
   Port top = wire((Port){holder, 0});
   if (top.node < 0 || top.node >= n->nn || n->dead[top.node]) return (Port){-1, 0};
@@ -637,7 +647,10 @@ static Port copy_closed(Net *n, int holder) {
         if (w.node == holder) continue;                       /* (the holder: what the copy hangs from) */
         if (w.node < 0 || w.node >= n->nn || n->dead[w.node]) continue;   /* (a wire to nothing: the copy's gets an eraser) */
         if (n->tag[w.node] == ROOT) { closed = 0; break; }
-        if (edges && n->tag[w.node] == DUP && w.port != 0) continue;   /* (a share: below) */
+        if (edges && n->tag[w.node] == DUP && w.port != 0) {     /* (a share: below -- unless the step feeds it) */
+          if (share_fed(n, w)) { closed = 0; break; }
+          continue;
+        }
         if (cp_map[w.node] == -1) { cp_map[w.node] = -2; cp_list[m++] = w.node; }
       }
     }
@@ -652,13 +665,6 @@ static Port copy_closed(Net *n, int holder) {
         if (w.node == holder) continue;
         if (w.node < 0 || w.node >= n->nn || n->dead[w.node]) { net_link(n, (Port){cp_map[i], p}, net_alloc(n, ERA, scope_nil()), 1); continue; }
         if (cp_map[w.node] == -1) {                           /* a share the copy did not take in */
-          Port x = w;
-          for (int k2 = 0; k2 < n->nn && x.node >= 0 && x.node < n->nn && !n->dead[x.node] && n->tag[x.node] == DUP && x.port != 0; k2++)
-            x = n->wire[x.node * 3];
-          if (x.node >= 0 && x.node < n->nn && !n->dead[x.node] && x.port == 2 && (n->tag[x.node] == APP || n->tag[x.node] == LAM)) {
-            net_link(n, (Port){cp_map[i], p}, net_alloc(n, ERA, scope_nil()), 1);   /* (fed: the copy adds nothing) */
-            continue;
-          }
           Port d = net_alloc(n, DUP, net_fresh_label(n));    /* (used: a share of the copy's own) */
           net_link(n, (Port){d.node, 0}, w, 1);
           net_link(n, (Port){d.node, 1}, (Port){i, p}, 1);

@@ -8,7 +8,7 @@
 # the kept state must be written out onto the net first, and kept again from the next turn.  Its
 # state carries a list that grows every frame (the kept heap is reclaimed as it grows).  Everything it
 # prints and every frame it draws must be the same as with the state written out every turn
-# (LIN_STEP_KEEP_OFF) and as on the net (LIN_FN_OFF).
+# (LIN_STEP_KEEP_OFF) and as on the net (LIN_FN_OFF), a state holding a vector included.
 # usage: test/loop_keep.sh [LIN_BIN] [LIN_STD_DIR]
 # ================================================================================
 . "$(dirname "$0")/common.sh"
@@ -57,8 +57,14 @@ cat > "$TMP/v.lin" <<'LIN'
 LIN
 LIN_FN_DEBUG=2 LIN_NATIVE_CACHE="$TMP/cache" "$LIN_BIN" "$TMP/v.lin" > "$TMP/v.out" 2> "$TMP/v.log"
 LIN_STEP_KEEP_OFF=1 LIN_NATIVE_CACHE="$TMP/cache" "$LIN_BIN" "$TMP/v.lin" > "$TMP/vu.out" 2>&1
+LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/v.lin" > "$TMP/vn.out" 2>&1
+# (on the net, the turn is copied from a step that shares the vector's code with the state: the step's own
+#  variable reaches that code through fans, and the copy must bind it -- the smallest loop that showed it)
+printf '%s\n' '(io_loop (aset (array 1 4) 0 1) (\v (io_print (aget v 0) io_done)))' > "$TMP/v1.lin"
+LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/v1.lin" > "$TMP/v1.out" 2>&1
 # (0, 0+0, 0+1, 1+2, 3+3, 6+4, 10+5, then the sum 15+6)
 check "a vector in the state: the right prints, kept and written out" '[ "$(cat "$TMP/v.out")" = "00136101521" ] && cmp -s "$TMP/v.out" "$TMP/vu.out"'
+check "a vector in the state: the same prints on the net" 'cmp -s "$TMP/v.out" "$TMP/vn.out" && [ "$(cat "$TMP/v1.out")" = "1" ]'
 check "a vector in the state is kept" '[ "$(grep -c "step: the next state kept" "$TMP/v.log")" -ge 6 ]'
 [ $fail -eq 0 ] || { tail -n 5 "$TMP"/*.log; cat "$TMP"/*.out; exit 1; }
 echo "loop_keep: OK ($checks checks: $(grep -c "step: the next state kept" "$TMP/kept.log") turns kept, $(grep -c "step: the state written out" "$TMP/kept.log") written out, the same prints and frames as on the net)"

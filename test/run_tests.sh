@@ -306,7 +306,7 @@ rm -f "$IL_LOG"
 # ----------------------------------------------------------------------------
 LK_LOG=$(mktemp)
 if bash test/loop_keep.sh "$LIN_BIN" >"$LK_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/loop_keep.sh ($(tail -1 "$LK_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/loop_keep.sh ($(tail -1 "$LK_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/loop_keep.sh"; cat "$LK_LOG"
 fi
