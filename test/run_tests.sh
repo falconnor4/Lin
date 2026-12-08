@@ -396,6 +396,18 @@ fi
 rm -f "$PF_LOG"
 
 # ----------------------------------------------------------------------------
+# Tier 2.809: a foreign call's value (fsin, fcos, fpow ...) in a loop body is each copy's own, on the net as
+# compiled (test/ffi_copies.sh).
+# ----------------------------------------------------------------------------
+FC_LOG=$(mktemp)
+if bash test/ffi_copies.sh "$LIN_BIN" >"$FC_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 6)); echo "PASS test/ffi_copies.sh ($(tail -1 "$FC_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/ffi_copies.sh"; cat "$FC_LOG"
+fi
+rm -f "$FC_LOG"
+
+# ----------------------------------------------------------------------------
 # Tier 2.81: declined recursive calls are copied structurally, not by the Y knot (test/y_refs.sh).
 # ----------------------------------------------------------------------------
 YR_LOG=$(mktemp)
