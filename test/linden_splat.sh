@@ -67,7 +67,7 @@ if [ $fail = 0 ]; then
   # the floor's cells are its discs' 1 cm and the cell they reach (0.125 m): the feet land at most a cell or two up
   in_range "$ly" 0 30 && in_range "$wx" 170 205 && [ "$inw" = in ] && in_range "$ry" 270 300 \
     || { echo "FAIL: the cells: landed at $ly cm, stopped at the wall at $wx cm, $inw the wall, the ray down $ry cm"; fail=1; }
-  off=$(query "$TMP/cells.lsp" LIN_FN_OFF=1 | tr -d '"')   # (the net prints some computed strings quoted: their answers are compared)
+  off=$(query "$TMP/cells.lsp" LIN_FN_OFF=1)
   [ "$off" = "$ly $wx $inw $ry $fy" ] || { echo "FAIL: compiled '$ly $wx $inw $ry $fy', the net's '$off'"; fail=1; }
   read -r my mx minw mry _ <<<"$(query "$TMP/mesh.lsp")"
   in_range "$my" 49 51 && [ "$mx" = 530 ] && [ "$minw" = out ] && in_range "$mry" 249 251 \
