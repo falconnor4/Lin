@@ -1029,7 +1029,7 @@ static const struct { const char *name, *c; int arity, kind, in; } FROW[] = {
 };
 static int ffi_unread;   /* set by ffi_expr: the closure is a call nobody here makes -- not a number, nor a boolean */
 /* The QUERIES units ask (src/lin.h, LIN_OPS_QUERY): an E_FOP numbered past FROW is QROW's, by name. */
-static const char *QROW[256]; static int nqrow;
+static const char **QROW; static int nqrow, cqrow;
 static int cur_fid;   /* the unit function being evaluated: a float operand that is one of ITS parameters marks it */
 /* A string constant (a list of character codes) into `buf`; 0 if the value is not one. */
 static int const_str(V *v, char *buf, int cap) {
@@ -1077,7 +1077,10 @@ static Expr *ffi_expr(V *v) {
     int ident = 1; for (const char *c = name; *c; c++) ident &= (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_';
     if (ident && lin_scalar_ops_query(name, &qk)) {
       for (int i = 0; i < nqrow; i++) if (!strcmp(QROW[i], name)) qi = i;
-      if (qi < 0 && nqrow < N_OF(QROW)) { QROW[nqrow] = strdup(name); qi = nqrow++; }
+      if (qi < 0) {                                /* (as many as the program asks: grown, never capped) */
+        if (nqrow == cqrow) { const char **q = realloc(QROW, sizeof *q * (size_t)(cqrow = cqrow ? cqrow * 2 : 8)); if (!q) { fail("out of memory"); return NULL; } QROW = q; }
+        QROW[nqrow] = strdup(name); qi = nqrow++;
+      }
     }
     if (qi < 0) { ffi_unread = 1; return NULL; }   /* (data to the unit -- a frame's list of calls, say -- never a number) */
   }
