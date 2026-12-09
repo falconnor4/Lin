@@ -27,6 +27,19 @@ render net leaves $FRAMES LIN_STEP_WAIT_OFF=1
 render wturn wisps 2 LINDEN_KEYS=6,6
 render wnet wisps 2 LINDEN_KEYS=6,6 LIN_STEP_WAIT_OFF=1
 render wlong wisps 240 LINDEN_KEYS=6,6,6,4,4,4,2,16,4100,4
+# A TURN THAT WAITS AGAIN: test/linden_waits.lin's turn waits for its frame, the mouse and the mouse again, and may
+# stop between them (Enter, on frame 30) -- compiled level by level, against the net (deeper levels off)
+waits() {   # tag, env...
+  local tag=$1; shift
+  env "$@" LINDEN_HEADLESS=1 LINDEN_FRAMES=40 LINDEN_KEYS="$(printf '4,%.0s' $(seq 20))$(printf '1,%.0s' $(seq 9))64,4" \
+    LINDEN_PPM="$TMP/$tag.ppm" LIN_NATIVE_CACHE="$TMP/cache-$tag" LIN_FN_DEBUG=1 timeout 600 "$LIN_BIN" test/linden_waits.lin >"$TMP/$tag.log" 2>&1
+}
+waits deep X=1
+waits shallow LIN_STEP_DEEP_OFF=1
+for t in deep shallow; do [ -s "$TMP/$t.ppm" ] || { echo "FAIL: the $t waits run drew no picture"; tail -5 "$TMP/$t.log"; fail=1; }; done
+grep -q "step: compiled as its parts (3 waits in a row)" "$TMP/deep.log" || { echo "FAIL: a turn of three waits was not compiled as three levels"; grep "step:" "$TMP/deep.log"; fail=1; }
+grep -q "step: compiled as its parts" "$TMP/shallow.log" && { echo "FAIL: LIN_STEP_DEEP_OFF still compiled the deeper turn"; fail=1; }
+[ $fail = 0 ] && { cmp -s "$TMP/deep.ppm" "$TMP/shallow.ppm" || { echo "FAIL: the turn of three waits, compiled, draws something else than the net"; fail=1; }; }
 for t in turn net wturn wnet wlong; do
   [ -s "$TMP/$t.ppm" ] || { echo "FAIL: the $t run drew no picture"; tail -5 "$TMP/$t.log"; fail=1; }
 done
@@ -37,4 +50,4 @@ for t in turn wturn wlong; do
 done
 grep -q "step: compiled as its parts" "$TMP/net.log" && { echo "FAIL: LIN_STEP_WAIT_OFF still compiled the turn"; fail=1; }
 [ $fail = 0 ] || exit 1
-echo "linden_turn: OK ($FRAMES frames of leaves.lin and 2 of wisps.lin: the compiled turn draws what the net draws; 240 frames of wisps compiled)"
+echo "linden_turn: OK ($FRAMES frames of leaves.lin and 2 of wisps.lin: the compiled turn draws what the net draws; 240 frames of wisps compiled; a turn of three waits compiled level by level, as the net draws it)"

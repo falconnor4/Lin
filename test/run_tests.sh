@@ -229,6 +229,15 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_courtyard.sh"; cat "$LC_LOG"
 fi
 rm -f "$LC_LOG"
+# Linden's splats: the world that stands still as 3D Gaussians, what moves as meshes -- the same picture on any
+# number of threads, a mesh's shadow on the splats, a mesh hidden behind them (test/linden_splats.sh).
+LS_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/linden_splats.sh >"$LS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/linden_splats.sh ($(tail -1 "$LS_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_splats.sh"; cat "$LS_LOG"
+fi
+rm -f "$LS_LOG"
 
 # Tier 2.797: a game's frame compiled whole -- a turn that waits, its parts compiled once and run around the
 # frame's call -- draws what the net draws (test/linden_turn.sh).

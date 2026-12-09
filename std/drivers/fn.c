@@ -6959,9 +6959,20 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
    the state applying the step's effect to handlers built for it: which effect it is (a number); the call's argument
    list and its name; and, given the call's answer too, the effect the continuation returns.  A turn is then those
    units around the call itself, made here (lin_scalar_ops_run, as the runner would), and the net sees only the next
-   effect.  A call nobody here can make -- or an effect that is not a wait -- is the runner's, as before. */
+   effect.  A call nobody here can make -- or an effect that is not a wait -- is the runner's, as before.
+
+   A TURN THAT WAITS AGAIN -- `io_wait frame (\keys. io_wait (mouse) (\m. io_next ...))` -- has a continuation that
+   returns a wait, a closure again.  So the parts go a level deeper, as many as it takes (STEP_WAITS at most): at
+   level l, a part is a unit of the state AND the answers of the l waits before it, the step's effect taken apart by
+   handlers that, at each wait before level l, apply its continuation to that wait's answer and take apart what it
+   returns.  Level l has its which-effect, its arguments and its name, as level 0 does; and an END, for a turn that
+   stops there instead (`if quit io_done (io_wait ...)`): the effect itself, built again from its fields.  The last
+   level's continuation, given the last answer, makes the next effect, which is data.  The calls are made in order,
+   by the parts between them, and the net sees only the next effect, as before. */
 typedef struct { Compiled *c; int64_t *kt; int nkt; Port *inp; int ninp; } StepPart;
-typedef struct { int an, wait; StepPart whole, code, args, name, cont;
+enum { STEP_WAITS = 4 };                             /* (the waits in a row a turn is compiled through: see A TURN THAT WAITS
+                                                        AGAIN -- a game's frame, then its mouse, its socket, its clock) */
+typedef struct { int an, wait, depth; StepPart whole, code[STEP_WAITS], args[STEP_WAITS], name[STEP_WAITS], end[STEP_WAITS], cont;
                  int res; int64_t rw, tok, live; RHeap H; Shape ss; const Compiled *sc; } FnStep;   /* res: the state is rw, in H (see A LOOP'S STATE, KEPT HERE) */
 static FnStep **res_reg; static int res_nreg, res_creg;   /* (every step that can keep its state: whose a token is) */
 typedef struct { Entry f; const int64_t *a; int th; int64_t r; } StepCall;
@@ -7027,32 +7038,54 @@ static Port sw_wait(Net *n, Port *f, int k, void *u) {
   else { net_link(n, as, net_alloc(n, ERA, scope_nil()), 0); net_link(n, (Port){l2.node, 2}, nm, 0); }
   return sw_app(n, sw_app(n, f[0], (Port){l1.node, 0}), net_alloc_scott(n, 0));
 }
-enum { SP_WHOLE = -1, SP_CODE = 0, SP_ARGS = 1, SP_NAME = 2, SP_CONT = 3 };
-static int step_part(Net *n, int holder, Port arg, int an, int part, StepPart *out, int want_kind) {
+enum { SP_WHOLE = -1, SP_CODE = 0, SP_ARGS = 1, SP_NAME = 2, SP_CONT = 3, SP_END = 4 };
+static const int io_npay[6] = { 1, 2, 3, 2, 2, 1 };      /* (std/io.lin's fields, as readback counts them) */
+/* an effect that is not a wait, built again from its fields (the END part's: the turn stops at this level) */
+static Port sw_rebuild(Net *n, Port *f, int k, void *u) { return sw_ctor(n, io_ctor((int)(intptr_t)u), f, k); }
+/* the effect eff taken apart for `part`, level l of a chain whose own level is L (xs: the answers of the waits) */
+typedef struct { int part, l, L; const Port *xs; } SwDeep;
+static Port sw_level(Net *n, Port eff, int part, int l, int L, const Port *xs);
+static Port sw_deep(Net *n, Port *f, int k, void *u) {   /* (a wait before the part's level: its continuation, onward) */
+  (void)k; const SwDeep *d = u;
+  net_link(n, f[0], net_alloc(n, ERA, scope_nil()), 0);
+  return sw_level(n, sw_app(n, f[1], d->xs[d->l]), d->part, d->l + 1, d->L, d->xs);
+}
+static Port sw_level(Net *n, Port eff, int part, int l, int L, const Port *xs) {
+  for (int i = 0; i < 6; i++) {
+    Port h;
+    if (l < L) {                                       /* (on the way: only a wait goes on; the rest are never read) */
+      if (i == 3) { SwDeep d = { part, l, L, xs }; h = sw_fields(n, 2, sw_deep, &d); }
+      else if (part == SP_CODE) h = sw_fields(n, io_npay[i], sw_num, (void *)(intptr_t)i);
+      else if (part == SP_CONT || part == SP_END) h = sw_fields(n, io_npay[i], sw_done, NULL);
+      else h = sw_fields(n, io_npay[i], sw_nil, NULL);
+    } else if (part == SP_CODE) h = sw_fields(n, io_npay[i], sw_num, (void *)(intptr_t)i);
+    else if (part == SP_END) h = i == 3 ? sw_fields(n, 2, sw_done, NULL) : sw_fields(n, io_npay[i], sw_rebuild, (void *)(intptr_t)i);
+    else if (i == 3) { SwWait w = { part, part == SP_CONT ? xs[L] : (Port){-1, 0} }; h = sw_fields(n, 2, sw_wait, &w); }
+    else if (part == SP_CONT) h = sw_fields(n, io_npay[i], sw_done, NULL);
+    else h = sw_fields(n, io_npay[i], sw_nil, NULL);  /* (not a wait: the code part says so first) */
+    eff = sw_app(n, eff, h);
+  }
+  return eff;
+}
+/* one part's unit: `\self.\w.\x0..x(k-1). (step w) taken apart` -- level lvl's code, args, name or end (lvl answers
+   in), or the continuation of a chain of lvl waits (lvl answers in, the last its own) */
+static int step_part(Net *n, int holder, Port arg, int an, int part, int lvl, StepPart *out, int want_kind) {
   Port step = W(n, (Port){holder, 0});
-  Port G = sw_lam(n, NULL), wv, xv = {-1, 0};
-  Port Lw = sw_lam(n, &wv), Lx = part == SP_CONT ? sw_lam(n, &xv) : (Port){-1, 0};
+  int nx = part == SP_WHOLE ? 0 : lvl, L = part == SP_CONT ? lvl - 1 : lvl;
+  Port G = sw_lam(n, NULL), wv, xv[STEP_WAITS + 1];
+  Port Lw = sw_lam(n, &wv), last = Lw;
   net_link(n, (Port){G.node, 2}, (Port){Lw.node, 0}, 0);
-  if (Lx.node >= 0) net_link(n, (Port){Lw.node, 2}, (Port){Lx.node, 0}, 0);
-  Port inner = Lx.node >= 0 ? (Port){Lx.node, 2} : (Port){Lw.node, 2};
+  for (int k = 0; k < nx; k++) { Port Lx = sw_lam(n, &xv[k]); net_link(n, (Port){last.node, 2}, (Port){Lx.node, 0}, 0); last = Lx; }
+  Port inner = (Port){last.node, 2};
   Port As = net_alloc(n, APP, scope_nil());
   net_link(n, (Port){As.node, 0}, step, 0);               /* (the step, moved here for the compile) */
   net_link(n, (Port){As.node, 2}, wv, 0);
   Port body = (Port){As.node, 1};
-  if (part != SP_WHOLE) {
-    static const int npay[6] = { 1, 2, 3, 2, 2, 1 };    /* (std/io.lin's fields, as readback counts them) */
-    for (int i = 0; i < 6; i++) {
-      Port h;
-      if (i == 3 && part != SP_CODE) { SwWait w = { part, xv }; h = sw_fields(n, 2, sw_wait, &w); }
-      else if (part == SP_CODE) h = sw_fields(n, npay[i], sw_num, (void *)(intptr_t)i);
-      else if (part == SP_CONT) h = sw_fields(n, npay[i], sw_done, NULL);
-      else h = sw_fields(n, npay[i], sw_nil, NULL);       /* (not a wait: the code part says so first) */
-      body = sw_app(n, body, h);
-    }
-  }
+  if (part != SP_WHOLE) body = sw_level(n, body, part, 0, L, xv);
   net_link(n, inner, body, 0);
   int rm = root_mode; root_mode = 0; cx_n = 0;
-  Port ap[2] = { arg, arg }; int ann[2] = { an, 1 }, car = part == SP_CONT ? 2 : 1;
+  Port ap[STEP_WAITS + 1]; int ann[STEP_WAITS + 1], car = 1 + nx;
+  for (int k = 0; k < car; k++) { ap[k] = arg; ann[k] = k ? 1 : an; }
   failed = 0; fuel = 1000000;                           /* (the arity reads a returned constructor's marker: an evaluation) */
   flat_unit = part == SP_ARGS;                         /* (its list is read by part_words alone) */
   Compiled *c = fun_arity(G.node) == car ? compile_pref(n, G.node, ap, ann, car) : NULL;
@@ -7060,7 +7093,7 @@ static int step_part(Net *n, int holder, Port arg, int an, int part, StepPart *o
   root_mode = rm;
   net_link(n, (Port){holder, 0}, W(n, (Port){As.node, 0}), 0);   /* (the step back on its holder) */
   n->wire[As.node * 3] = NONE;                          /* (the wrapper is garbage now: the sweep takes it) */
-  if (!c || ann[0] != an || (want_kind == 5 ? c->kind != 5 || c->res.k != 5 : c->kind == 5 && c->res.k != 1)) { DBG("step: part %d declined (%s, the state read as %d, kind %d, result %d)\n", part, c ? "compiled" : "no unit", ann[0], c ? c->kind : -1, c ? c->res.k : -1); if (c && c->res.k == 5) DBG("step: (its result: %s)\n", c->res.dt ? c->res.dt : "?"); return 0; }
+  if (!c || ann[0] != an || (want_kind == 5 ? c->kind != 5 || c->res.k != 5 : c->kind == 5 && c->res.k != 1)) { DBG("step: part %d at level %d declined (%s, the state read as %d, kind %d, result %d)\n", part, lvl, c ? "compiled" : "no unit", ann[0], c ? c->kind : -1, c ? c->res.k : -1); if (c && c->res.k == 5) DBG("step: (its result: %s)\n", c->res.dt ? c->res.dt : "?"); return 0; }
   memset(out, 0, sizeof *out); out->c = c;
   out->nkt = kt_n; if (kt_n) { out->kt = malloc(sizeof *out->kt * (size_t)kt_n); memcpy(out->kt, kt_val, sizeof *out->kt * (size_t)kt_n); }
   out->ninp = n_inp; if (n_inp) { out->inp = malloc(sizeof *out->inp * (size_t)n_inp); memcpy(out->inp, inp_port, sizeof *out->inp * (size_t)n_inp); }
@@ -7085,12 +7118,20 @@ void *lin_fn_step_compile(Net *n, int holder, Port arg) {
   if (!an) { DBG("step: the state is neither a number nor data\n"); return NULL; }
   FnStep *u = calloc(1, sizeof *u); u->an = an;
   DBG("step: compiling the loop's step (the state %s)\n", an == 1 ? "a number" : "data");
-  if (step_part(n, holder, arg, an, SP_WHOLE, &u->whole, 5)) { DBG("step: compiled\n"); return step_keep(u, u->whole.c); }
+  if (step_part(n, holder, arg, an, SP_WHOLE, 0, &u->whole, 5)) { DBG("step: compiled\n"); return step_keep(u, u->whole.c); }
   if (!getenv("LIN_STEP_WAIT_OFF") && io_ctor(0)) {
     DBG("step: as a turn that waits\n");
-    if (step_part(n, holder, arg, an, SP_CODE, &u->code, 1) && step_part(n, holder, arg, an, SP_ARGS, &u->args, 5) &&
-        step_part(n, holder, arg, an, SP_NAME, &u->name, 5) && step_part(n, holder, arg, an, SP_CONT, &u->cont, 5)) {
-      u->wait = 1; DBG("step: compiled as its parts\n"); return step_keep(u, u->cont.c);
+    /* level by level: its which-effect, arguments and name (and below the first, its end); then the continuation of
+       the waits so far -- and where that is a wait again, a level deeper */
+    for (int l = 0; l < STEP_WAITS; l++) {
+      if (!step_part(n, holder, arg, an, SP_CODE, l, &u->code[l], 1) || !step_part(n, holder, arg, an, SP_ARGS, l, &u->args[l], 5) ||
+          !step_part(n, holder, arg, an, SP_NAME, l, &u->name[l], 5) || (l && !step_part(n, holder, arg, an, SP_END, l, &u->end[l], 5))) break;
+      if (step_part(n, holder, arg, an, SP_CONT, l + 1, &u->cont, 5)) {
+        u->wait = 1; u->depth = l + 1;
+        DBG("step: compiled as its parts (%d wait%s in a row)\n", l + 1, l ? "s" : "");
+        return step_keep(u, u->cont.c);
+      }
+      if (getenv("LIN_STEP_DEEP_OFF")) break;
     }
   }
   DBG("step: declined\n");
@@ -7099,15 +7140,15 @@ void *lin_fn_step_compile(Net *n, int holder, Port arg) {
 }
 /* one part's call: 1 and its word at *r, or 0 (the state could not be read in, or the guard fired) */
 static const int64_t *part_state;                    /* (the turn's state, kept here: given to each part as it is) */
-static int part_run(Net *n, StepPart *p, int an, Port arg, int nx, int64_t x, int64_t *r, Marsh *M) {
+static int part_run(Net *n, StepPart *p, int an, Port arg, int nx, const int64_t *xs, int64_t *r, Marsh *M) {
   Compiled *c = p->c;
-  int64_t *xa = malloc(sizeof *xa * (size_t)(3 + p->ninp + p->nkt)); int nn = 0, pi = 0;
+  int64_t *xa = malloc(sizeof *xa * (size_t)(2 + nx + p->ninp + p->nkt)); int nn = 0, pi = 0;
   memset(M, 0, sizeof *M); M->n = n; M->c = c; M->steps0 = n->steps;
   if (part_state) { xa[nn++] = *part_state; pi++; }
   else if (an == 1) { net_read_i64(n, arg, &xa[nn++]); pi++; }
   else if (!c->npsh || c->psh[0].k == 0) { xa[nn++] = 0; pi++; }
   else { xa[nn++] = marshal(M, arg, c->psh[0]); pi++; }
-  if (nx) { xa[nn++] = x; pi++; }
+  for (int k = 0; k < nx; k++) { xa[nn++] = xs[k]; pi++; }
   for (int i = 0; i < p->ninp && !M->bad; i++, pi++) {
     if (pi >= c->npsh) { M->bad = 1; break; }
     xa[nn++] = marshal(M, p->inp[i], c->psh[pi]);
@@ -7203,32 +7244,44 @@ static int step_turn(Net *n, FnStep *u, Port arg, Port *val) {
   Marsh M;
   int64_t r;
   if (!u->wait) {
-    if (!part_run(n, &u->whole, u->an, arg, 0, 0, &r, &M)) return 0;
+    if (!part_run(n, &u->whole, u->an, arg, 0, NULL, &r, &M)) return 0;
     int ok = turn_effect(n, u, u->whole.c, r, val);
     ms_free(&M);
     return ok;
   }
-  if (!part_run(n, &u->code, u->an, arg, 0, 0, &r, &M)) return 0;
-  if (u->code.c->kind == 5 && u->code.c->release) u->code.c->release();
-  ms_free(&M);
-  if (r != 3) return 0;                                 /* (not a wait this turn: the runner's) */
-  int64_t na, nl;
-  if (!part_run(n, &u->args, u->an, arg, 0, 0, &r, &M)) return 0;
-  int64_t *av = part_words(&u->args, r, &na); ms_free(&M);
-  if (!av) return 0;
-  if (!part_run(n, &u->name, u->an, arg, 0, 0, &r, &M)) { free(av); return 0; }
-  int64_t *nv = part_words(&u->name, r, &nl); ms_free(&M);
-  if (!nv) { free(av); return 0; }
-  char *nm = malloc((size_t)nl + 1); int okn = nl > 0;
-  for (int64_t i = 0; i < nl; i++) { if (nv[i] <= 0 || nv[i] > 255) okn = 0; nm[i] = (char)nv[i]; }
-  nm[nl] = 0; free(nv);
-  int64_t ans = 0; int ak = 0;
-  int made = okn && lin_scalar_ops_run(nm, (int)na, av, &ans, &ak) && (ak == 1 || ak == 4);
-  if (!made) DBG("step: the wait's call `%s` is not one this driver makes\n", nm);
-  free(nm); free(av);
-  if (!made) return 0;
-  /* the call is made: the turn is the continuation's from here (a guard firing now would make the call twice) */
-  if (!part_run(n, &u->cont, u->an, arg, 1, ans, &r, &M)) { fprintf(stderr, "lin: a loop turn's continuation could not run compiled after its call was made\n"); return 0; }
+  int64_t xs[STEP_WAITS];
+  for (int l = 0; l < u->depth; l++) {
+    /* (past the first call a part that cannot run is the end of the program: the call would be made twice) */
+    const char *late = "lin: a loop turn could not run compiled after one of its calls was made\n";
+    if (!part_run(n, &u->code[l], u->an, arg, l, xs, &r, &M)) { if (l) fprintf(stderr, "%s", late); return 0; }
+    if (u->code[l].c->kind == 5 && u->code[l].c->release) u->code[l].c->release();
+    ms_free(&M);
+    if (r != 3) {
+      if (!l) return 0;                                 /* (not a wait this turn: the runner's) */
+      if (!part_run(n, &u->end[l], u->an, arg, l, xs, &r, &M)) { fprintf(stderr, "%s", late); return 0; }
+      int ok = turn_effect(n, u, u->end[l].c, r, val);   /* (the turn stops here: this effect is the next) */
+      ms_free(&M);
+      return ok;
+    }
+    int64_t na, nl;
+    if (!part_run(n, &u->args[l], u->an, arg, l, xs, &r, &M)) { if (l) fprintf(stderr, "%s", late); return 0; }
+    int64_t *av = part_words(&u->args[l], r, &na); ms_free(&M);
+    if (!av) { if (l) fprintf(stderr, "%s", late); return 0; }
+    if (!part_run(n, &u->name[l], u->an, arg, l, xs, &r, &M)) { free(av); if (l) fprintf(stderr, "%s", late); return 0; }
+    int64_t *nv = part_words(&u->name[l], r, &nl); ms_free(&M);
+    if (!nv) { free(av); if (l) fprintf(stderr, "%s", late); return 0; }
+    char *nm = malloc((size_t)nl + 1); int okn = nl > 0;
+    for (int64_t i = 0; i < nl; i++) { if (nv[i] <= 0 || nv[i] > 255) okn = 0; nm[i] = (char)nv[i]; }
+    nm[nl] = 0; free(nv);
+    int64_t ans = 0; int ak = 0;
+    int made = okn && lin_scalar_ops_run(nm, (int)na, av, &ans, &ak) && (ak == 1 || ak == 4);
+    if (!made) DBG("step: the wait's call `%s` is not one this driver makes\n", nm);
+    free(nm); free(av);
+    if (!made) { if (l) fprintf(stderr, "%s", late); return 0; }
+    xs[l] = ans;
+  }
+  /* the calls are made: the turn is the last continuation's from here (a guard firing now would make them twice) */
+  if (!part_run(n, &u->cont, u->an, arg, u->depth, xs, &r, &M)) { fprintf(stderr, "lin: a loop turn's continuation could not run compiled after its call was made\n"); return 0; }
   int ok = turn_effect(n, u, u->cont.c, r, val);
   ms_free(&M);
   return ok;

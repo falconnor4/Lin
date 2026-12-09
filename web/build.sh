@@ -68,7 +68,7 @@ SRCS="src/*.c std/drivers/arith.c std/drivers/readback.c std/drivers/text.c std/
 # A deep stack (the reducer and the parser recurse as deep as the program's data); memory that grows.
 link() {   # link <name> [flags...]: the engine as <out>/<name>.js
   local name=$1; shift
-  emcc -O2 -std=gnu99 -DLIN_STATIC -w ${LIN_EMCC_FLAGS:-} "$@" $SRCS -o "$OUT/$name.js" \
+  emcc -O2 -std=gnu99 -DLIN_STATIC -msimd128 -w ${LIN_EMCC_FLAGS:-} "$@" $SRCS -o "$OUT/$name.js" \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createLin -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 \
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=64MB \
     -sEXPORTED_FUNCTIONS=_main,_lin_resume,_linden_fb,_linden_w,_linden_h,_linden_input,_linden_resize,_linden_audio,_linden_rate \

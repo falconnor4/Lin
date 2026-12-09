@@ -368,9 +368,51 @@ compile from the cache and 0.5 s to run. Four things made the difference:
 * The light field reaches the plugin flat, as the rest of a list after a leading
   word (the scale).
 
+### Splats for what stands still, meshes for what moves
+
+The world that stands still can be a cloud of **3D Gaussian splats** instead of
+triangles, and what moves stays a mesh. Each splat has a centre, three scales
+along the axes of a rotation, a colour and an opacity, and its normal is its
+thinnest axis. `examples/linden/splatyard.lin` is the small case: splat ground and
+walls, and a mesh cube circling them.
+
+```scheme
+(cons (l3.splats 0 (l3.splat_box (array 0 0.0)       ; cloud 0: a box's top face
+        0.0 -0.5 0.0 12.0 0.5 12.0                    ;   centre, half sizes
+        4 0.2                                         ;   faces (bits: +x -x +y -y +z -z), spacing
+        0.7 0.62 0.48 0.18 1.0 1))                    ;   colour, its variation, opacity, seed
+...
+(l3.splats_at 0 ...)                                  ; in a frame: show cloud 0
+(l3.shadow 1 0.0 0.0 0.0 0.0 1.0 ...)                 ; mesh 1, seen only by the sun's map
+```
+
+* **Lighting.** Splats are lit per splat, not per pixel. The light field's part
+  is computed once and kept until the field is baked again. The sun's part is
+  computed every frame through the shadow map, so a moving mesh shadows the
+  splats. Meshes are lit by the same light field.
+* **Shadows of the splat world.** The sun's map needs triangles, so the splat
+  world casts through stand-in meshes drawn with material `-2` (`l3.shadow`): only
+  the sun's map sees them. The light field is baked from the same boxes.
+* **Drawing.** Each splat in view becomes a 2D Gaussian on the screen (EWA, with
+  the projection made affine at its centre). The visible splats are sorted
+  nearest first by a stable radix sort and listed in every 16x16 tile they reach.
+  One thread blends each tile, splat by splat, four pixels at a time (SSE, or
+  SIMD128 in a page). A pixel stops taking light once less than 1/255 of what is
+  behind still shows, or once the next splat lies behind the mesh surface at that
+  pixel. Splats are drawn before shading, so a pixel they cover is never shaded.
+* **The same picture on any machine.** A tile belongs to one thread, the sort is
+  stable, and `exp` is a fixed polynomial (not `expf`). The picture is the same
+  bit for bit on one thread and on four, and in scalar or vector code.
+
+On four cores the splatyard draws in about 10 ms a frame at 640x360 and 23 ms at
+1280x720 (15k splats, 10 ms of it splats). `test/linden_splats.sh` checks four
+things: the picture is the same on any number of threads, a mesh only the sun
+sees darkens splats and brightens none, and a mesh behind a splat wall changes no
+pixel by more than one level.
+
 Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
-a compiled kernel), dynamic objects as meshes and the static world as Gaussian
-splats, and the engine moving into Lin's standard library.
+a compiled kernel), the splats in a WebGPU driver, and the engine moving into
+Lin's standard library.
 
 ## Shaders at the window's size
 

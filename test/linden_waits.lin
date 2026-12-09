@@ -1,0 +1,16 @@
+; test/linden_waits.lin: a turn that waits three times -- the frame, then the mouse, then the mouse again -- and may
+; stop between them (test/linden_turn.sh: compiled as its parts, level by level, it draws what the net draws)
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(datatype S (st (x num) (y num) (n num) (m num)))
+(define draw (\s (match s ((st x y n m)
+  (linden.frame 160 120 (linden.clear 1056816 (linden.rect (mod x 150) (mod y 110) 10 10 16766016
+    (linden.number 4 4 n 2 16777215 (linden.number 4 100 m 1 16777215 nil)))))))))
+(define update (\s (\keys (\m1 (\m2 (match s ((st x y n m)
+  (st (add x (add 3 (band keys 3))) (add y (if (linden.down keys linden.key_up) 5 2)) (add n 1)
+      (add m (add (linden.mouse_x m1) (linden.mouse_y m2)))))))))))
+(io_wait (load_lib linden.plugin) (\_ (io_loop (st 0 0 0 0) (\s (linden.play (draw s) (\keys
+  (if (linden.down keys linden.key_quit) io_done
+    (io_wait (linden.mouse 0) (\m1
+      (if (eq (band keys 64) 64) io_done
+        (io_wait (linden.mouse 0) (\m2 (io_next (update s keys m1 m2)))))))))))))))

@@ -16,6 +16,7 @@ make all
 | `wisps.lin` | A first-person shooter whose ray caster is written in Lin |
 | `three.lin` | A 3D scene rendered per pixel by a shader written in Lin, on the GPU where there is one |
 | `courtyard.lin` | A 3D game on the 3D engine: meshes, a baked light field, orbs to gather |
+| `splatyard.lin` | The static world as Gaussian splats (ground, walls), a moving mesh lit by the light field and shadowing them |
 | `assets/` | Images the games load; the browser build packs them in |
 
 Headless runs, scripted keys, screenshots and the browser build are described in

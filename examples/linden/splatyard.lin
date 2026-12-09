@@ -1,0 +1,67 @@
+; ==============================================================================
+; splatyard.lin -- the world as Gaussian splats, what moves as meshes
+; ------------------------------------------------------------------------------
+; The ground and the walls are clouds of flat 3D Gaussians (l3.splat_box): they stand
+; still, and each is lit once by the light field and every frame by the sun, through its
+; shadow map.  The sun's map sees the walls as meshes that are never drawn (l3.shadow),
+; so the walls shadow the ground; the light field is baked from the same boxes.  The
+; cube that circles is a mesh, lit by that light field -- and it shadows the splats.
+;
+;   Run (from the repository root):  make linden && ./lin examples/linden/splatyard.lin
+;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_FRAMES=4 LINDEN_PPM=s.ppm LINDEN_STATS=1 ./lin ...
+; ==============================================================================
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(load "std/linden/linden3d.lin")
+
+(define SUN_X 0.5) (define SUN_Y 0.7) (define SUN_Z -0.4)
+(define SUN_R 2.6) (define SUN_G 2.4) (define SUN_B 2.1)
+
+; the static world, as boxes: one builder for the sun's stand-ins and the bake, one for the splats
+(define ground_box (\g (l3.box g 0.0 -0.5 0.0 12.0 0.5 12.0)))
+(define walls_box (\g (l3.box (l3.box (l3.box g -6.0 1.5 2.0 0.4 1.5 4.0) 5.0 1.0 -3.0 3.0 1.0 0.4) 0.0 2.5 8.0 4.0 2.5 0.5)))
+
+(define ground_sp (\g (l3.splat_box g 0.0 -0.5 0.0 12.0 0.5 12.0 4 0.2 0.7 0.62 0.48 0.18 1.0 1)))
+(define walls_sp (\g
+  (l3.splat_box (l3.splat_box (l3.splat_box g
+    -6.0 1.5 2.0 0.4 1.5 4.0 63 0.2 0.85 0.25 0.18 0.12 1.0 2)
+     5.0 1.0 -3.0 3.0 1.0 0.4 63 0.2 0.2 0.35 0.8 0.12 1.0 3)
+     0.0 2.5 8.0 4.0 2.5 0.5 63 0.2 0.85 0.82 0.75 0.1 1.0 4)))
+
+(define scene (\_
+  (l3.add_tris (l3.add_tris (array 0 0.0)
+    (ground_box (array 0 0.0)) 0.7 0.62 0.48 0.0 0.0 0.0)
+    (walls_box (array 0 0.0)) 0.75 0.6 0.55 0.0 0.0 0.0)))
+(define grid (\_ (l3.params -11.0 0.5 -11.0 2.0 12 3 12 64
+  SUN_X SUN_Y SUN_Z SUN_R SUN_G SUN_B
+  0.25 0.42 0.8  0.7 0.8 0.92  0.35 0.3 0.25)))
+(define LF (l3.bake (scene 0) (grid 0) 2))
+
+(define setup (l3.seq
+  (cons (l3.material 0 0.9 0.55 0.15 -1 0.0 0.0 0.0 0.5 32.0 1.0)       ; the cube
+  (cons (l3.mesh 0 0 (l3.box (array 0 0.0) 0.0 0.0 0.0 0.6 0.6 0.6))
+  (cons (l3.mesh 1 0 (ground_box (array 0 0.0)))                        ; the stand-ins: only the sun sees them
+  (cons (l3.mesh 2 0 (walls_box (array 0 0.0)))
+  (cons (l3.splats 0 (ground_sp (array 0 0.0)))
+  (cons (l3.splats 1 (walls_sp (array 0 0.0)))
+  (cons (l3.lightfield LF)
+  nil)))))))))
+
+(define draw (\t
+  (let ((a (fmul (i2f t) 0.03)))
+  (linden.frame 0 0
+    (l3.sky 0.25 0.42 0.8 0.7 0.8 0.92 0.35 0.3 0.25
+    (l3.sun SUN_X SUN_Y SUN_Z SUN_R SUN_G SUN_B
+    (l3.fog 0.006 0.7 0.8 0.92
+    (l3.post 0.55 0.5
+    (l3.camera 0.0 3.0 -10.0 0.0 -0.2 65.0
+    (l3.shadow 1 0.0 0.0 0.0 0.0 1.0
+    (l3.shadow 2 0.0 0.0 0.0 0.0 1.0
+    (l3.splats_at 0
+    (l3.splats_at 1
+    (l3.draw 0 -1 (fmul 3.0 (fsin a)) 1.0 (fmul 3.0 (fcos a)) a 0.3 0.0 1.0
+    (l3.render 0 0 0 0 nil)))))))))))))))
+
+(define update (\t (\keys (add t 1))))
+
+(l3.game setup draw update 0)

@@ -66,6 +66,10 @@
 (define draw (\m (\mat (\x (\y (\z (\yaw (\pitch (\roll (\s (\r
   (cons 22 (cons m (cons mat (l3.fc x (l3.fc y (l3.fc z (l3.fc yaw (l3.fc pitch (l3.fc roll (l3.fc s r)))))))))))))))))))))
 (define post (\e (\b (\r (cons 23 (l3.fc e (l3.fc b r)))))))
+; the cloud of splats id (l3.splats), in this frame's view
+(define splats_at (\id (\r (cons 25 (cons id r)))))
+; a mesh that only casts a shadow (the stand-in for a world of splats: the sun's map sees it, the camera not)
+(define shadow (\m (\x (\y (\z (\yaw (\s (\r (l3.draw m -2 x y z yaw 0.0 0.0 s r)))))))))
 ; a camera behind and above (x y z), looking the way yaw says, dist back and height up, tilted down by pitch
 (define follow (\x (\y (\z (\yaw (\dist (\height (\pitch (\fov (\r
   (l3.camera (fsub x (fmul dist (fsin yaw))) (fadd y height) (fsub z (fmul dist (fcos yaw))) yaw pitch fov r)))))))))))
@@ -90,6 +94,9 @@
 ; a compiled l3.ilist hands to the call flat: a list that is the call's whole argument is built in the net.)
 (define ilist (\v (\i (if (geq i (alen v)) nil (cons (aget v i) (l3.ilist v (add i 1)))))))
 (define lightfield (\lf (\k (io_wait (ccall "linden_lightfield" (cons 1024 (l3.ilist lf 0))) k))))
+; a cloud of splats (14 floats each: x y z  sx sy sz  qw qx qy qz  r g b  opacity), kept as cloud id -- the
+; world that stands still; l3.splats_at shows it in a frame.  (l3.splat_box builds one over a box's faces.)
+(define splats (\id (\v (\k (io_wait (ccall "linden_splats" (cons id (cons 0 (l3.flist v 0)))) k)))))
 
 ; effects in order, then k: (l3.seq (cons (l3.material ..) (cons (l3.mesh ..) nil)) k) -- each effect written without
 ; its continuation, instead of a (\_ ...) nested inside the one before
@@ -369,5 +376,60 @@
 (define bounces (\tv (\pv (\lf (\n (if (eq n 0) (l3.fixed (l3.fixed (array 0 0) pv 0) lf 0)
   (l3.bounces tv pv (l3.bounce tv pv lf) (sub n 1))))))))
 (define bake (\tv (\pv (\n (l3.bounces tv pv (array 0 0.0) n)))))
+
+; --- splats over surfaces --------------------------------------------------------------
+; l3.splat_box: a box's faces (faces: a bit each, +x -x +y -y +z -z as 1 2 4 8 16 32) covered in flat splats on a
+; grid about sp apart, each jittered a little, its colour r g b varied by up to var either way (a hash of where
+; it is and seed), opacity op.  A loop over the splats by number, as the meshes' builders are.
+(define sb_q (\f (\c (let ((h 0.70710678))                       ; the turn of local z onto face f's normal
+  (if (eq f 0) (if (eq c 0) h (if (eq c 2) h 0.0))
+  (if (eq f 1) (if (eq c 0) h (if (eq c 2) (fsub 0.0 h) 0.0))
+  (if (eq f 2) (if (eq c 0) h (if (eq c 1) (fsub 0.0 h) 0.0))
+  (if (eq f 3) (if (eq c 0) h (if (eq c 1) h 0.0))
+  (if (eq f 4) (if (eq c 0) 1.0 0.0)
+    (if (eq c 2) 1.0 0.0))))))))))
+(define sb_ua (\f (if (lt f 2) 1 0)))
+(define sb_va (\f (if (lt f 4) 2 1)))
+(define sb_hash (\i (\j (\k
+  (let ((x (mul (bxor (mul i 73856093) (bxor (mul j 19349663) (mul k 83492791))) -7046029254386353131)))
+    (fdiv (i2f (band (shr (bxor x (shr x 29)) 20) 1023)) 1023.0))))))
+(define sb_at (\pv (\a (\ua (\sg (\hu (\hv (\u (\v (\c
+  (fadd (aget pv c) (if (eq c a) (fmul sg (aget pv (add 3 a))) (if (eq c ua) (fmul hu u) (fmul hv v))))))))))))))
+(define sb_cell (\h (\sp (let ((n (f2i (fdiv (fmul 2.0 h) sp)))) (if (lt n 1) 1 n)))))
+; one splat of face f, cell (i, j) of nu x nv; pv: cx cy cz hx hy hz sp r g b var op
+; (a splat's turn: face f's, then about its normal by angle th -- the quaternion product qf * (cos th/2, 0, 0, sin th/2))
+(define sb_rot (\f (\th (\c (let ((cw (fcos (fmul 0.5 th))) (sw (fsin (fmul 0.5 th))))
+  (if (eq c 0) (fsub (fmul (l3.sb_q f 0) cw) (fmul (l3.sb_q f 3) sw))
+  (if (eq c 1) (fadd (fmul (l3.sb_q f 1) cw) (fmul (l3.sb_q f 2) sw))
+  (if (eq c 2) (fsub (fmul (l3.sb_q f 2) cw) (fmul (l3.sb_q f 1) sw))
+    (fadd (fmul (l3.sb_q f 0) sw) (fmul (l3.sb_q f 3) cw))))))))))
+; one splat of face f, cell (i, j) of nu x nv; pv: cx cy cz hx hy hz sp r g b var op.  Jittered by up to half a cell,
+; turned about its normal at random, a little longer one way than the other: no grid shows through.
+(define sb_one (\g (\pv (\f (\seed (\nu (\nv (\i (\j
+  (let ((a (div f 2)) (ua (l3.sb_ua f)) (va (l3.sb_va f)) (sg (if (eq (mod f 2) 0) 1.0 -1.0))
+        (sd (add (mul seed 8) f)))
+  (let ((n0 (l3.sb_hash i j sd)) (n1 (l3.sb_hash j i (add sd 3))) (n2 (l3.sb_hash i (add j 7919) sd))
+        (n3 (l3.sb_hash (add i 104729) j sd)) (n4 (l3.sb_hash (add i 7) (add j 13) (add sd 5))))
+  (let ((hu (aget pv (add 3 ua))) (hv (aget pv (add 3 va))))
+  (let ((u (fmax -1.0 (fmin 1.0 (fadd (fsub (fdiv (i2f (add (mul 2 i) 1)) (i2f nu)) 1.0) (fdiv (fmul 2.0 (fsub n0 0.5)) (i2f nu))))))
+        (v (fmax -1.0 (fmin 1.0 (fadd (fsub (fdiv (i2f (add (mul 2 j) 1)) (i2f nv)) 1.0) (fdiv (fmul 2.0 (fsub n1 0.5)) (i2f nv))))))
+        (s (fmul 0.5 (fmax (fdiv (fmul 2.0 hu) (i2f nu)) (fdiv (fmul 2.0 hv) (i2f nv)))))
+        (th (fmul 6.2831853 n3)) (st (fadd 0.8 (fmul 0.45 n4)))
+        (k (fadd 1.0 (fmul (aget pv 10) (fmul 2.0 (fsub n2 0.5))))))
+    (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush g
+      (l3.sb_at pv a ua sg hu hv u v 0)) (l3.sb_at pv a ua sg hu hv u v 1)) (l3.sb_at pv a ua sg hu hv u v 2))
+      (fmul s st)) (fdiv s st)) (fmul s 0.05))
+      (l3.sb_rot f th 0)) (l3.sb_rot f th 1)) (l3.sb_rot f th 2)) (l3.sb_rot f th 3))
+      (fmul (aget pv 7) k)) (fmul (aget pv 8) k)) (fmul (aget pv 9) k)) (aget pv 11)))))))))))))))
+(define sb_face (\g (\pv (\f (\seed (\nu (\nv (\k (if (geq k (mul nu nv)) g
+  (l3.sb_face (l3.sb_one g pv f seed nu nv (mod k nu) (div k nu)) pv f seed nu nv (add k 1)))))))))))
+(define sb_faces (\g (\pv (\faces (\seed (\f (if (eq f 6) g
+  (l3.sb_faces
+    (if (eq (band faces (shl 1 f)) 0) g
+      (l3.sb_face g pv f seed (l3.sb_cell (aget pv (add 3 (l3.sb_ua f))) (aget pv 6)) (l3.sb_cell (aget pv (add 3 (l3.sb_va f))) (aget pv 6)) 0))
+    pv faces seed (add f 1)))))))))
+(define splat_box (\g (\cx (\cy (\cz (\hx (\hy (\hz (\faces (\sp (\r (\gg (\b (\var (\op (\seed
+  (l3.sb_faces g (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush (apush (array 0 0.0)
+    cx) cy) cz) hx) hy) hz) sp) r) gg) b) var) op) faces seed 0)))))))))))))))))
 
 (namespace _)
