@@ -202,6 +202,15 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_3d.sh"; cat "$L3_LOG"
 fi
 rm -f "$L3_LOG"
+# Tier 2.7960: splat packs and the collision world: a scene's fallback collision worked out from its splats, a
+# collision mesh in its place, the same answers compiled and from the net (test/linden_splat.sh).
+LP_LOG=$(mktemp)
+if bash test/linden_splat.sh "$LIN_BIN" >"$LP_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/linden_splat.sh ($(tail -1 "$LP_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_splat.sh"; cat "$LP_LOG"
+fi
+rm -f "$LP_LOG"
 # Tier 2.7961: per-pixel Lin shaders (std/linden/shader.lin): three examples at two window sizes, each picture the
 # window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
 LS_LOG=$(mktemp)

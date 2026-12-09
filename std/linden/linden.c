@@ -62,6 +62,7 @@
  */
 #include "../../src/lin.h"
 #include "linden3d.h"
+#include "collide.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -773,8 +774,9 @@ static int64_t present(void) {
 /* ---------------- the calls ---------------- */
 static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *out, int *outkind) {
   if (strncmp(fn, "linden_", 7)) return 0;
-  if (argc < 0) return 0;                       /* (the ownership query: these calls observe the world -- not pure) */
   fn += 7;
+  if (argc == LIN_OPS_QUERY) { int k = col_query_kind(fn); if (k) *outkind = k; return k != 0; }   /* (collision: queries) */
+  if (argc < 0) return 0;                       /* (the ownership query: these calls observe the world -- not pure) */
   *outkind = 1;
   if (!strcmp(fn, "frame")) {
     double t0 = now_ms();
@@ -790,6 +792,7 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
   }
   if (!strcmp(fn, "size")) { native_size(); *out = (int64_t)native_w + 65536 * (int64_t)native_h; return 1; }
   if (r3d_call(fn, argc, args, out)) return 1;
+  if (col_call(fn, argc, args, out, outkind)) return 1;
   if (!strcmp(fn, "mouse")) { *out = (int64_t)mouse_x + 65536 * (int64_t)mouse_y + ((int64_t)mouse_b << 32); return 1; }
   if (!strcmp(fn, "sprite")) {
     /* kind, string, kind, string, ...: every sprite of the game in one call (a string reaches a call as one C

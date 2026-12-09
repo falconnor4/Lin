@@ -37,13 +37,17 @@ all: lin plugins linden
 # Linden, the game engine (std/linden): a module of the standard library with a plugin of its own, found where
 # the library is (std/ffi.lin's load_lib resolves `std/...` as a load does).  With the X11 headers it opens a
 # window; without them it builds headless (PPM frames, scripted keys).  The games are in examples/linden.
-linden: lin std/linden/linden.so
-LINDEN_SRC = std/linden/linden.c std/linden/linden3d.c
-std/linden/linden.so: $(LINDEN_SRC) std/linden/linden3d.h src/lin.h
+linden: lin std/linden/linden.so std/linden/splatpack
+LINDEN_SRC = std/linden/linden.c std/linden/linden3d.c std/linden/collide.c
+std/linden/linden.so: $(LINDEN_SRC) std/linden/linden3d.h std/linden/collide.h std/linden/splatpack_load.h src/lin.h
 	@if printf '#include <X11/Xlib.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lX11 2>/dev/null; then \
 	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -o $@ $(LINDEN_SRC) -lm -lpthread -lX11; \
 	else echo "linden: no X11 headers, building headless"; \
 	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -DLINDEN_NO_X11 -o $@ $(LINDEN_SRC) -lm -lpthread; fi
+
+# The splat pack converter (a tool, run ahead of the game: a captured or rendered scene into what the engine loads).
+std/linden/splatpack: std/linden/splatpack.c
+	$(CC) -O2 -std=gnu99 -Wall -Wextra -o $@ $< -lm -lpthread
 
 # Build ./lin from the WORKING TREE and run the full suite against it.
 # This is the trusted dev path: unlike `nix flake check`/`nix run .#test`

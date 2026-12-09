@@ -98,6 +98,22 @@
 ; world that stands still; l3.splats_at shows it in a frame.  (l3.splat_box builds one over a box's faces.)
 (define splats (\id (\v (\k (io_wait (ccall "linden_splats" (cons id (cons 0 (l3.flist v 0)))) k)))))
 
+; A SPLAT PACK (std/linden/splatpack.c makes one from a captured or rendered scene): what = 1 its splats as cloud id,
+; 2 its light probes as the light field, 4 its collision into the collision world (sums: 7 all three).  Its splats
+; carry the light they were seen in, so they are drawn as they are and not lit again: draw them at exposure 1.
+(define splatpack (\id (\path (\what (\k (io_wait (ccall "linden_splatpack" (cons id (cons path (cons what nil)))) k))))))
+
+; THE COLLISION WORLD (std/linden/collide.c), apart from what is drawn: boxes the game places, collision meshes an
+; artist made (.obj, the game's frame), and the cells a splat pack worked out (the fallback where there is no mesh).
+(define col_clear (\k (io_wait (ccall "linden_col_clear" nil) k)))
+(define col_box (\x0 (\y0 (\z0 (\x1 (\y1 (\z1 (\k (io_wait (ccall "linden_col_box" (l3.fc x0 (l3.fc y0 (l3.fc z0 (l3.fc x1 (l3.fc y1 (l3.fc z1 nil))))))) k)))))))))
+(define col_obj (\path (\k (io_wait (ccall "linden_col_obj" (cons path nil)) k))))
+; and its questions, pure (the world is built before the game runs): is the box (centre, half sizes) in anything;
+; how far it can move along an axis (0 x, 1 y, 2 z), d at most; how far a ray goes (tmax if it meets nothing)
+(define overlap (\x (\y (\z (\hx (\hy (\hz (not (eq 0 (ccall "linden_overlap" (l3.fc x (l3.fc y (l3.fc z (l3.fc hx (l3.fc hy (l3.fc hz nil))))))))))))))))
+(define clip (\x (\y (\z (\hx (\hy (\hz (\axis (\d (ccall "linden_clip" (l3.fc x (l3.fc y (l3.fc z (l3.fc hx (l3.fc hy (l3.fc hz (cons axis (l3.fc d nil))))))))))))))))))
+(define ray (\ox (\oy (\oz (\dx (\dy (\dz (\tmax (ccall "linden_ray" (l3.fc ox (l3.fc oy (l3.fc oz (l3.fc dx (l3.fc dy (l3.fc dz (l3.fc tmax nil))))))))))))))))
+
 ; effects in order, then k: (l3.seq (cons (l3.material ..) (cons (l3.mesh ..) nil)) k) -- each effect written without
 ; its continuation, instead of a (\_ ...) nested inside the one before
 (define seq (\es (\k (match es (nil (k 0)) ((cons e rest) (e (\_ (l3.seq rest k))))))))
