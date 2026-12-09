@@ -409,6 +409,17 @@ void lin_scalar_ops_load(const char *sym);
    Under a build marker only a provider that DECLARED purity is consulted at all (src/io.c). */
 int lin_scalar_ops_run(const char *fn, int argc, const int64_t *args, int64_t *out, int *outkind);
 int lin_arith_scalar(const char *fn, int argc, const int64_t *args, int64_t *out, int *outkind);
+/* A QUERY: a call whose answer is a function of its operands and of a world that only EFFECTS change -- never the
+   reduction (Linden's collision questions: the world is built by effects before the game runs).  Within one
+   reduction its answer is fixed, so a compiled unit may make it where the net would, and gets what the net gets.
+   `argc == LIN_OPS_QUERY` asks a provider: answer 1, with the answer's kind in *outkind (1 int, 3 bool, 4 float
+   bits), if it supplies `fn` as a query; compute nothing.  `lin_scalar_ops_query` asks every provider (0: not a
+   query; a provider that answers without a kind is not counted).  `lin_fn_ask` is what a compiled unit calls at
+   run time: the answer, or -- under a build or a precompile, where no call is made (lin_build_gate), or when no
+   provider answers -- *aborted set, so the unit is abandoned and the net computes it. */
+#define LIN_OPS_QUERY (-2)
+int lin_scalar_ops_query(const char *fn, int *outkind);
+int64_t lin_fn_ask(const char *fn, int argc, const int64_t *args, int *aborted);
 
 /* ---------------- parser ---------------- */
 typedef void (*FormFn)(Term *, const char *, void *);

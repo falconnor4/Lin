@@ -782,7 +782,17 @@ static int dec_arg(Net *n, Port p, int dom, Val *v) {
      pays only a walk of two wires. */
   int64_t amb = lin_fan_ambiguous;                      /* the closure test below is a SHAPE probe: its fan choices read no value */
   int und = lin_fan_undecided, crossed = lin_read_crossed;
-  if (net_read_value(n, p, DT_FFI, v) && v->kind) { lin_fan_ambiguous = amb; lin_fan_undecided = und; lin_read_crossed = crossed; return 1; }   /* (the call's own value: dispatched once) */
+  lin_fan_undecided = -1; lin_read_crossed = 0;
+  if (net_read_value(n, p, DT_FFI, v) && v->kind) {
+    /* THE CALL'S OWN OPERANDS ARE READS TOO.  Dispatching reads them, and a read that met a fan whose copies differ
+       (or stopped at one) read some copy's operand, not this one's: measured, a recursive fall asking l3.clip of
+       its own y sent every level's call the first level's y, and fell through the floor.  So the dispatch's
+       answer stands only if its reads were sure; otherwise there is no value, and the fan stays named, so the
+       reader splits the redex per copy -- as it does for an operand it reads itself (arith.c, op_eval). */
+    if (!lin_read_crossed) { lin_fan_ambiguous = amb; lin_fan_undecided = und; lin_read_crossed = crossed; return 1; }
+    int fu = lin_fan_undecided, fc = lin_read_crossed;
+    v->kind = 0; lin_fan_undecided = und >= 0 ? und : fu; lin_read_crossed = crossed || fc; return 0;
+  }
   {
     char fnb[2];                                     /* a sink: only the name's PRESENCE is tested, and any buffer over one byte reports one */
     Port q = net_dhop(n, p);
@@ -971,6 +981,19 @@ int lin_scalar_ops_run(const char *fn, int argc, const int64_t *args, int64_t *o
     if (scalar_ops[s].f(fn, argc, args, out, outkind)) return 1;
   }
   return 0;
+}
+
+int lin_scalar_ops_query(const char *fn, int *outkind) {
+  for (int s = 0; s < n_scalar_ops; s++) {
+    int64_t out = 0; int k = 0;
+    if (scalar_ops[s].f(fn, LIN_OPS_QUERY, NULL, &out, &k) && (k == 1 || k == 3 || k == 4)) { *outkind = k; return 1; }
+  }
+  return 0;
+}
+int64_t lin_fn_ask(const char *fn, int argc, const int64_t *args, int *aborted) {
+  int64_t out = 0; int k = 0;
+  if (lin_build_depth > 0 || lin_precompile_depth > 0 || !lin_scalar_ops_run(fn, argc, args, &out, &k)) { *aborted = 1; return 0; }
+  return out;
 }
 
 /* ---------------- readback dispatch ----------------
