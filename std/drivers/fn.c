@@ -525,6 +525,8 @@ static V *op_value(Lz *list) {
     l = force(r->b); if (!l) return NULL;
   }
   if (ns != 3 || code < 0 || code >= LIN_OP_N) { fail("not a binary integer op"); return NULL; }
+  /* (an operand that is a STRUCTURE is no number: a call nobody here makes, read as its cells, was one) */
+  if (slot[0]->kind == 5 || slot[1]->kind == 5) { fail("a structure where a number belongs"); return NULL; }
   V *v = mkv(V_SYM);
   int cmp = LIN_OP_IS_CMP(code);
   if (slot[0]->op == E_CONST && slot[1]->op == E_CONST && slot[0]->kind == 1 && slot[1]->kind == 1) {
@@ -1025,6 +1027,9 @@ static const struct { const char *name, *c; int arity, kind, in; } FROW[] = {
   { "lin_feq", "lin_f64_eq", 2, 3, 4 }, { "lin_flt", "lin_f64_lt", 2, 3, 4 }, { "lin_fleq", "lin_f64_leq", 2, 3, 4 },
   { "lin_ffloor", "lin_f64_floor", 1, 1, 4 }, { "lin_float", "lin_f64_of_int", 1, 4, 1 },
 };
+static int ffi_unread;   /* set by ffi_expr: the closure is a call nobody here makes -- not a number, nor a boolean */
+/* The QUERIES units ask (src/lin.h, LIN_OPS_QUERY): an E_FOP numbered past FROW is QROW's, by name. */
+static const char *QROW[256]; static int nqrow;
 static int cur_fid;   /* the unit function being evaluated: a float operand that is one of ITS parameters marks it */
 /* A string constant (a list of character codes) into `buf`; 0 if the value is not one. */
 static int const_str(V *v, char *buf, int cap) {
@@ -1059,9 +1064,25 @@ static Expr *ffi_expr(V *v) {
   if (!named) { failed = sfail; fuel = sfuel; return NULL; }
   int known = !strcmp(name, "lin_parse_float");
   for (int k = 0; k < N_OF(FROW); k++) known |= !strcmp(name, FROW[k].name);
-  if (!known) { failed = sfail; fuel = sfuel; if (!strncmp(name, "lin_", 4)) { fail("an FFI call the compiler does not know"); } return NULL; }
+  /* A NAMED CALL THE TABLE DOES NOT KNOW IS STILL A CALL.  Data never has this shape with a name for its head:
+     a list is the core's MARKED datatype (ctor_expr reads it before this), and a numeral's heads are not
+     strings.  Reading it as data instead compiled `(ccall "linden_clip" ..)` to the number its cells spell --
+     0, measured, where the interpreter makes the call.  So such a call is either a QUERY a provider declares
+     (src/lin.h: its answer fixed for the reduction, so the unit asks it at run time, as the net would), or a
+     value the unit may build and hand on as it is -- a frame's list of calls is made of them, and the net makes
+     each where it is observed -- but never read as a number (ffi_unread; the old rule declined only `lin_` names). */
+  int qk = 0, qi = -1;
+  if (!known) {
+    failed = sfail; fuel = sfuel;
+    int ident = 1; for (const char *c = name; *c; c++) ident &= (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_';
+    if (ident && lin_scalar_ops_query(name, &qk)) {
+      for (int i = 0; i < nqrow; i++) if (!strcmp(QROW[i], name)) qi = i;
+      if (qi < 0 && nqrow < N_OF(QROW)) { QROW[nqrow] = strdup(name); qi = nqrow++; }
+    }
+    if (qi < 0) { ffi_unread = 1; return NULL; }   /* (data to the unit -- a frame's list of calls, say -- never a number) */
+  }
   V *l = eval(W(N, (Port){a2.node, 2}), v->env);
-  V *argv[4]; int argc = 0;
+  V *argv[16]; int argc = 0;
   for (; l && !failed; ) {
     V *c = apply(apply(l, ready(mkv(V_MCONS))), ready(mkv(V_MNIL)));
     if (!c) return NULL;
@@ -1070,6 +1091,14 @@ static Expr *ffi_expr(V *v) {
     argv[argc++] = force(c->a); l = force(c->b);
   }
   if (failed) return NULL;
+  if (qi >= 0) {                                   /* a query: its operands numbers, asked when the unit runs */
+    Expr *e = mke(E_FOP, qk); e->k = N_OF(FROW) + qi; e->nargs = argc; e->args = A(sizeof(Expr *) * (size_t)(argc ? argc : 1));
+    for (int i = 0; i < argc; i++) {
+      if (!(e->args[i] = to_expr(argv[i]))) return NULL;
+      if (e->args[i]->kind != 1 && e->args[i]->kind != 3 && e->args[i]->kind != 4) { fail("a query's operand that is not a number"); return NULL; }
+    }
+    return hc(e);
+  }
   if (!strcmp(name, "lin_parse_float") && argc == 1) {        /* (float "2.5"): a constant, read now */
     char lit[64];
     if (!const_str(argv[0], lit, (int)sizeof lit)) { fail("a float literal that is not a constant"); return NULL; }
@@ -1078,7 +1107,10 @@ static Expr *ffi_expr(V *v) {
   for (int k = 0; k < N_OF(FROW); k++) {
     if (strcmp(name, FROW[k].name) || argc != FROW[k].arity) continue;
     Expr *e = mke(E_FOP, FROW[k].kind); e->k = k; e->nargs = argc; e->args = A(sizeof(Expr *) * (size_t)argc);
-    for (int i = 0; i < argc; i++) if (!(e->args[i] = to_expr(argv[i]))) return NULL;
+    for (int i = 0; i < argc; i++) {
+      if (!(e->args[i] = to_expr(argv[i]))) return NULL;
+      if (e->args[i]->kind == 5) { fail("a structure where a number belongs"); return NULL; }
+    }
     return hc(e);
   }
   fail("an FFI call the compiler does not know"); return NULL;
@@ -1150,8 +1182,10 @@ static Expr *to_expr_v(V *v) {
   if (v->k == V_CLO) {
     Expr *d = ctor_expr(v);                          /* data first: its marker is unmistakable */
     if (d || failed) return d;
+    ffi_unread = 0;
     Expr *f = ffi_expr(v);
     if (f || failed) return f;
+    if (ffi_unread) { ffi_unread = 0; Expr *cl = const_cells(v); if (cl || failed) return cl; fail("a foreign call where a number belongs"); return NULL; }
     /* (speculative: applying a cell to the markers takes its symbolic parts apart, which is no failure) */
     int ok, sf = failed, snf = nfun; int64_t sfu = fuel;
     fail_quiet++; int64_t k = const_int(v, &ok); if (failed) ok = 0; fail_quiet--;
@@ -2305,6 +2339,7 @@ static const char *const GL_OP[LIN_OP_N] = { [LIN_OP_DIV] = "i_div", [LIN_OP_MOD
   [LIN_OP_FMAX] = "f_max", [LIN_OP_FSQRT] = "f_sqrt", [LIN_OP_FFLOOR] = "f_floorf", [LIN_OP_FTOI] = "f_floor",
   [LIN_OP_ITOF] = "f_of_int", [LIN_OP_FABS] = "f_abs", [LIN_OP_FSIGN] = "f_sign", [LIN_OP_FFRACT] = "f_fract" };
 static const char *gl_frow(int64_t k) {
+  if (k < 0 || k >= N_OF(FROW)) return NULL;     /* (a query is asked of the host: never on a device) */
   static const char *const m[][2] = { { "lin_fadd", "f_add" }, { "lin_fsub", "f_sub" }, { "lin_fmul", "f_mul" }, { "lin_fdiv", "f_div" },
     { "lin_fmin", "f_min" }, { "lin_fmax", "f_max" }, { "lin_fsqrt", "f_sqrt" }, { "lin_fsin", "f_sin" }, { "lin_fcos", "f_cos" },
     { "lin_fabs", "f_abs" }, { "lin_fsign", "f_sign" }, { "lin_ffract", "f_fract" }, { "lin_feq", "f_eq" }, { "lin_flt", "f_lt" },
@@ -3011,6 +3046,12 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
 #undef ARG
     return 0; }
   case E_FOP:
+    if (e->k >= N_OF(FROW)) {                      /* a query: asked of the providers as the unit runs */
+      put(b, "lin_fn_ask(\"%s\", %d, (const int64_t[]){ ", QROW[e->k - N_OF(FROW)], e->nargs);
+      for (int i = 0; i < e->nargs; i++) { put(b, "%s(int64_t)(", i ? ", " : ""); if (!emitx(b, pre, e->args[i], par, budget - 1)) return 0; put(b, ")"); }
+      if (!e->nargs) put(b, "0");
+      put(b, " }, &lin_fn_aborted)"); return 1;
+    }
     put(b, "%s(", FROW[e->k].c);
     for (int i = 0; i < e->nargs; i++) { if (i) put(b, ", "); if (!emitx(b, pre, e->args[i], par, budget - 1)) return 0; }
     put(b, ")"); return 1;
@@ -5612,7 +5653,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
       emitting = -1; fscope++; ok = ok && emit_region(&eb, &pre, entry, 0, 4096);
       int data = uses_data;
       char kts[64]; snprintf(kts, sizeof kts, " lin_kt = a + %d;", nnum);   /* (the constants follow the arguments) */
-      put(&b, "%s%s\n#include <pthread.h>\n", LIN_I64_SRC, LIN_F64_SRC);
+      put(&b, "%s%s\n#include <pthread.h>\nextern int64_t lin_fn_ask(const char *, int, const int64_t *, int *);\n", LIN_I64_SRC, LIN_F64_SRC);
       if (kt_on) put(&b, "static const int64_t *lin_kt;\n");
       if (data && getenv("LIN_FN_POISON")) put(&b, "#define LIN_POISON 1\n");
       if (data && getenv("LIN_FN_STATS")) put(&b, "#define LIN_STATS 1\n");   /* (blocks built and freed, per size: is memory the live data?) */
