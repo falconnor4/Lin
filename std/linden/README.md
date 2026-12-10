@@ -78,6 +78,7 @@ LINDEN_HEADLESS=1 LINDEN_FRAMES=600 LINDEN_PPM=leaves.ppm ./lin examples/linden/
 | `LINDEN_RES=WxH` | The size a frame of size `0 0` takes: the window's starting size, or a headless run's (default 1280x720 in a window, 640x360 headless) |
 | `LINDEN_STATS=1` | Print what each frame cost, stage by stage |
 | `LINDEN_THREADS=n` | The 3D renderer's threads (default: the CPU's) |
+| `LINDEN_NET=loop` | A host for [the other players](#the-other-players) that answers each `send` with the game's own words, as player 1 |
 | `LINDEN_SHADOW=n` | The sun's shadow map, `n` x `n` texels (default 2048) |
 | `LINDEN_SHADOW_NOKEEP=1` | Draw the whole shadow map every frame instead of keeping what stands still (a check: the frames are the same) |
 | `LINDEN_SCALE=n` | Window pixels per frame pixel |
@@ -606,3 +607,32 @@ CPU-only machine. The shader itself takes about 5 ms on lavapipe. The rest is th
 function compiler re-deriving the frame's unit from the net every frame before
 it finds the unit already compiled. Recognising the same call without re-deriving
 it is the next step.
+
+## The other players
+
+Linden carries words between a game and its host; what joins the players (a
+server, a relay, a room) is the host's. Each frame a game can tell the others
+its own words, a list of integers (a float as its `bits`):
+
+```scheme
+(linden.send (cons (bits x) (cons (bits y) (cons (bits z) nil))) (\n ...))
+```
+
+`n` is how many other players there are. What they sent is read with queries,
+anywhere, the pure `update` and `draw` included:
+
+| Query | Answer |
+|-------|--------|
+| `(linden.peers 0)` | How many other players there are |
+| `(linden.peer i k)` | Word `k` of player `i`, an integer (0 past what it sent) |
+| `(linden.peer_f i k)` | The same, as a float |
+| `(linden.peer_id i)` | The host's number for player `i`: it keeps while the player stays; the order may not |
+
+The answers change only between frames. In a page, the host is the page: it
+reads what the game sent (`linden_net_out`, `linden_net_out_len`, and
+`linden_net_seq`, which counts the sends) and, between one frame and the next,
+hands over what it received with `linden_net_in(n, stride)`. That call returns n
+records of `stride + 1` words to fill: each record is the player's number and
+then its words. Natively, `LINDEN_NET=loop` hears the game's own words back, so a
+game's multiplayer can be tried alone (`test/linden_net.sh`).
+

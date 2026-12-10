@@ -50,6 +50,19 @@
  *     linden_rewind  LINDEN_REWIND: how many frames game_with keeps to rewind through (0: none)
  *     linden_ticks   milliseconds since the first frame, as of this frame's input (a replay: the tape's)
  *     linden_sprite  sprites, each 0 and a string of pixel art or 1 and a PNG file's path: how many there are
+ *     linden_send    words: what this game tells the other players this frame (see THE OTHER PLAYERS): how many
+ *                    there are now
+ *
+ * THE OTHER PLAYERS.  Linden carries words between a game and its host, and no further: what joins the players
+ * (a server, a relay, a room) is the host's.  `linden_send` hands over the game's own words -- a list of integers,
+ * a float as its bits (l3.fc) -- and the host passes them on; what the host received from the others is read back
+ * with three QUERIES, so a game's pure update and draw can ask them where they need them:
+ *     linden_peers          how many other players there are
+ *     linden_peer i k       word k of player i (0 past the words that player sent)     linden_peerf: the same, a float
+ *     linden_peer_id i      the host's number for player i (it keeps while the player stays: the order may not)
+ * What they answer changes only between frames, when the host hands over what it received -- in a page, between
+ * one frame and the next (linden_net_in, below); natively, LINDEN_NET=loop is a host that answers each send with
+ * the game's own words, as player 1: how a game's multiplayer is tried, and tested, alone.
  *
  * THREE PLACES A FRAME CAN GO, one rasteriser (a 0xRRGGBB buffer of W*H):
  *   an X11 window      when there is a display: scaled up, paced to LINDEN_FPS (default 60).
@@ -67,6 +80,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 #include <time.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -88,6 +102,15 @@ static int W, H;                 /* the current frame's size (the program states
 static uint32_t *fb;             /* W*H, 0xRRGGBB */
 static int held, prev_held;      /* buttons */
 static int mouse_x, mouse_y, mouse_b;
+/* the other players (THE OTHER PLAYERS, above): what the game sent last, and what the host received from the
+   others -- npeer records of `stride` words, each the player's number and then its words (0 past what it sent) */
+static int64_t *net_out; static int net_nout, net_cout, net_seq;
+static int64_t *net_in; static int net_npeer, net_stride, net_cin;
+static int64_t *net_room(int npeer, int stride) {   /* (a size the host asks for: only what an int index reaches) */
+  if (npeer < 0 || stride < 1 || npeer > INT_MAX / stride || (size_t)npeer * (size_t)stride > SIZE_MAX / sizeof *net_in) return NULL;
+  if (npeer * stride > net_cin) { int64_t *t = realloc(net_in, sizeof *t * (size_t)(npeer * stride)); if (!t) return NULL; net_in = t; net_cin = npeer * stride; }
+  return net_in;
+}
 static int64_t nframes;
 
 static int native, native_w, native_h;   /* frames of size 0 0: the window's size (follows a resize) */
@@ -566,6 +589,19 @@ LD_EXPORT uint32_t *linden_fb(void) { return fb; }
 LD_EXPORT int linden_w(void) { return W; }
 LD_EXPORT int linden_h(void) { return H; }
 LD_EXPORT void linden_input(int keys, int mx, int my, int mb) { held = keys; mouse_x = mx; mouse_y = my; mouse_b = mb; }
+/* the other players: the page reads the words the game sent (a new send counts up linden_net_seq), and between
+   frames hands over what it received -- linden_net_in(n, stride) gives it n records of stride words to fill, each
+   the player's number and then its words; the game's queries answer from them from the next frame */
+LD_EXPORT int64_t *linden_net_out(void) { return net_out; }
+LD_EXPORT int linden_net_out_len(void) { return net_nout; }
+LD_EXPORT int linden_net_seq(void) { return net_seq; }
+LD_EXPORT int64_t *linden_net_in(int npeer, int stride) {
+  int64_t *b = stride >= 0 && stride < INT_MAX ? net_room(npeer, stride + 1) : NULL;
+  if (!b) { net_npeer = 0; return NULL; }
+  memset(b, 0, sizeof *b * (size_t)(npeer * (stride + 1)));
+  net_npeer = npeer; net_stride = stride + 1;
+  return b;
+}
 /* the canvas's size in device pixels, as the page renders it: a frame of size 0 0 is drawn at it from the next frame */
 LD_EXPORT void linden_resize(int w, int h) { native_size(); if (w > 0 && h > 0 && w <= 16384 && h <= 16384) { native_w = w; native_h = h; } }
 /* the page's Web Audio asks for the next n samples (at linden_rate a second); 0 while nothing has sounded */
@@ -775,7 +811,12 @@ static int64_t present(void) {
 static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *out, int *outkind) {
   if (strncmp(fn, "linden_", 7)) return 0;
   fn += 7;
-  if (argc == LIN_OPS_QUERY) { int k = col_query_kind(fn); if (k) *outkind = k; return k != 0; }   /* (collision: queries) */
+  if (argc == LIN_OPS_QUERY) {                    /* (collision, and the other players: queries) */
+    int k = col_query_kind(fn);
+    if (!k) k = !strcmp(fn, "peers") || !strcmp(fn, "peer") || !strcmp(fn, "peer_id") ? 1 : !strcmp(fn, "peerf") ? 4 : 0;
+    if (k) *outkind = k;
+    return k != 0;
+  }
   if (argc < 0) return 0;                       /* (the ownership query: these calls observe the world -- not pure) */
   *outkind = 1;
   if (!strcmp(fn, "frame")) {
@@ -807,6 +848,27 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
   }
   if (!strcmp(fn, "rewind")) { const char *e = getenv("LINDEN_REWIND"); long v = e ? strtol(e, NULL, 10) : 0; *out = v > 0 ? v : 0; return 1; }
   if (!strcmp(fn, "ticks")) { *out = frame_ms >= 0 ? frame_ms : 0; return 1; }
+  if (!strcmp(fn, "send")) {
+    if (argc > net_cout) { int64_t *t = realloc(net_out, sizeof *t * (size_t)argc); if (!t) return 0; net_out = t; net_cout = argc; }
+    if (argc) memcpy(net_out, args, sizeof *args * (size_t)argc);
+    net_nout = argc; net_seq++;
+#ifndef __EMSCRIPTEN__
+    { static int loop = -1;                       /* LINDEN_NET=loop: a host that hands the game its own words back */
+      if (loop < 0) { const char *e = getenv("LINDEN_NET"); loop = e && !strcmp(e, "loop"); }
+      if (loop) { int64_t *b = net_room(1, argc + 1);
+        if (b) { b[0] = 1; if (argc) memcpy(b + 1, args, sizeof *args * (size_t)argc); net_npeer = 1; net_stride = argc + 1; } } }
+#endif
+    *out = net_npeer; return 1;
+  }
+  if (!strcmp(fn, "peers")) { *out = net_npeer; return 1; }
+  if (!strcmp(fn, "peer") || !strcmp(fn, "peerf") || !strcmp(fn, "peer_id")) {
+    int id = !strcmp(fn, "peer_id");
+    if (argc < (id ? 1 : 2)) return 0;
+    int64_t i = args[0], k = id ? -1 : args[1];
+    *out = i >= 0 && i < net_npeer && k >= -1 && k + 1 < net_stride ? net_in[i * net_stride + k + 1] : 0;
+    if (!strcmp(fn, "peerf")) *outkind = 4;
+    return 1;
+  }
   return 0;
 }
 

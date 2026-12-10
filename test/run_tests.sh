@@ -211,6 +211,15 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_splat.sh"; cat "$LP_LOG"
 fi
 rm -f "$LP_LOG"
+# Tier 2.79605: the other players: a game's words sent and heard back through the queries, compiled and on the net
+# (test/linden_net.sh).
+LN_LOG=$(mktemp)
+if bash test/linden_net.sh "$LIN_BIN" >"$LN_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/linden_net.sh ($(tail -1 "$LN_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_net.sh"; cat "$LN_LOG"
+fi
+rm -f "$LN_LOG"
 # Tier 2.7961: per-pixel Lin shaders (std/linden/shader.lin): three examples at two window sizes, each picture the
 # window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
 LS_LOG=$(mktemp)
