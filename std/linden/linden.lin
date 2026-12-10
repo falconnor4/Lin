@@ -158,6 +158,21 @@
 (define width (\keys (band (shr keys 32) 65535)))
 (define height (\keys (band (shr keys 48) 32767)))
 
+; --- the other players ------------------------------------------------------------------
+; Linden carries words between the game and its host; the host joins the players (a page's server, a room).
+; (send words k) tells the others this game's words -- a list of integers, a float as its bits (bits x) -- and
+; goes on with how many others there are.  What they sent is read anywhere, update and draw included:
+;     (peers 0)        how many other players there are
+;     (peer i k)       word k of player i, an integer (0 past what it sent)      (peer_f i k): a float
+;     (peer_id i)      the host's number for player i: it keeps while the player stays, the order may not
+; They change only between frames.  LINDEN_NET=loop runs a host that answers each send with the game's own
+; words, as player 1: a game's multiplayer, tried alone.
+(define send (\words (\k (io_wait (ccall "linden_send" words) k))))
+(define peers (\_ (ccall "linden_peers" nil)))
+(define peer (\i (\k (ccall "linden_peer" (cons i (cons k nil))))))
+(define peer_f (\i (\k (ccall "linden_peerf" (cons i (cons k nil))))))
+(define peer_id (\i (ccall "linden_peer_id" (cons i nil))))
+
 ; --- the loop ------------------------------------------------------------------------
 (define run (\turn (\s (io_wait (load_lib linden.plugin) (\_ (io_loop s turn))))))
 (define run_with (\as (\turn (\s (io_wait (load_lib linden.plugin) (\_ (linden.load_sprites as (\_ (io_loop s turn)))))))))

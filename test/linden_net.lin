@@ -1,0 +1,18 @@
+; test/linden_net.sh's game: each frame it tells the others its frame number and half of it (a float), then asks
+; what the others sent -- in update, a pure function, through the queries -- and adds up what it heard.
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(datatype S (st (t num) (acc num) (n num)))
+(define heard (\acc
+  (if (eq (linden.peers 0) 0) acc
+    (add acc (add (mul (linden.peer_id 0) 1000000)
+             (add (mul (linden.peer 0 0) 1000)
+             (add (f2i (fmul (linden.peer_f 0 1) 10.0))
+             (add (linden.peer 0 7) (add (linden.peer 3 0) (linden.peer_id 5))))))))))
+(define words (\s (match s ((st t acc n) (cons t (cons (bits (fmul (i2f t) 0.5)) nil))))))
+(define draw (\s (match s ((st t acc n) (linden.frame 96 36 (linden.clear 0 (linden.number 2 2 t 1 16777215 (linden.number 2 12 acc 1 16777215 nil))))))))
+(define update (\s (\n (match s ((st t acc n0) (st (add t 1) (heard acc) n))))))
+(define result (\s (match s ((st t acc n) (str_concat (str_of_num (add acc (mul n 100000000))) "\n")))))
+(io_wait (load_lib linden.plugin) (\_ (io_loop (st 0 0 0) (\s (linden.send (words s) (\n (linden.play (draw s) (\keys
+  (if (linden.down keys linden.key_quit) (io_print (result (update s n)) (\_ io_done))
+    (io_next (update s n)))))))))))
