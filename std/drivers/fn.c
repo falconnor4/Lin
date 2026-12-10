@@ -826,6 +826,15 @@ static FvSet *fv_tab; static unsigned char *fv_st; static unsigned *fv_gen; stat
    bound per attempt instead left a large first compile without its sets (marcher.lin's pixel past 5 GB). */
 enum { FV_PER = 8, FV_FLOOR = 1 << 22 };
 static int64_t fv_spent, ev_steps;
+/* AN ALLOWANCE SPENT IS "NOT YET", NOT "UNKNOWN".  A set the allowance stopped is unknown now, and every set built
+   from it is unknown too -- but the allowance grows with the evaluations, so it may be known a moment later, and a
+   set remembered as unknown is unknown for the rest of the compile: its key is the whole environment, a shared value
+   read there misses its memo, and the evaluations that follow multiply.  So what the allowance stopped is not
+   remembered, and nor is anything built from it (fv_transient).  Measured: whenwasnow.com's turn, compiled where the
+   allowance was nearly spent, stopped 46 times natively and 112 in the browser, whose engine had spent it a little
+   differently; the browser's compile then evaluated 500705 shared values where the native one evaluated 16422, went
+   past 1 GB, and was declined -- so the page asked for units its build never made, and the game ended at once. */
+static int fv_transient;
 static void fv_reset(void) { fv_g++; }
 static Port fv_hop(Port p) {                         /* (dhop without its notes: the set is the union over copies) */
   for (int k = 0; k < N->nn && live(N, p) && N->tag[p.node] == DUP && p.port != 0; k++) p = W(N, (Port){p.node, 0});
@@ -860,15 +869,18 @@ static FvSet fv_of(Port p, int depth) {
   if (fv_gen[key] != fv_g) { if (fv_st[key] == 2) free(fv_tab[key].l); fv_tab[key].l = NULL; fv_st[key] = 0; fv_gen[key] = fv_g; }
   if (fv_st[key] == 2) return fv_tab[key];
   if (fv_st[key] == 1) return unk;                   /* a cycle */
-  if (++fv_spent > FV_PER * ev_steps + FV_FLOOR) return unk;   /* (not remembered: a later, larger allowance may know it) */
+  if (++fv_spent > FV_PER * ev_steps + FV_FLOOR) { fv_transient = 1; return unk; }   /* (not remembered: a later, larger allowance may know it) */
   fv_st[key] = 1;
+  int tr = fv_transient; fv_transient = 0;
   int t = N->tag[p.node]; FvSet r;
   if (t == LAM && p.port == 1) { r.n = 1; r.l = malloc(sizeof(int)); r.l[0] = p.node; }
   else if (t == LAM && p.port == 0) r = fv_union(fv_of(W(N, (Port){p.node, 2}), depth + 1), none, p.node);
   else if (t == APP && p.port == 1) r = fv_union(fv_of(W(N, (Port){p.node, 0}), depth + 1), fv_of(W(N, (Port){p.node, 2}), depth + 1), -1);
   else if (t == DUP && p.port == 0) r = fv_union(fv_of(W(N, (Port){p.node, 1}), depth + 1), fv_of(W(N, (Port){p.node, 2}), depth + 1), -1);
   else r = unk;
-  fv_tab[key] = r; fv_st[key] = 2;
+  if (fv_transient) fv_st[key] = 0;                  /* (built from a "not yet": unknown, and not remembered -- above) */
+  else { fv_tab[key] = r; fv_st[key] = 2; }
+  fv_transient |= tr;
   return r;
 }
 static Env *fv_trim(Port q, Env *env) {              /* the innermost frame q can read; env itself if unknown */
