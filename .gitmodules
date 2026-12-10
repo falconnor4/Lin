@@ -1,0 +1,3 @@
+[submodule "examples/whenwasnow.com"]
+	path = examples/whenwasnow.com
+	url = https://github.com/falconnor4/whenwasnow.com

@@ -202,6 +202,15 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_3d.sh"; cat "$L3_LOG"
 fi
 rm -f "$L3_LOG"
+# Tier 2.7960: splat packs and the collision world: a scene's fallback collision worked out from its splats, a
+# collision mesh in its place, the same answers compiled and from the net (test/linden_splat.sh).
+LP_LOG=$(mktemp)
+if bash test/linden_splat.sh "$LIN_BIN" >"$LP_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/linden_splat.sh ($(tail -1 "$LP_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_splat.sh"; cat "$LP_LOG"
+fi
+rm -f "$LP_LOG"
 # Tier 2.7961: per-pixel Lin shaders (std/linden/shader.lin): three examples at two window sizes, each picture the
 # window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
 LS_LOG=$(mktemp)
@@ -229,6 +238,15 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_courtyard.sh"; cat "$LC_LOG"
 fi
 rm -f "$LC_LOG"
+# Linden's splats: the world that stands still as 3D Gaussians, what moves as meshes -- the same picture on any
+# number of threads, a mesh's shadow on the splats, a mesh hidden behind them (test/linden_splats.sh).
+LS_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/linden_splats.sh >"$LS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/linden_splats.sh ($(tail -1 "$LS_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_splats.sh"; cat "$LS_LOG"
+fi
+rm -f "$LS_LOG"
 
 # Tier 2.797: a game's frame compiled whole -- a turn that waits, its parts compiled once and run around the
 # frame's call -- draws what the net draws (test/linden_turn.sh).

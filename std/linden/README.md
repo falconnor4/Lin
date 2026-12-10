@@ -37,6 +37,9 @@ the games are in [`examples/linden/`](../../examples/linden).
 | `shader.lin` | A per-pixel shader in a window at the window's size: `shader.run`, `run_with`, `layer` (the shader itself, and its helpers, are `std/shader.lin`) |
 | `linden3d.lin` | The 3D engine, Lin side (`l3.`): scene commands, mesh builders, the light-field bake |
 | `linden3d.c` | The 3D renderer: a threaded rasteriser, shadows, the light field, fog, bloom, tone mapping |
+| `splatpack.c` | A tool, run ahead of the game: a scene of Gaussians (a 3DGS `.ply`) into a splat pack (`.lsp`), with its light probes and fallback collision baked |
+| `splatpack_load.h` | The loader of splat packs (`l3.splatpack`) |
+| `collide.c` | The collision world, apart from what is drawn: boxes, collision meshes, a pack's cells; the questions `l3.overlap`, `l3.clip`, `l3.ray` |
 | `dev.sh` | The development loop: edit a running game and keep its world (below) |
 
 A game loads `std/linden/linden.lin` (and `std/linden/linden3d.lin` for 3D). Both
@@ -368,9 +371,105 @@ compile from the cache and 0.5 s to run. Four things made the difference:
 * The light field reaches the plugin flat, as the rest of a list after a leading
   word (the scale).
 
+### Splats for what stands still, meshes for what moves
+
+The world that stands still can be a cloud of **3D Gaussian splats** instead of
+triangles, and what moves stays a mesh. Each splat has a centre, three scales
+along the axes of a rotation, a colour and an opacity, and its normal is its
+thinnest axis. `examples/linden/splatyard.lin` is the small case: splat ground and
+walls, and a mesh cube circling them.
+
+```scheme
+(cons (l3.splats 0 (l3.splat_box (array 0 0.0)       ; cloud 0: a box's top face
+        0.0 -0.5 0.0 12.0 0.5 12.0                    ;   centre, half sizes
+        4 0.2                                         ;   faces (bits: +x -x +y -y +z -z), spacing
+        0.7 0.62 0.48 0.18 1.0 1))                    ;   colour, its variation, opacity, seed
+...
+(l3.splats_at 0 ...)                                  ; in a frame: show cloud 0
+(l3.shadow 1 0.0 0.0 0.0 0.0 1.0 ...)                 ; mesh 1, seen only by the sun's map
+```
+
+* **Lighting.** Splats are lit per splat, not per pixel. The light field's part
+  is computed once and kept until the field is baked again. The sun's part is
+  computed every frame through the shadow map, so a moving mesh shadows the
+  splats. Meshes are lit by the same light field.
+* **Shadows of the splat world.** The sun's map needs triangles, so the splat
+  world casts through stand-in meshes drawn with material `-2` (`l3.shadow`): only
+  the sun's map sees them. The light field is baked from the same boxes.
+* **Drawing.** Each splat in view becomes a 2D Gaussian on the screen (EWA, with
+  the projection made affine at its centre). The visible splats are sorted
+  nearest first by a stable radix sort and listed in every 16x16 tile they reach.
+  One thread blends each tile, splat by splat, four pixels at a time (SSE, or
+  SIMD128 in a page). A pixel stops taking light once less than 1/255 of what is
+  behind still shows, or once the next splat lies behind the mesh surface at that
+  pixel. Splats are drawn before shading, so a pixel they cover is never shaded.
+* **The same picture on any machine.** A tile belongs to one thread, the sort is
+  stable, and `exp` is a fixed polynomial (not `expf`). The picture is the same
+  bit for bit on one thread and on four, and in scalar or vector code.
+
+On four cores the splatyard draws in about 10 ms a frame at 640x360 and 23 ms at
+1280x720 (15k splats, 10 ms of it splats). `test/linden_splats.sh` checks four
+things: the picture is the same on any number of threads, a mesh only the sun
+sees darkens splats and brightens none, and a mesh behind a splat wall changes no
+pixel by more than one level.
+
+### Scenes made somewhere else: splat packs
+
+The light of a scene is worked out where there is time for it -- a capture, or a
+high-quality renderer such as Blender -- and the engine draws the result. A scene
+of Gaussians (the `.ply` that 3D Gaussian Splatting and the tools after it write)
+is converted once, ahead of the game, into a **splat pack**:
+
+```sh
+make linden        # builds std/linden/splatpack too
+std/linden/splatpack scene.ply scene.lsp --up 0,0,1 --scale 2.5 --origin 0,0,0 \
+  --region -20,-1,-20,20,10,20 --min-opacity 0.15 [--collision scene.obj]
+```
+
+The pack holds everything that can be worked out ahead:
+
+* **The splats**, moved into the game's frame (metres, y up, left-handed), the
+  faintest dropped (`--min-opacity`: mostly a capture's haze, and often a third of
+  the splats), in chunks of nearby splats the renderer culls by the view, and
+  packed in 17 bytes a splat (26 with the view-dependent colour, `--sh 1`). Their
+  colour is the light the camera saw, so they are drawn as they were seen, not lit
+  again.
+* **Light probes**: a grid of spherical harmonics (`l3.bake`'s), baked from the
+  splats themselves, which light the meshes that move through the scene.
+* **Collision**: the triangles of a collision mesh when one is given (`--collision`,
+  an `.obj` in the game's frame: the way to collide with a scene, made by an
+  artist), and always a grid of solid cells worked out from the splats -- the
+  fallback, used only when the pack carries no mesh.
+
+```scheme
+(l3.splatpack 0 "scene.lsp" 7 k)   ; what: 1 the splats as cloud 0, 2 the probes, 4 the collision
+```
+
+### The collision world
+
+What a body cannot pass through is kept apart from what is drawn: boxes the game
+places (`l3.col_box`, for development walls and placeholders), collision meshes
+(`l3.col_obj`, or a pack's), and a pack's cells. Building it is an effect, made
+before the game runs; asking it is a question:
+
+```scheme
+(l3.overlap x y z hx hy hz)          ; is the box (centre, half sizes) in anything
+(l3.clip x y z hx hy hz axis d)      ; how far it can move along an axis, d at most
+(l3.ray ox oy oz dx dy dz tmax)      ; how far along the ray the first thing is
+```
+
+A question's answer depends on its operands and the world, and the world changes
+only by effects, never during a reduction. So a game asks from its pure update,
+and the function compiler (`std/drivers/fn.c`) compiles an update that asks: the
+plugin declares the calls **queries** (`LIN_OPS_QUERY`, `src/lin.h`), and a
+compiled unit makes them as it runs, where the net would have made them. A unit
+that reaches one during a build or a precompile is abandoned to the net, so no
+answer is ever baked into an artifact. `test/linden_splat.sh` converts a small
+scene with and without a collision mesh and checks both worlds.
+
 Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
-a compiled kernel), dynamic objects as meshes and the static world as Gaussian
-splats, and the engine moving into Lin's standard library.
+a compiled kernel), the splats in a WebGPU driver, and the engine moving into
+Lin's standard library.
 
 ## Shaders at the window's size
 

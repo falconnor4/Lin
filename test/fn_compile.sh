@@ -379,5 +379,10 @@ printf '%s\n' '(define bump (\s (match s (snil snil) ((scons h t) (scons (add h 
 pv=$(timeout 120 "$LIN_BIN" "$TMP/pv.lin" 2>/dev/null); pvp=$(LIN_FN_POISON=1 timeout 120 "$LIN_BIN" "$TMP/pv.lin" 2>/dev/null)
 pvb=$(LIN_FN_STATS=1 timeout 120 "$LIN_BIN" -t 1 "$TMP/pv.lin" 2>&1 >/dev/null | sed -n 's/^lin: blocks of [0-9]* words: \([0-9]*\) built.*/\1/p' | awk '{b+=$1} END {print b+0}')
 [ "$pv" = "=> 619913" ] && [ "$pvp" = "$pv" ] && [ "$pvb" -lt 1000 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL owned all the way down: '$pv' poisoned '$pvp', $pvb blocks built"; }
+# A FOREIGN CALL THE COMPILER DOES NOT KNOW is still a call: `(ccall "strlen" ..)` has the shape of a cell, and a
+# unit that read it as data computed the cells' number (562346783457377, measured) where the net makes the call.
+printf '%s\n' '(define f (\n (\a (if (eq n 0) a (f (sub n 1) (add a (ccall "strlen" (cons "abc" nil))))))))' '(f 4 1)' > "$TMP/fc.lin"
+fc=$(timeout 120 "$LIN_BIN" "$TMP/fc.lin" 2>/dev/null); fcn=$(LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/fc.lin" 2>/dev/null)
+[ "$fc" = "=> 13" ] && [ "$fcn" = "$fc" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL foreign call in a unit: compiled '$fc', net '$fcn', want '=> 13'"; }
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail

@@ -9,6 +9,8 @@
  *     linden_texture    id w h  px[w*h]                    0xRRGGBB texels, row by row (mipmapped here)
  *     linden_lightfield pv[24]  c[n*28]                    the light field: the bake's parameters (l3.params; the grid
  *                                                          is 0-6), then 28 floats a probe (below)
+ *     linden_splats     id scale  s[n*14]                  a cloud of splats (THE SPLATS, below): x y z  sx sy sz
+ *                                                          qw qx qy qz  r g b  opacity each (scale as the light field's)
  *
  * and every frame, as commands of the frame's list (floats as their IEEE-754 bits, the way Lin hands them over):
  *
@@ -18,9 +20,11 @@
  *    19 sky zr zg zb hr hg hb gr gg gb      the sky's colour overhead, at the horizon, and the ground's below it
  *    20 fog density r g b
  *    21 light px py pz r g b radius         a point light, reaching radius
- *    22 draw mesh mat px py pz yaw pitch roll s   a mesh (mat -1: its own material), turned and scaled
+ *    22 draw mesh mat px py pz yaw pitch roll s   a mesh (mat -1: its own material; -2: only the sun's map sees it),
+ *                                           turned and scaled
  *    23 post exposure bloom
  *    24 drawm mesh mat r00 r01 r02 tx r10 r11 r12 ty r20 r21 r22 tz   a mesh under any affine map
+ *    25 splats id                           the cloud of splats id, as it was given
  *
  * A view's description (camera, sun, sky, fog, post) persists from frame to frame until it is stated again; the
  * meshes drawn and the point lights are the frame's own and go with the render that shows them.
@@ -30,6 +34,8 @@
  *   2. the SHADOW MAP: the sun's view of a box around the camera, depth only, rasterised in bands across threads;
  *   3. the G-BUFFER: per pixel the nearest surface's depth, normal, texture coordinate and material -- in bands too,
  *      so no two threads ever write the same pixel;
+ *   3b. THE SPLATS, if the frame shows any: sorted, blended nearest first in tiles, each pixel's stopping at the
+ *      surface the G-buffer holds -- which is shaded only where some of it still shows;
  *   4. SHADING, per pixel, in HDR: the sun (through the shadow map, filtered), the point lights, a highlight, and the
  *      LIGHT FIELD for everything the sun does not reach directly -- then fog toward the sun's colour, or the sky;
  *   5. BLOOM: what is brighter than white, blurred at a quarter size and laid back over;
@@ -47,6 +53,7 @@
  * Coordinates: y is up.  A triangle's front is the side cross(b - a, c - a) points to; backs are not drawn.
  */
 #include "linden3d.h"
+#include "collide.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,6 +177,7 @@ static float srgb_lin(int c) { float x = (float)c / 255.0f; return x <= 0.04045f
    them: radiance projected on the real SH basis) and its validity.  Kept as irradiance -- each band already convolved
    with the cosine lobe and divided by pi, its basis constants folded in -- so a lookup is one dot product a channel. */
 static struct { int on, nx, ny, nz; V3 o; float sp; float *c; float *valid; } lf;
+static unsigned lf_gen = 1;                                        /* (which bake: a cloud lit by another is lit again) */
 static const float SH_A[9] = { 3.14159265f, 2.09439510f, 2.09439510f, 2.09439510f, 0.78539816f, 0.78539816f, 0.78539816f, 0.78539816f, 0.78539816f };
 static const float SH_Y[9] = { 0.282095f, 0.488603f, 0.488603f, 0.488603f, 1.092548f, 1.092548f, 0.315392f, 1.092548f, 0.546274f };
 static inline void sh_basis(V3 n, float b[9]) {                  /* the polynomials, without their constants */
@@ -260,15 +268,87 @@ static int call_lightfield(int argc, const int64_t *a) {
   free(lf.c); free(lf.valid);
   lf.c = c; lf.valid = v; lf.nx = nx; lf.ny = ny; lf.nz = nz;
   lf.o = v3(lf_num(a[0], sc), lf_num(a[1], sc), lf_num(a[2], sc)); lf.sp = lf_num(a[3], sc); if (lf.sp <= 0) lf.sp = 1;
-  lf.on = 1;
+  lf.on = 1; lf_gen++;
   return 1;
 }
+
+/* THE SPLATS: the world that stands still, as a cloud of 3D Gaussians (after Kerbl et al., "3D Gaussian Splatting").
+   Each is a centre, three scales along the axes of a rotation, a colour and an opacity; its normal is the axis it is
+   thinnest along.  They are not shaded per pixel: each is lit once (the light field, kept until it is baked again)
+   and per frame (the sun, through the shadow map -- so what moves shadows them), and then blended, nearest first,
+   over what the meshes drew in front of nothing nearer.  A splat's own light is a colour, not a surface's. */
+typedef struct { V3 p; float cov[6]; V3 n; V3 alb; float op; V3 irr; } Splat;   /* cov: xx xy xz yy yz zz */
+/* baked: a cloud loaded from a splat pack (linden_splatpack) -- its colours are the light the camera saw, not a
+   surface's: alb holds that light (made radiance: the tone curve undone) and w how it changes with the view (a
+   vector a channel, dotted with the direction it is seen from), and it is not lit again.  jb: each job's bounds (a
+   sphere: centre, radius), so a job wholly out of view is skipped. */
+typedef struct { int n; Splat *s; unsigned lit; int baked; float *w; float *jb; } Cloud;
+static Cloud *clouds; static int nclouds;
+#define SCHUNK 2048
+static void cloud_bounds(Cloud *c) {
+  int nj = (c->n + SCHUNK - 1) / SCHUNK;
+  free(c->jb); c->jb = malloc(sizeof *c->jb * 4 * (size_t)(nj ? nj : 1));
+  if (!c->jb) return;
+  for (int j = 0; j < nj; j++) {
+    int k0 = j * SCHUNK, k1 = k0 + SCHUNK < c->n ? k0 + SCHUNK : c->n;
+    V3 lo = v3(1e30f, 1e30f, 1e30f), hi = v3(-1e30f, -1e30f, -1e30f); float reach = 0;
+    for (int k = k0; k < k1; k++) {
+      const Splat *t = &c->s[k];
+      lo = v3(fminf_(lo.x, t->p.x), fminf_(lo.y, t->p.y), fminf_(lo.z, t->p.z));
+      hi = v3(fmaxf_(hi.x, t->p.x), fmaxf_(hi.y, t->p.y), fmaxf_(hi.z, t->p.z));
+      float r = 3.0f * sqrtf(fmaxf_(t->cov[0], fmaxf_(t->cov[3], t->cov[5]))); if (r > reach) reach = r;
+    }
+    V3 m = vmul(vadd(lo, hi), 0.5f), e = vsub(hi, m);
+    c->jb[j * 4] = m.x; c->jb[j * 4 + 1] = m.y; c->jb[j * 4 + 2] = m.z; c->jb[j * 4 + 3] = sqrtf(vdot(e, e)) + reach;
+  }
+}
+static void splat_cov(Splat *t, float sx, float sy, float sz, float qw, float qx, float qy, float qz) {
+  float ql = sqrtf(qw * qw + qx * qx + qy * qy + qz * qz);
+  if (ql < 1e-12f) { qw = 1; qx = qy = qz = 0; } else { qw /= ql; qx /= ql; qy /= ql; qz /= ql; }
+  float R[3][3] = {
+    { 1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy) },
+    { 2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx) },
+    { 2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy) } };
+  float s2[3] = { sx * sx, sy * sy, sz * sz };
+  float C[3][3];
+  for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) C[r][k] = R[r][0] * s2[0] * R[k][0] + R[r][1] * s2[1] * R[k][1] + R[r][2] * s2[2] * R[k][2];
+  t->cov[0] = C[0][0]; t->cov[1] = C[0][1]; t->cov[2] = C[0][2]; t->cov[3] = C[1][1]; t->cov[4] = C[1][2]; t->cov[5] = C[2][2];
+  int ax = sz <= sx && sz <= sy ? 2 : sy <= sx ? 1 : 0;             /* (the thinnest axis: its normal) */
+  t->n = vnorm(v3(R[0][ax], R[1][ax], R[2][ax]));
+}
+static int call_splats(int argc, const int64_t *a) {
+  /* id, the scale (as linden_lightfield's: 0 floats' bits, else fixed point), then 14 numbers a splat:
+     x y z  sx sy sz  qw qx qy qz  r g b  opacity */
+  if (argc < 2) return 0;
+  int id = (int)a[0]; int64_t sc = a[1];
+  if (id < 0 || id > 65535 || sc < 0) return 0;
+  int n = (argc - 2) / 14;
+  if (!grow((void **)&clouds, &nclouds, id + 1, sizeof *clouds)) return 0;
+  Cloud *c = &clouds[id];
+  Splat *s = malloc(sizeof *s * (size_t)(n + 1)); if (!s) return 0;
+  for (int i = 0; i < n; i++) {
+    const int64_t *q = a + 2 + (int64_t)i * 14;
+    float v[14]; for (int k = 0; k < 14; k++) v[k] = lf_num(q[k], sc);
+    Splat *t = &s[i];
+    t->p = v3(v[0], v[1], v[2]);
+    splat_cov(t, fmaxf_(fabsf(v[3]), 1e-4f), fmaxf_(fabsf(v[4]), 1e-4f), fmaxf_(fabsf(v[5]), 1e-4f), v[6], v[7], v[8], v[9]);
+    t->alb = v3(fsat(v[10]), fsat(v[11]), fsat(v[12])); t->op = fsat(v[13]);
+    t->irr = v3(0, 0, 0);
+  }
+  free(c->s); free(c->w); c->s = s; c->w = NULL; c->n = n; c->lit = 0; c->baked = 0;
+  cloud_bounds(c);
+  return 1;
+}
+#include "splatpack_load.h"
+
 int r3d_call(const char *fn, int argc, const int64_t *args, int64_t *out) {
   int r;
   if (!strcmp(fn, "mesh")) r = call_mesh(argc, args);
   else if (!strcmp(fn, "material")) r = call_material(argc, args);
   else if (!strcmp(fn, "texture")) r = call_texture(argc, args);
   else if (!strcmp(fn, "lightfield")) r = call_lightfield(argc, args);
+  else if (!strcmp(fn, "splats")) r = call_splats(argc, args);
+  else if (!strcmp(fn, "splatpack")) r = call_splatpack(argc, args);
   else return 0;
   *out = r;
   return 1;
@@ -283,6 +363,7 @@ static struct {
   int inited;
 } view;
 static Draw *draws; static int ndraws, cdraws;
+static int *sdraws; static int nsdraws, csdraws;                     /* (the clouds of splats the frame shows) */
 static PLight *lights; static int nlights, clights;   /* (the frame's point lights: as many as it has) */
 static void view_init(void) {
   if (view.inited) return;
@@ -308,7 +389,7 @@ static void add_draw(int mesh, int mat, const float m[12]) {
 }
 
 int r3d_len(int64_t op) {
-  static const int len[] = { 4, 6, 6, 9, 4, 7, 9, 2, 14 };
+  static const int len[] = { 4, 6, 6, 9, 4, 7, 9, 2, 14, 1 };
   return op >= 16 && op < 16 + (int64_t)(sizeof len / sizeof *len) ? len[op - 16] : -1;
 }
 
@@ -330,6 +411,9 @@ static Draw *prev_draws; static int nprev_draws, cprev_draws;       /* last fram
 static unsigned char *dstat; static int cdstat;                     /* this frame's: 1 = drawn into smap_st (not each frame) */
 static int dirty_x0, dirty_y0, dirty_x1 = -1, dirty_y1 = -1;        /* what last frame's moving draws covered in smap */
 static GPix *gbuf; static float *hdr; static size_t gcap;
+/* what the splats left of each pixel: how much of the surface behind them shows (T), and their own light -- 4 floats
+   a pixel, when the frame draws splats (sp_on); a pixel they cover is not shaded at all */
+static float *sp_tc; static size_t sp_cap; static int sp_on;
 static float *smap; static int SM = 2048;                           /* the shadow map: depth toward the sun, the nearest kept */
 static struct { V3 c, r, u, f; float focal, cx, cy; int w, h; } cam;   /* the camera of this render */
 static struct { V3 c, r, u, l; float half, texel; } sh;              /* the sun's view */
@@ -392,6 +476,7 @@ static void setup_tris(int rebuild) {
     if (dr->mesh < 0 || dr->mesh >= nmeshes || !meshes[dr->mesh].v) continue;
     Mesh *m = &meshes[dr->mesh];
     int mat = dr->mat >= 0 ? dr->mat : m->mat;
+    int shadow_only = dr->mat == -2;                     /* (a splat world's stand-in: it casts, it is not seen) */
     const float *M = dr->m;
     /* the normal's map: the inverse transpose of the linear part, so a squashed mesh keeps its normals */
     float a = M[0], b = M[1], c = M[2], e = M[4], f = M[5], g = M[6], h = M[8], i = M[9], j = M[10];
@@ -407,7 +492,7 @@ static void setup_tris(int rebuild) {
     V3 rel = vsub(wc, cam.c);
     float vz = vdot(rel, cam.f), vx = vdot(rel, cam.r), vy = vdot(rel, cam.u);
     float sx = vdot(vsub(wc, sh.c), sh.r), sy = vdot(vsub(wc, sh.c), sh.u);
-    int in_view = vz + wr >= NEAR && fabsf(vx) - wr <= vz * half_w * 1.05f + wr && fabsf(vy) - wr <= vz * tf * 1.05f + wr;
+    int in_view = !shadow_only && vz + wr >= NEAR && fabsf(vx) - wr <= vz * half_w * 1.05f + wr && fabsf(vy) - wr <= vz * tf * 1.05f + wr;
     int in_sun = fabsf(sx) - wr <= sh.half && fabsf(sy) - wr <= sh.half;
     int kept = dstat[d];                                 /* (its shadow is in the kept map: drawn only when that is) */
     if (kept && !rebuild) in_sun = 0;
@@ -660,10 +745,12 @@ static void shade_row(void *ctx, int y) {
      lookup was half of shading a pixel.  So it is looked up at the even pixels first (kept in the row's output until
      each is shaded), and an odd pixel between two of the same surface takes their mean; at an edge it looks up its
      own. */
+  const float *tc = sp_on ? sp_tc + (size_t)y * cam.w * 4 : NULL;
   if (lf.on)
     for (int x = 0; x < cam.w; x += 2) {
       const GPix *g = &row[x];
       if (g->mat < 0) continue;
+      if (tc && tc[x * 4] <= 0 && (x == 0 || tc[x * 4 - 4] <= 0) && (x + 1 >= cam.w || tc[x * 4 + 4] <= 0)) continue;   /* (none of the three seen) */
       float vx = (((float)x + 0.5f) - cam.cx) / cam.focal;
       V3 p, n; surf_at(g, vadd(cam.f, vadd(vmul(cam.r, vx), vmul(cam.u, vy))), &p, &n);
       V3 e = lf_irradiance(p, n);
@@ -675,6 +762,11 @@ static void shade_row(void *ctx, int y) {
     V3 dir = vadd(cam.f, vadd(vmul(cam.r, vx), vmul(cam.u, vy)));   /* (z = 1 along it) */
     const GPix *g = &row[x];
     V3 c;
+    if (tc && tc[x * 4] <= 0) {                                     /* (the splats cover it: their light alone) */
+      if (lf.on && !(x & 1) && g->mat >= 0) prev = v3(out[x * 3], out[x * 3 + 1], out[x * 3 + 2]);
+      out[x * 3] = tc[x * 4 + 1]; out[x * 3 + 1] = tc[x * 4 + 2]; out[x * 3 + 2] = tc[x * 4 + 3];
+      continue;
+    }
     if (g->mat < 0) c = sky_color(vnorm(dir));
     else {
       const Material *m = g->mat < nmats && mats[g->mat].set ? &mats[g->mat] : &default_mat;
@@ -734,6 +826,7 @@ static void shade_row(void *ctx, int y) {
         c = vadd(vmul(c, f), vmul(fc, 1 - f));
       }
     }
+    if (tc) { float T = tc[x * 4]; c = v3(tc[x * 4 + 1] + T * c.x, tc[x * 4 + 2] + T * c.y, tc[x * 4 + 3] + T * c.z); }
     out[x * 3] = c.x; out[x * 3 + 1] = c.y; out[x * 3 + 2] = c.z;
   }
 }
@@ -825,6 +918,273 @@ static void clear_row(void *ctx, int y) {
   for (int x = 0; x < cam.w; x++) { g[x].mat = -1; g[x].z = 1e30f; }
 }
 
+/* ---------------- the splats, every render ---------------- */
+/* 1. each splat drawn is lit (the light field's part kept from frame to frame), moved into the view, and its
+      covariance carried onto the screen (the EWA splatting of Zwicker et al.: the projection made affine at the
+      centre) -- a 2D Gaussian, kept as its inverse (the conic) and a reach of three deviations;
+   2. those in view are sorted by depth, nearest first (ties by the splat's number: the picture is the same every run,
+      whatever the threads), and each is listed in every 16x16 tile it reaches, in that order;
+   3. each tile is blended by one thread: per pixel, front to back, until what is left to see is under 1/255 or the
+      next splat is behind the surface the meshes drew there -- which shows through what the splats leave of it. */
+#define STILE 16
+typedef struct { float x, y, ca, cb, cc, op, z, r, g, b; int x0, y0, x1, y1; } PSplat;   /* x0..y1: the pixels it reaches */
+static PSplat *psp; static size_t cpsp;
+static int *tile_start; static uint64_t *tile_list; static size_t ctile, ctlist; static int stw, sth;
+static int *job_cnt; static size_t cjob_cnt;   /* (each job's count a tile, then its place in the tile's list) */
+static int nsplat_vis, nsplat_culled; static size_t nsplat_ent;
+typedef struct { int cloud, k0; } SpJob;    /* (job j's splats go to psp from j * SCHUNK) */
+static SpJob *spj; static int cspj, nspj;
+static void splat_light(void *ctx, int i) {
+  Cloud *c = ctx; int e = (i + 1) * SCHUNK < c->n ? (i + 1) * SCHUNK : c->n;
+  for (int k = i * SCHUNK; k < e; k++) c->s[k].irr = lf_irradiance(c->s[k].p, c->s[k].n);
+}
+static void splat_project(void *ctx, int j) {
+  (void)ctx;
+  const Cloud *c = &clouds[spj[j].cloud];
+  int k0 = spj[j].k0, k1 = k0 + SCHUNK < c->n ? k0 + SCHUNK : c->n;
+  size_t off = (size_t)j * SCHUNK - (size_t)k0;   /* (splat k of the cloud: psp[off + k]) */
+  float lim_x = 1.3f * cam.cx / cam.focal, lim_y = 1.3f * cam.cy / cam.focal;
+  for (int k = k0; k < k1; k++) {
+    const Splat *s = &c->s[k]; PSplat *o = &psp[off + (size_t)k];
+    o->op = 0;
+    V3 q = vsub(s->p, cam.c);
+    float tz = vdot(q, cam.f);
+    if (tz < 0.2f) continue;
+    float tx = vdot(q, cam.r), ty = vdot(q, cam.u);
+    float iz = 1.0f / tz;
+    float px = cam.cx + tx * cam.focal * iz, py = cam.cy - ty * cam.focal * iz;
+    /* the Jacobian of the projection at the centre (its slopes clamped a little past the view, as the paper's are),
+       times the view's rotation: T, 2x3 */
+    float ux = fminf_(fmaxf_(tx * iz, -lim_x), lim_x) * tz, uy = fminf_(fmaxf_(ty * iz, -lim_y), lim_y) * tz;
+    float j00 = cam.focal * iz, j02 = -cam.focal * ux * iz * iz, j11 = -cam.focal * iz, j12 = cam.focal * uy * iz * iz;
+    V3 t0 = vadd(vmul(cam.r, j00), vmul(cam.f, j02)), t1 = vadd(vmul(cam.u, j11), vmul(cam.f, j12));
+    const float *C = s->cov;
+    V3 c0 = v3(C[0] * t0.x + C[1] * t0.y + C[2] * t0.z, C[1] * t0.x + C[3] * t0.y + C[4] * t0.z, C[2] * t0.x + C[4] * t0.y + C[5] * t0.z);
+    V3 c1 = v3(C[0] * t1.x + C[1] * t1.y + C[2] * t1.z, C[1] * t1.x + C[3] * t1.y + C[4] * t1.z, C[2] * t1.x + C[4] * t1.y + C[5] * t1.z);
+    float a = vdot(t0, c0) + 0.3f, b = vdot(t0, c1), d = vdot(t1, c1) + 0.3f;   /* (+0.3: a pixel's own blur) */
+    float det = a * d - b * b;
+    if (!(det > 1e-12f)) continue;
+    /* its reach: the box around the ellipse past which it adds less than 1/255 -- where op e^(-m/2) = 1/255, m the
+       squared distance in deviations: three deviations for an opaque splat, fewer for a faint one, none for one too
+       faint to show (seen edge on, a flat splat is wide and short) */
+    float m2 = 2.0f * logf(255.0f * s->op);
+    if (!(m2 > 0)) continue;
+    float kr = m2 < 9.0f ? sqrtf(m2) : 3.0f;
+    float rx = kr * sqrtf(a), ry = kr * sqrtf(d);
+    if (px + rx < 0 || py + ry < 0 || px - rx >= (float)cam.w || py - ry >= (float)cam.h) continue;
+    float id = 1.0f / det;
+    o->x = px; o->y = py; o->ca = d * id; o->cb = -b * id; o->cc = a * id; o->z = tz;
+    o->x0 = (int)fmaxf_(0, floorf(px - rx)); o->y0 = (int)fmaxf_(0, floorf(py - ry));
+    o->x1 = (int)fminf_((float)(cam.w - 1), px + rx); o->y1 = (int)fminf_((float)(cam.h - 1), py + ry);
+    if (c->baked) {                                                 /* the light it was seen in, from where it is seen */
+      const float *w = c->w + (size_t)k * 9; float il = 1.0f / sqrtf(fmaxf_(vdot(q, q), 1e-12f));
+      V3 vd = vmul(q, il);
+      o->r = untone_of(s->alb.x + w[0] * vd.x + w[1] * vd.y + w[2] * vd.z);
+      o->g = untone_of(s->alb.y + w[3] * vd.x + w[4] * vd.y + w[5] * vd.z);
+      o->b = untone_of(s->alb.z + w[6] * vd.x + w[7] * vd.y + w[8] * vd.z);
+      o->op = s->op;
+      continue;
+    }
+    /* its light: the light field's (or the sky's), the sun's through the shadow map, then the fog */
+    V3 irr = lf.on ? s->irr : hemi_irradiance(s->n);
+    float ndl = vdot(s->n, view.sun_dir);
+    if (ndl > 0) { float sh_ = smap ? shadow_at(s->p, s->n) : 1; irr = vadd(irr, vmul(view.sun_col, ndl * sh_)); }
+    V3 col = vmulv(s->alb, irr);
+    if (view.fog > 0) {
+      float dist = sqrtf(vdot(q, q)), f = expf(-view.fog * dist);
+      V3 vd = vmul(q, 1.0f / fmaxf_(dist, 1e-6f));
+      float sw = fmaxf_(vdot(vd, view.sun_dir), 0); sw *= sw; sw *= sw; float sunward = sw * sw;
+      V3 fc = vadd(view.fog_col, vmul(view.sun_col, sunward * 0.25f));
+      col = vadd(vmul(col, f), vmul(fc, 1 - f));
+    }
+    o->r = col.x; o->g = col.y; o->b = col.z; o->op = s->op;
+  }
+}
+/* e^x for x in [-5.6, 0]: 2^(x log2 e), its whole part into the exponent's bits, its fraction a cubic (within 1e-4,
+   which a 1/255 step does not see -- and the same on every machine, as expf need not be) */
+static inline float fast_exp(float x) {
+  float y = x * 1.44269504f; int i = (int)y; i -= (float)i > y; float f = y - (float)i;   /* (floor, without a call) */
+  float p = 1.0f + f * (0.69583356f + f * (0.22606716f + f * 0.07809640f));
+  int32_t e = (i + 127) << 23; float sc; memcpy(&sc, &e, 4);
+  return p * sc;
+}
+/* four lanes at once (SSE here, SIMD128 in a page): GCC's and clang's vector types, selects by masks */
+typedef float f4 __attribute__((vector_size(16)));
+typedef int32_t i4 __attribute__((vector_size(16)));
+static inline f4 f4sel(i4 m, f4 a, f4 b) { return (f4)((m & (i4)a) | (~m & (i4)b)); }
+static inline f4 f4exp(f4 x) {                                     /* fast_exp, a lane each */
+  f4 y = x * 1.44269504f; i4 i = __builtin_convertvector(y, i4);
+  i += (i4)(__builtin_convertvector(i, f4) > y);                    /* (a true lane is -1: floor) */
+  f4 f = y - __builtin_convertvector(i, f4);
+  f4 p = 1.0f + f * (0.69583356f + f * (0.22606716f + f * 0.07809640f));
+  return p * (f4)((i + 127) << 23);
+}
+static void splat_tile(void *ctx, int t) {
+  (void)ctx;
+  int s0 = tile_start[t], s1 = tile_start[t + 1];
+  int x0 = (t % stw) * STILE, y0 = (t / stw) * STILE;
+  int x1 = x0 + STILE < cam.w ? x0 + STILE : cam.w, y1 = y0 + STILE < cam.h ? y0 + STILE : cam.h;
+  if (s0 == s1) {                                                   /* (no splat here: all of the surface shows) */
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) { float *q = sp_tc + ((size_t)y * cam.w + x) * 4; q[0] = 1; q[1] = q[2] = q[3] = 0; }
+    return;
+  }
+  /* the tile's pixels, splat by splat (nearest first): each splat over the rows it reaches, four pixels at a time --
+     a pixel outside its box, all but covered, or nearer than it takes nothing from it -- and the tile done when every
+     pixel is (looked at every 16 splats) */
+  enum { NV = STILE / 4 };
+  f4 T[STILE * NV], Z[STILE * NV], CR[STILE * NV], CG[STILE * NV], CB[STILE * NV];
+  for (int k = 0; k < STILE * NV; k++) { T[k] = (f4){ 0, 0, 0, 0 }; Z[k] = T[k]; CR[k] = T[k]; CG[k] = T[k]; CB[k] = T[k]; }
+  for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+    int k = (y - y0) * STILE + (x - x0);
+    const GPix *g = &gbuf[(size_t)y * cam.w + x];
+    ((float *)Z)[k] = g->mat >= 0 ? g->z : 1e30f; ((float *)T)[k] = 1;
+  }
+  const i4 lane = { 0, 1, 2, 3 };
+  const f4 lanef = { 0.5f, 1.5f, 2.5f, 3.5f };
+  int live = 1;
+  for (int e = s0; e < s1 && live; e++) {
+    const PSplat *o = &psp[(uint32_t)tile_list[e]];
+    int ya = o->y0 > y0 ? o->y0 : y0, yb = o->y1 < y1 - 1 ? o->y1 : y1 - 1;
+    int xa = o->x0 > x0 ? o->x0 : x0, xb = o->x1 < x1 - 1 ? o->x1 : x1 - 1;
+    int va = (xa - x0) / 4, vb = (xb - x0) / 4;
+    float ca = -0.5f * o->ca, cb = -o->cb, cc = -0.5f * o->cc;
+    f4 oz = (f4){ 0, 0, 0, 0 } + o->z;
+    for (int y = ya; y <= yb; y++) {
+      float dy = (float)y + 0.5f - o->y;
+      float qy = cc * dy * dy, by = cb * dy;
+      int row = (y - y0) * NV;
+      for (int v = va; v <= vb; v++) {
+        i4 open = (T[row + v] > 0.0f) & (oz < Z[row + v]);     /* (four pixels all covered, or all nearer: nothing to do) */
+        if (!(open[0] | open[1] | open[2] | open[3])) continue;
+        int xs = x0 + v * 4;
+        i4 xi = lane + xs;
+        f4 dx = lanef + ((float)xs - o->x);
+        f4 pw = qy + dx * (ca * dx + by);
+        i4 ok = (xi >= xa) & (xi <= xb) & (pw >= -5.6f) & open;
+        pw = f4sel((i4)(pw > 0.0f), (f4){ 0, 0, 0, 0 }, pw);
+        f4 al = o->op * f4exp(f4sel(ok, pw, (f4){ 0, 0, 0, 0 }));
+        al = f4sel((i4)(al > 0.99f), (f4){ 0, 0, 0, 0 } + 0.99f, al);
+        al = f4sel(ok & (al >= 1.0f / 255.0f), al, (f4){ 0, 0, 0, 0 });
+        f4 tt = T[row + v], w = al * tt, nt = tt - w;
+        CR[row + v] += o->r * w; CG[row + v] += o->g * w; CB[row + v] += o->b * w;
+        T[row + v] = f4sel((i4)(nt < 1.0f / 255.0f), (f4){ 0, 0, 0, 0 }, nt);
+      }
+    }
+    if ((e & 15) == 15) { i4 any = { 0, 0, 0, 0 }; for (int k = 0; k < STILE * NV; k++) any |= (i4)(T[k] > 0.0f); live = any[0] | any[1] | any[2] | any[3]; }
+  }
+  const float *Tf = (const float *)T, *Rf = (const float *)CR, *Gf = (const float *)CG, *Bf = (const float *)CB;
+  for (int y = y0; y < y1; y++) {
+    float *q = sp_tc + ((size_t)y * cam.w + x0) * 4;
+    for (int x = x0; x < x1; x++, q += 4) {
+      int k = (y - y0) * STILE + (x - x0);
+      q[0] = Tf[k]; q[1] = Rf[k]; q[2] = Gf[k]; q[3] = Bf[k];
+    }
+  }
+}
+/* the splats of job j, counted into their tiles, then written into the lists (a tile's place taken atomically) */
+static uint64_t *sk_a, *sk_b; static size_t csk; static int nsk;    /* (the splats seen: depth and number, sorted) */
+static void splat_count(void *ctx, int j) {
+  (void)ctx;
+  int e0 = j * SCHUNK, e1 = e0 + SCHUNK < nsk ? e0 + SCHUNK : nsk;
+  int *cnt = job_cnt + (size_t)j * (size_t)stw * (size_t)sth;
+  memset(cnt, 0, sizeof *cnt * (size_t)stw * (size_t)sth);
+  for (int e = e0; e < e1; e++) {
+    const PSplat *o = &psp[(uint32_t)sk_a[e]];
+    for (int ty = o->y0 / STILE; ty <= o->y1 / STILE; ty++) for (int tx = o->x0 / STILE; tx <= o->x1 / STILE; tx++) cnt[ty * stw + tx]++;
+  }
+}
+static void splat_fill(void *ctx, int j) {
+  (void)ctx;
+  int e0 = j * SCHUNK, e1 = e0 + SCHUNK < nsk ? e0 + SCHUNK : nsk;
+  int *at = job_cnt + (size_t)j * (size_t)stw * (size_t)sth;
+  for (int e = e0; e < e1; e++) {
+    const PSplat *o = &psp[(uint32_t)sk_a[e]];
+    for (int ty = o->y0 / STILE; ty <= o->y1 / STILE; ty++) for (int tx = o->x0 / STILE; tx <= o->x1 / STILE; tx++)
+      tile_list[at[ty * stw + tx]++] = sk_a[e];
+  }
+}
+/* a radix pass of 8 bits over 64-bit keys: stable */
+static void radix8(const uint64_t *a, uint64_t *b, int n, int shift) {
+  int cnt[257] = { 0 };
+  for (int i = 0; i < n; i++) cnt[(a[i] >> shift & 255) + 1]++;
+  for (int i = 0; i < 256; i++) cnt[i + 1] += cnt[i];
+  for (int i = 0; i < n; i++) b[cnt[a[i] >> shift & 255]++] = a[i];
+}
+static void splats_render(void) {
+  nsplat_vis = 0; nsplat_culled = 0; nsplat_ent = 0; sp_on = 0;
+  if (!nsdraws) return;
+  size_t np = (size_t)cam.w * cam.h;
+  if (np > sp_cap) { float *q = realloc(sp_tc, sizeof *q * 4 * np); if (!q) return; sp_tc = q; sp_cap = np; }
+  stw = (cam.w + STILE - 1) / STILE; sth = (cam.h + STILE - 1) / STILE;
+  /* the jobs: each cloud drawn, in chunks; the light field's part of each cloud's light, when it is stale */
+  size_t total = 0; nspj = 0;
+  for (int d = 0; d < nsdraws; d++) {
+    int id = sdraws[d];
+    if (id < 0 || id >= nclouds || !clouds[id].s || !clouds[id].n) continue;
+    Cloud *c = &clouds[id];
+    if (lf.on && !c->baked && c->lit != lf_gen) { par_for((c->n + SCHUNK - 1) / SCHUNK, splat_light, c); c->lit = lf_gen; }
+    int nj = (c->n + SCHUNK - 1) / SCHUNK;
+    if (!grow((void **)&spj, &cspj, nspj + nj, sizeof *spj)) return;
+    /* a job whose bounds are wholly behind the camera, or past a side of the view, is not made */
+    float tx_ = cam.cx / cam.focal, ty_ = cam.cy / cam.focal, kx = sqrtf(1 + tx_ * tx_), ky = sqrtf(1 + ty_ * ty_);
+    for (int k = 0; k < nj; k++) {
+      if (c->jb) {
+        const float *b = c->jb + k * 4; V3 q = vsub(v3(b[0], b[1], b[2]), cam.c); float r = b[3];
+        float tz = vdot(q, cam.f), tx = vdot(q, cam.r), ty = vdot(q, cam.u);
+        if (tz < 0.2f - r || fabsf(tx) - tz * tx_ > r * kx || fabsf(ty) - tz * ty_ > r * ky) { nsplat_culled++; continue; }
+      }
+      spj[nspj].cloud = id; spj[nspj].k0 = k * SCHUNK; nspj++;
+    }
+    total = (size_t)nspj * SCHUNK;
+  }
+  if (!nspj) return;
+  if (total > cpsp) { PSplat *q = realloc(psp, sizeof *q * total); if (!q) return; psp = q; cpsp = total; }
+  par_for(nspj, splat_project, NULL);
+  /* THE SPLATS SEEN, BY DEPTH: a key each, its depth's bits over its number (so ties go by number, and the order is
+     the same whatever the threads), sorted by a radix sort of the depth's 32 bits.  Then THE TILES' LISTS, in
+     parallel: each job counts its share of the sorted splats into the tiles they reach (its own counts), the counts
+     are summed into where each tile's list starts and where in it each job's splats go -- job by job, so each list
+     is in depth order -- and each job writes its splats there. */
+  if (total > csk) {
+    uint64_t *a = realloc(sk_a, sizeof *a * total), *b = realloc(sk_b, sizeof *b * total);
+    if (a) sk_a = a;
+    if (b) sk_b = b;
+    if (!a || !b) return;
+    csk = total;
+  }
+  int n = 0;
+  for (int j = 0; j < nspj; j++) {
+    const Cloud *c = &clouds[spj[j].cloud];
+    int k0 = spj[j].k0, k1 = k0 + SCHUNK < c->n ? k0 + SCHUNK : c->n;
+    size_t off = (size_t)j * SCHUNK - (size_t)k0;
+    for (int k = k0; k < k1; k++) {
+      const PSplat *o = &psp[off + (size_t)k];
+      if (o->op <= 0) continue;
+      uint32_t zb; memcpy(&zb, &o->z, 4);                           /* (a positive float's bits sort as it does) */
+      sk_a[n++] = (uint64_t)zb << 32 | (uint32_t)(off + (size_t)k);
+    }
+  }
+  for (int sh_ = 32; sh_ < 64; sh_ += 16) { radix8(sk_a, sk_b, n, sh_); radix8(sk_b, sk_a, n, sh_ + 8); }
+  nsk = n; nsplat_vis = n;
+  int nj = (n + SCHUNK - 1) / SCHUNK;
+  size_t nt = (size_t)stw * sth;
+  if (nt + 1 > ctile) { int *q = realloc(tile_start, sizeof *q * (nt + 1)); if (!q) return; tile_start = q; ctile = nt + 1; }
+  if ((size_t)nj * nt > cjob_cnt) { int *q = realloc(job_cnt, sizeof *q * (size_t)nj * nt); if (!q) return; job_cnt = q; cjob_cnt = (size_t)nj * nt; }
+  par_for(nj, splat_count, NULL);
+  size_t ent = 0;
+  for (size_t t = 0; t < nt; t++) {
+    tile_start[t] = (int)ent;
+    for (int j = 0; j < nj; j++) { int *q = &job_cnt[(size_t)j * nt + t]; int c = *q; *q = (int)ent; ent += (size_t)c; }
+  }
+  tile_start[nt] = (int)ent;
+  if (ent > (size_t)0x7fffffff) return;
+  if (ent > ctlist) { uint64_t *q = realloc(tile_list, sizeof *q * (ent ? ent : 1)); if (!q) return; tile_list = q; ctlist = ent; }
+  par_for(nj, splat_fill, NULL);
+  nsplat_ent = ent;
+  par_for((int)nt, splat_tile, NULL);
+  sp_on = 1;
+}
+
 static void render(uint32_t *fb, int W, int H, int x, int y, int w, int h) {
   if (w <= 0 || h <= 0) { x = 0; y = 0; w = W; h = H; }
   if (x < 0) { w += x; x = 0; }
@@ -899,6 +1259,8 @@ static void render(uint32_t *fb, int W, int H, int x, int y, int w, int h) {
   par_for(h, clear_row, NULL);
   par_for((h + BAND - 1) / BAND, raster_band, NULL);
   double t3 = now_ms();
+  splats_render();                                  /* (first: a pixel they cover is not shaded) */
+  double t3s = now_ms();
   par_for(h, shade_row, NULL);
   double t4 = now_ms();
   BW = (w + 3) / 4; BH = (h + 3) / 4;
@@ -916,20 +1278,20 @@ static void render(uint32_t *fb, int W, int H, int x, int y, int w, int h) {
   out_fb = fb; out_W = W; out_X = x; out_Y = y;
   par_for(h, tone_row, NULL);
   double t5 = now_ms();
-  t_stage[0] = t1 - t0; t_stage[1] = t2 - t1; t_stage[2] = t3 - t2; t_stage[3] = t4 - t3; t_stage[4] = t5 - t4;
+  t_stage[0] = t1 - t0; t_stage[1] = t2 - t1; t_stage[2] = t3 - t2; t_stage[3] = t4 - t3s; t_stage[7] = t3s - t3; t_stage[4] = t5 - t4;
   t_stage[5] = (double)nstris; t_stage[6] = (double)(nhtris + nctris);
 }
 
 void r3d_stats(char *buf, int n) {
-  snprintf(buf, (size_t)n, "setup %.1f  shadow %.1f  raster %.1f  shade %.1f  post %.1f ms  (%d tris, %d in the sun's map)",
-           t_stage[0], t_stage[1], t_stage[2], t_stage[3], t_stage[4], (int)t_stage[5], (int)t_stage[6]);
+  snprintf(buf, (size_t)n, "setup %.1f  shadow %.1f  raster %.1f  shade %.1f  splats %.1f  post %.1f ms  (%d tris, %d in the sun's map, %d splats seen, %d jobs culled, %zu tile entries)",
+           t_stage[0], t_stage[1], t_stage[2], t_stage[3], t_stage[7], t_stage[4], (int)t_stage[5], (int)t_stage[6], nsplat_vis, nsplat_culled, nsplat_ent);
 }
 
 void r3d_cmd(int64_t op, const int64_t *p, uint32_t *fb, int W, int H) {
   view_init();
   float m[12];
   switch (op) {
-  case 16: render(fb, W, H, (int)p[0], (int)p[1], (int)p[2], (int)p[3]); ndraws = 0; nlights = 0; break;
+  case 16: render(fb, W, H, (int)p[0], (int)p[1], (int)p[2], (int)p[3]); ndraws = 0; nlights = 0; nsdraws = 0; break;
   case 17: view.cam = v3(fbits(p[0]), fbits(p[1]), fbits(p[2])); view.yaw = fbits(p[3]); view.pitch = fbits(p[4]); view.fov = fbits(p[5]);
            if (!(view.fov > 1 && view.fov < 179)) view.fov = 60;
            break;
@@ -939,6 +1301,7 @@ void r3d_cmd(int64_t op, const int64_t *p, uint32_t *fb, int W, int H) {
   case 21: if (grow((void **)&lights, &clights, nlights + 1, sizeof *lights)) { PLight *L = &lights[nlights++]; L->p = v3(fbits(p[0]), fbits(p[1]), fbits(p[2])); L->c = v3(fbits(p[3]), fbits(p[4]), fbits(p[5])); L->r = fbits(p[6]); if (!(L->r > 0)) nlights--; } break;
   case 22: rot_ypr(fbits(p[5]), fbits(p[6]), fbits(p[7]), fbits(p[8]), m, v3(fbits(p[2]), fbits(p[3]), fbits(p[4]))); add_draw((int)p[0], (int)p[1], m); break;
   case 23: view.exposure = fbits(p[0]); view.bloom = fbits(p[1]); break;
+  case 25: if (grow((void **)&sdraws, &csdraws, nsdraws + 1, sizeof *sdraws)) sdraws[nsdraws++] = (int)p[0]; break;
   case 24: for (int i = 0; i < 12; i++) m[i] = fbits(p[2 + i]);
            add_draw((int)p[0], (int)p[1], m); break;
   }

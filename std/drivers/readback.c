@@ -122,6 +122,22 @@ static Val decode(Net *n, Port p, int domain) {
   return v;
 }
 
+/* THE VALUE AT `p` AS THE PRINTER REACHES IT.  The readers below force what they read, and forcing an application
+   consumes it: `p` would name a discarded node for every reader after the first.  And a value can arrive as a fan's
+   PRINCIPAL -- a superposition nobody chose a copy of -- which the cell readers' plain walk does not cross, so they
+   decline; print_port_at, with no copy of that label on its stack, prints copy 1 of it, and so the printer and the
+   readers disagreed about the same net.  Measured: io_print's message, a string computed through a recursion that
+   calls a foreign function each step, came out written as a net (`"12\n"`, quoted, or a cell whose tail was
+   such a fan: `(\a (\b ((a 49) ...)))`) where the compiled run printed 12.  So the value is reached as the
+   printer reaches it: forced, and through an unchosen fan by copy 1. */
+static Port value_at(Net *n, Port p) {
+  for (int i = 0; i < n->nn; i++) {
+    p = net_force_val(n, p);
+    if (p.node <= 0 || p.node >= n->nn || n->dead[p.node] || n->tag[p.node] != DUP || p.port != 0) break;
+    p = n->wire[p.node * 3 + 1];
+  }
+  return p;
+}
 /* Is `p` a STRING the structure determines on its own?  A cell chain whose payloads are numbers
    with at least one layer each: a payload that is the bare terminal (`\b0.\b1.b0`) is the same net
    as TRUE and as nil, so reading it as a character would be a guess -- and `net_read_string` has
@@ -131,13 +147,14 @@ static const char *str_determined(Net *n, Port p) {
   Port cur = p;
   for (size_t step = 0; step < (size_t)n->nn; step++) {                   /* as in the core: a chain longer than the net has nodes has repeated itself */
     Port head, tail;
+    cur = value_at(n, cur);
     if (!net_read_cell(n, cur, &head, &tail)) {
       int64_t k = net_read_int(n, cur, LIN_ENC_STR);      /* the nil terminal ends the chain */
       if (k != 0) break;
       if (!len) { free(buf); return NULL; }
       const char *r = lin_intern(buf, len); free(buf); return r;
     }
-    int64_t ch = net_read_int(n, head, LIN_ENC_NUM);
+    int64_t ch = net_read_int(n, value_at(n, head), LIN_ENC_NUM);
     if (ch <= 0 || ch > 255) break;                    /* a bare terminal payload: ambiguous */
     if (len == cap) buf = realloc(buf, cap = cap ? cap * 2 : 64);
     buf[len++] = (char)ch;
@@ -154,6 +171,7 @@ static int fix_head(Port p, Port *app);
 static Val value_any(Net *n, Port p) {
   Val v = {0};
   int64_t b;
+  p = value_at(n, p);                                 /* (see value_at) */
   /* A numeral is \c.\n.((c h) t) or \c.\n.sign: one whose body under its two binders is an operator's or a
      fixpoint's application is a function, and reading it as a number forced that body -- which is what made
      `band` print for ever (see WHAT FORCING WOULD UNFOLD FOR EVER).  It is not read. */

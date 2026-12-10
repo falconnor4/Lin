@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# ================================================================================
+# Splat packs and the collision world (std/linden/splatpack.c, splatpack_load.h, collide.c).
+# --------------------------------------------------------------------------------
+# A small scene of Gaussians is written as a 3DGS .ply -- a 10 m floor and a wall -- and converted twice:
+#   - with no collision mesh: the pack's collision is worked out from the splats (the fallback), so a body
+#     dropped over the floor lands on it, one walked at the wall stops at it, and a ray down meets the floor;
+#   - with a collision mesh (an .obj: a quad half a metre up): the mesh is the collision, the cells step aside,
+#     so the body lands on the quad and the wall, which the mesh does not have, is not there.
+# The answers must be the same with the function compiler on and off (LIN_FN_OFF=1): the questions are
+# foreign calls inside the program's functions, and a loop that asks them is compiled (the plugin declares them
+# QUERIES, src/lin.h) and must make them as the net does -- not read them as data, which spelled 0.
+# usage: test/linden_splat.sh [LIN_BIN] [LIN_STD_DIR]
+# ================================================================================
+. "$(dirname "$0")/common.sh"
+lin_test_env "${1:-}" "${2:-}" || exit 1
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+if [ ! -f std/linden/linden.so ] || [ ! -x std/linden/splatpack ]; then
+  make -s std/linden/linden.so std/linden/splatpack >/dev/null 2>&1 || { echo "linden_splat: SKIP (Linden cannot be built)"; exit 0; }
+fi
+fail=0
+python3 - "$TMP/scene.ply" <<'EOF'
+import struct, sys, math
+props = ["x","y","z","f_dc_0","f_dc_1","f_dc_2","opacity","scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3"]
+sp = []
+op = math.log(0.95 / 0.05)
+for i in range(100):                      # the floor: y = 0, x and z from -5 to 5, flat discs 0.06 across
+  for k in range(100):
+    sp.append((-5 + 0.1 * i, 0.0, -5 + 0.1 * k, 0.3, 0.2, 0.1, op, math.log(0.06), math.log(0.01), math.log(0.06), 1, 0, 0, 0))
+for i in range(10):                       # the wall: x from 2 to 3, y from 0 to 2, z from -2 to 2
+  for j in range(20):
+    for k in range(40):
+      sp.append((2.05 + 0.1 * i, 0.05 + 0.1 * j, -1.95 + 0.1 * k, 0.5, 0.5, 0.5, op, math.log(0.06), math.log(0.06), math.log(0.06), 1, 0, 0, 0))
+with open(sys.argv[1], "wb") as f:
+  f.write(("ply\nformat binary_little_endian 1.0\nelement vertex %d\n" % len(sp)).encode())
+  for p in props: f.write(("property float %s\n" % p).encode())
+  f.write(b"end_header\n")
+  for s in sp: f.write(struct.pack("<14f", *s))
+EOF
+printf 'v -5 0.5 -5\nv 5 0.5 -5\nv 5 0.5 5\nv -5 0.5 5\nf 1 2 3\nf 1 3 4\n' > "$TMP/floor.obj"
+opts="--up 0,1,0 --origin 0,0,0 --region -6,-1,-6,6,4,6"
+std/linden/splatpack "$TMP/scene.ply" "$TMP/cells.lsp" $opts >"$TMP/c.log" 2>&1 || { echo "FAIL: splatpack (cells)"; cat "$TMP/c.log"; fail=1; }
+std/linden/splatpack "$TMP/scene.ply" "$TMP/mesh.lsp" $opts --collision "$TMP/floor.obj" >"$TMP/m.log" 2>&1 || { echo "FAIL: splatpack (mesh)"; cat "$TMP/m.log"; fail=1; }
+query() {   # pack -> the program printing: the landing height (cm), the stop at the wall (cm), inside the wall?, the ray down (cm)
+  cat > "$TMP/q.lin" <<EOF
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(load "std/linden/linden3d.lin")
+(define cm (\v (str_of_num (f2i (fmul v 100.0)))))
+(define land (\y (fadd (fadd y -0.5) (l3.clip 0.0 y 0.0 0.3 0.5 0.3 1 -5.0))))
+(define walk (\x (fadd (fadd x 0.3) (l3.clip x 1.5 0.0 0.3 0.5 0.3 0 5.0))))
+(define fall (\y (\n (if (eq n 0) (fadd y -0.5) (fall (fadd y (l3.clip 0.0 y 0.0 0.3 0.5 0.3 1 -0.1)) (sub n 1))))))
+(io_wait (load_lib linden.plugin) (\_
+ (l3.splatpack 0 "$1" 7 (\_
+ (io_print (cm (land 3.0)) (\_ (io_print " " (\_ (io_print (cm (walk 0.0)) (\_ (io_print " " (\_
+ (io_print (if (l3.overlap 2.5 1.0 0.0 0.1 0.1 0.1) "in" "out") (\_ (io_print " " (\_
+ (io_print (cm (l3.ray 0.0 3.0 0.0 0.0 -1.0 0.0 100.0)) (\_ (io_print " " (\_
+ (io_print (cm (fall 3.0 60)) (\_ (io_print "\n" (\_ io_done))))))))))))))))))))))))
+EOF
+  env "${@:2}" LIN_FN_DEBUG=1 timeout 300 "$LIN_BIN" "$TMP/q.lin" 2>"$TMP/q.err"
+}
+in_range() { [ "$1" -ge "$2" ] 2>/dev/null && [ "$1" -le "$3" ]; }
+if [ $fail = 0 ]; then
+  read -r ly wx inw ry fy <<<"$(query "$TMP/cells.lsp")"
+  # a loop that asks: compiled (the plugin declares the questions queries), and landing where one long move lands
+  grep -q "folded a call" "$TMP/q.err" && [ "$fy" = "$ly" ] || { echo "FAIL: the falling loop: compiled? $(grep -c 'folded a call' "$TMP/q.err") folds; landed at $fy cm, one move at $ly"; fail=1; }
+  # the floor's cells are its discs' 1 cm and the cell they reach (0.125 m): the feet land at most a cell or two up
+  in_range "$ly" 0 30 && in_range "$wx" 170 205 && [ "$inw" = in ] && in_range "$ry" 270 300 \
+    || { echo "FAIL: the cells: landed at $ly cm, stopped at the wall at $wx cm, $inw the wall, the ray down $ry cm"; fail=1; }
+  off=$(query "$TMP/cells.lsp" LIN_FN_OFF=1)
+  [ "$off" = "$ly $wx $inw $ry $fy" ] || { echo "FAIL: compiled '$ly $wx $inw $ry $fy', the net's '$off'"; fail=1; }
+  read -r my mx minw mry _ <<<"$(query "$TMP/mesh.lsp")"
+  in_range "$my" 49 51 && [ "$mx" = 530 ] && [ "$minw" = out ] && in_range "$mry" 249 251 \
+    || { echo "FAIL: the mesh: landed at $my cm (want 50), walked to $mx cm (want 530: no wall), $minw the wall, the ray down $mry cm (want 250)"; fail=1; }
+fi
+if [ $fail = 0 ]; then echo "linden_splat: OK (a pack's fallback collision from its splats; a collision mesh in its place; compiled and net answers equal)"; fi
+exit $fail

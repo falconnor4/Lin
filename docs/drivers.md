@@ -343,6 +343,11 @@ count word itself, which makes a two-word cell three.
 - **A loop's step** (`io_loop s step`, `std/io.lin`). Each turn runs `step s`
   compiled. A turn that waits on a foreign call (`io_wait`) is compiled as its
   parts: the code before the call, the call's arguments, and what follows it.
+  A turn that waits again (a game's frame, then its mouse) is compiled a level
+  at a time, up to four waits in a row. Each level's parts take the state and
+  the answers so far, and a level where the turn may stop (`io_done`) also
+  gets a part that builds that effect. `LIN_STEP_DEEP_OFF=1` compiles only
+  single waits.
 - **A loop's state stays in compiled memory.** When a turn ends in
   `(io_next s2)` and the state's type is known (any datatype, with its
   parameters, such as `History w` or a record holding lists), the next state is
