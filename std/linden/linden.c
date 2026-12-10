@@ -80,6 +80,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 #include <time.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -105,8 +106,8 @@ static int mouse_x, mouse_y, mouse_b;
    others -- npeer records of `stride` words, each the player's number and then its words (0 past what it sent) */
 static int64_t *net_out; static int net_nout, net_cout, net_seq;
 static int64_t *net_in; static int net_npeer, net_stride, net_cin;
-static int64_t *net_room(int npeer, int stride) {
-  if (npeer < 0 || stride < 1 || stride > 4096 || npeer > 4096) return NULL;
+static int64_t *net_room(int npeer, int stride) {   /* (a size the host asks for: only what an int index reaches) */
+  if (npeer < 0 || stride < 1 || npeer > INT_MAX / stride || (size_t)npeer * (size_t)stride > SIZE_MAX / sizeof *net_in) return NULL;
   if (npeer * stride > net_cin) { int64_t *t = realloc(net_in, sizeof *t * (size_t)(npeer * stride)); if (!t) return NULL; net_in = t; net_cin = npeer * stride; }
   return net_in;
 }
@@ -595,7 +596,7 @@ LD_EXPORT int64_t *linden_net_out(void) { return net_out; }
 LD_EXPORT int linden_net_out_len(void) { return net_nout; }
 LD_EXPORT int linden_net_seq(void) { return net_seq; }
 LD_EXPORT int64_t *linden_net_in(int npeer, int stride) {
-  int64_t *b = net_room(npeer, stride + 1);
+  int64_t *b = stride >= 0 && stride < INT_MAX ? net_room(npeer, stride + 1) : NULL;
   if (!b) { net_npeer = 0; return NULL; }
   memset(b, 0, sizeof *b * (size_t)(npeer * (stride + 1)));
   net_npeer = npeer; net_stride = stride + 1;
