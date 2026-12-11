@@ -16,6 +16,8 @@
        --min-opacity a   splats less opaque are dropped (default 0.01)
        --sh n            0: one colour a splat; 1: and how it changes with the view (default 1)
        --region x0,y0,z0,x1,y1,z1   the box (game frame) the light and the collision cover (default: the scene's core)
+       --crop x0,y0,z0,x1,y1,z1     only the splats whose centres are in this box (game frame) are kept: an object cut
+                         out of a capture of its surroundings (default: all of them)
        --cell m          the collision cell (default 0.125)
        --probe m         the probes' spacing (default 1)
        --collision f.obj a collision mesh (made by an artist; game frame)
@@ -399,10 +401,10 @@ static void w32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
 static void wf(FILE *f, float v) { fwrite(&v, 4, 1, f); }
 
 int main(int argc, char **argv) {
-  if (argc < 3) { fprintf(stderr, "usage: splatpack in.ply out.lsp [--up x,y,z] [--scale s] [--yaw deg] [--origin x,y,z] [--min-opacity a] [--sh 0|1] [--region x0,y0,z0,x1,y1,z1] [--cell m] [--probe m] [--collision f.obj]\n"); return 2; }
+  if (argc < 3) { fprintf(stderr, "usage: splatpack in.ply out.lsp [--up x,y,z] [--scale s] [--yaw deg] [--origin x,y,z] [--min-opacity a] [--sh 0|1] [--region x0,y0,z0,x1,y1,z1] [--crop x0,y0,z0,x1,y1,z1] [--cell m] [--probe m] [--collision f.obj]\n"); return 2; }
   const char *in = argv[1], *outp = argv[2], *obj = NULL;
-  float scale = 1, yaw = 0, minop = 0.01f, cell = 0.125f, psp = 1; int shd = 1, have_up = 0, have_origin = 0, have_region = 0;
-  V3 up = v3(0, 1, 0), origin = v3(0, 0, 0); float region[6];
+  float scale = 1, yaw = 0, minop = 0.01f, cell = 0.125f, psp = 1; int shd = 1, have_up = 0, have_origin = 0, have_region = 0, have_crop = 0;
+  V3 up = v3(0, 1, 0), origin = v3(0, 0, 0); float region[6], crop[6];
   for (int i = 3; i < argc; i++) {
     const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
     if (!v) die("an option without its value");
@@ -413,6 +415,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--min-opacity")) minop = strtof(v, NULL);
     else if (!strcmp(a, "--sh")) shd = atoi(v) ? 1 : 0;
     else if (!strcmp(a, "--region")) { if (sscanf(v, "%f,%f,%f,%f,%f,%f", &region[0], &region[1], &region[2], &region[3], &region[4], &region[5]) != 6) die("--region x0,y0,z0,x1,y1,z1"); have_region = 1; }
+    else if (!strcmp(a, "--crop")) { if (sscanf(v, "%f,%f,%f,%f,%f,%f", &crop[0], &crop[1], &crop[2], &crop[3], &crop[4], &crop[5]) != 6) die("--crop x0,y0,z0,x1,y1,z1"); have_crop = 1; }
     else if (!strcmp(a, "--cell")) cell = strtof(v, NULL);
     else if (!strcmp(a, "--probe")) psp = strtof(v, NULL);
     else if (!strcmp(a, "--collision")) obj = v;
@@ -485,10 +488,11 @@ int main(int argc, char **argv) {
        and the view term's vectors */
     s->p.z = -s->p.z; s->q[1] = -s->q[1]; s->q[2] = -s->q[2];
     for (int c = 0; c < 3; c++) s->w[c * 3 + 2] = -s->w[c * 3 + 2];
+    if (have_crop && (s->p.x < crop[0] || s->p.y < crop[1] || s->p.z < crop[2] || s->p.x > crop[3] || s->p.y > crop[4] || s->p.z > crop[5])) continue;
     nsp++;
   }
   free(a);
-  fprintf(stderr, "splatpack: %zu of %zu splats kept (opacity at least %.3f)\n", nsp, n, minop);
+  fprintf(stderr, "splatpack: %zu of %zu splats kept (opacity at least %.3f%s)\n", nsp, n, minop, have_crop ? ", in the crop's box" : "");
   if (!nsp) die("no splats left");
 
   /* the region: given, or the box of the middle 96% of the opaque splats, a metre more each side */
