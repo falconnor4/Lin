@@ -83,6 +83,18 @@ MTOBJS=(); for o in ${UOBJS[@]+"${UOBJS[@]}"}; do MTOBJS+=("${o%.o}.mt.o"); done
 # stack guard reads where the stack really ends, so a task too deep for it gives up to the net, never overflows)
 link lin-mt -pthread -sENVIRONMENT=web,worker,node -sPTHREAD_POOL_SIZE=navigator.hardwareConcurrency \
   -sDEFAULT_PTHREAD_STACK_SIZE=8MB ${MTOBJS[@]+"${MTOBJS[@]}"}
+# THE THREADS' SCRIPT, VERSIONED.  A page loads lin-mt.js?v=<version> (below), but Emscripten starts each thread
+# with new Worker(new URL("lin-mt.js", import.meta.url)), and that URL drops the query: a thread would ask for plain
+# lin-mt.js, which a cache may hold from the last build -- its imports not the new lin-mt.wasm's ("LinkError: import
+# object field 'invoke_...' is not a Function").  So the thread asks with the page's query (its import.meta.url has
+# it).  If Emscripten writes the URL some other way, the build stops.
+python3 - "$OUT/lin-mt.js" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = 'new URL("lin-mt.js",import.meta.url)'
+if s.count(old) != 1: sys.exit('web/build.sh: lin-mt.js does not start its threads as expected (new URL("lin-mt.js",import.meta.url))')
+open(p, 'w').write(s.replace(old, 'new URL("lin-mt.js"+new URL(import.meta.url).search,import.meta.url)'))
+PY
 # The programs themselves, for a page to run (web/linden.html lists games.txt)
 mkdir -p "$OUT/games"; : > "$OUT/games.txt"
 for p in ${PROGS[@]+"${PROGS[@]}"}; do cp "$p" "$OUT/games/$(basename "$p")"; basename "$p" >> "$OUT/games.txt"; done
