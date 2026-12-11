@@ -185,6 +185,7 @@ static inline void sh_basis(V3 n, float b[9]) {                  /* the polynomi
 }
 
 static unsigned mesh_gen;
+static unsigned tex_gen, cloud_gen;                                 /* (for the GPU: what it holds of them is stale) */
 static int call_mesh(int argc, const int64_t *a) {
   if (argc < 4) return 0;
   int id = (int)a[0], nv = (int)a[1], ni = (int)a[2];
@@ -242,6 +243,7 @@ static int call_texture(int argc, const int64_t *a) {
     }
     t->lev[t->nlev++] = d; lw = nw; lh = nh;
   }
+  tex_gen++;
   return 1;
 }
 /* (a light field's number: its float's bits, or a fixed-point integer, the value times the scale) */
@@ -336,7 +338,7 @@ static int call_splats(int argc, const int64_t *a) {
     t->irr = v3(0, 0, 0);
   }
   free(c->s); free(c->w); c->s = s; c->w = NULL; c->n = n; c->lit = 0; c->baked = 0;
-  cloud_bounds(c);
+  cloud_bounds(c); cloud_gen++;
   return 1;
 }
 #include "splatpack_load.h"
@@ -1282,7 +1284,14 @@ static void render(uint32_t *fb, int W, int H, int x, int y, int w, int h) {
   t_stage[5] = (double)nstris; t_stage[6] = (double)(nhtris + nctris);
 }
 
+#include "linden3d_gl.c"
+
 void r3d_stats(char *buf, int n) {
+  if (gpu_drew) {
+    snprintf(buf, (size_t)n, "gpu: upload %.1f  draw %.1f  read back %.1f ms  (%d tris, %d splats seen, %d jobs culled)",
+             g_stage[0], g_stage[1], g_stage[2], (int)t_stage[5], nsplat_vis, nsplat_culled);
+    return;
+  }
   snprintf(buf, (size_t)n, "setup %.1f  shadow %.1f  raster %.1f  shade %.1f  splats %.1f  post %.1f ms  (%d tris, %d in the sun's map, %d splats seen, %d jobs culled, %zu tile entries)",
            t_stage[0], t_stage[1], t_stage[2], t_stage[3], t_stage[7], t_stage[4], (int)t_stage[5], (int)t_stage[6], nsplat_vis, nsplat_culled, nsplat_ent);
 }
@@ -1291,7 +1300,8 @@ void r3d_cmd(int64_t op, const int64_t *p, uint32_t *fb, int W, int H) {
   view_init();
   float m[12];
   switch (op) {
-  case 16: render(fb, W, H, (int)p[0], (int)p[1], (int)p[2], (int)p[3]); ndraws = 0; nlights = 0; nsdraws = 0; break;
+  case 16: if (!gpu_render(fb, W, H, (int)p[0], (int)p[1], (int)p[2], (int)p[3])) render(fb, W, H, (int)p[0], (int)p[1], (int)p[2], (int)p[3]);
+           ndraws = 0; nlights = 0; nsdraws = 0; break;
   case 17: view.cam = v3(fbits(p[0]), fbits(p[1]), fbits(p[2])); view.yaw = fbits(p[3]); view.pitch = fbits(p[4]); view.fov = fbits(p[5]);
            if (!(view.fov > 1 && view.fov < 179)) view.fov = 60;
            break;

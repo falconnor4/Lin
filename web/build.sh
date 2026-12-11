@@ -75,7 +75,7 @@ link() {   # link <name> [flags...]: the engine as <out>/<name>.js
     -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV,HEAPU8,wasmMemory \
     --preload-file std@/std \
     --preload-file examples/linden/assets@/examples/linden/assets \
-    --exclude-file '*.so' --exclude-file '*.c' -lm
+    --exclude-file '*.so' --exclude-file '*.c' -lm -lGL -sMAX_WEBGL_VERSION=2
 }
 link lin -sENVIRONMENT=web,node ${UOBJS[@]+"${UOBJS[@]}"}
 MTOBJS=(); for o in ${UOBJS[@]+"${UOBJS[@]}"}; do MTOBJS+=("${o%.o}.mt.o"); done

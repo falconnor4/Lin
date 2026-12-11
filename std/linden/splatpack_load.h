@@ -83,7 +83,7 @@ static int call_splatpack(int argc, const int64_t *a) {
     }
     Cloud *cl = &clouds[id];
     free(cl->s); free(cl->w);
-    cl->s = s; cl->w = w; cl->n = (int)n; cl->lit = 0; cl->baked = 1;
+    cl->s = s; cl->w = w; cl->n = (int)n; cl->lit = 0; cl->baked = 1; cloud_gen++;
     cloud_bounds(cl);
   }
   /* the probes */

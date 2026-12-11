@@ -29,6 +29,13 @@ jobs:
       - uses: mymindstorm/setup-emsdk@v14
         with:
           version: 4.0.10
+      - name: The Lego model, downloaded once and kept between runs (examples/linden/assets/lego.sh)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/lin-assets
+          key: lin-assets-${{ hashFiles('examples/linden/assets/lego.sh') }}
+      - name: The Lego's pack
+        run: examples/linden/assets/lego.sh
       - name: WebAssembly build, the games' units compiled ahead
         run: |
           LINDEN_FRAMES=300 bash web/build.sh -o web/dist $(cat web/games.txt)

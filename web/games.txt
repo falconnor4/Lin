@@ -7,3 +7,4 @@ examples/linden/splatyard.lin
 examples/linden/nebula.lin
 examples/linden/mandel.lin
 examples/linden/marcher.lin
+examples/linden/lego.lin

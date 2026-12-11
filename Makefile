@@ -39,11 +39,11 @@ all: lin plugins linden
 # window; without them it builds headless (PPM frames, scripted keys).  The games are in examples/linden.
 linden: lin std/linden/linden.so std/linden/splatpack
 LINDEN_SRC = std/linden/linden.c std/linden/linden3d.c std/linden/collide.c
-std/linden/linden.so: $(LINDEN_SRC) std/linden/linden3d.h std/linden/collide.h std/linden/splatpack_load.h src/lin.h
+std/linden/linden.so: $(LINDEN_SRC) std/linden/linden3d_gl.c std/linden/linden3d.h std/linden/collide.h std/linden/splatpack_load.h src/lin.h
 	@if printf '#include <X11/Xlib.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lX11 2>/dev/null; then \
-	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -o $@ $(LINDEN_SRC) -lm -lpthread -lX11; \
+	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -o $@ $(LINDEN_SRC) -lm -lpthread -ldl -lX11; \
 	else echo "linden: no X11 headers, building headless"; \
-	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -DLINDEN_NO_X11 -o $@ $(LINDEN_SRC) -lm -lpthread; fi
+	  $(CC) -O3 -Wall -Wextra -std=gnu99 -Werror=implicit-function-declaration -fPIC -shared -I src -DLINDEN_NO_X11 -o $@ $(LINDEN_SRC) -lm -lpthread -ldl; fi
 
 # The splat pack converter (a tool, run ahead of the game: a captured or rendered scene into what the engine loads).
 std/linden/splatpack: std/linden/splatpack.c
