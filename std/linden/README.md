@@ -196,6 +196,17 @@ LIN_WEB_MT=1 LINDEN_FRAMES=6 LINDEN_PPM=frame.ppm node web/run.mjs web/dist exam
 ```
 
 `LIN_WEB_MT=1` picks the threaded engine, and `LINDEN_PPM` gets the last frame.
+A game that stops before the frames asked fails, with exit status 3 (set
+`LINDEN_MAY_END=1` for a game meant to end).
+
+`test/linden_web.sh web/dist $(cat web/games.txt)` checks the games in
+`web/games.txt` against the native engine. CI runs it on every pull request.
+It checks that each game:
+
+- runs every frame, with one thread and with threads;
+- finds every unit it compiles among those the build compiled ahead;
+- draws the native engine's pixels. A channel may be 1 off where the two C
+  libraries' maths round differently, in at most 1 in 1000 channels.
 
 ## A frame
 

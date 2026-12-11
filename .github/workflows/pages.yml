@@ -31,13 +31,15 @@ jobs:
           version: 4.0.10
       - name: WebAssembly build, the games' units compiled ahead
         run: |
-          LINDEN_FRAMES=300 bash web/build.sh -o web/dist examples/linden/wisps.lin examples/linden/leaves.lin examples/linden/garden.lin examples/linden/three.lin examples/linden/courtyard.lin examples/linden/nebula.lin examples/linden/mandel.lin examples/linden/marcher.lin
+          LINDEN_FRAMES=300 bash web/build.sh -o web/dist $(cat web/games.txt)
           mkdir -p _site && cp web/index.html web/linden.html web/coi.js _site/ && cp -r web/dist _site/dist
       - name: The build runs (node)
         run: |
           printf '(add 1 2)\n' > /tmp/smoke.lin
           node web/run.mjs web/dist /tmp/smoke.lin | grep -q '=> 3'
           LIN_WEB_MT=1 node web/run.mjs web/dist /tmp/smoke.lin | grep -q '=> 3'
+      - name: The games in the browser's engine, against the native engine (test/linden_web.sh)
+        run: test/linden_web.sh web/dist $(cat web/games.txt)
       - name: The threaded engine draws what the one-thread engine draws (node)
         run: |
           for mt in 0 1; do LIN_WEB_MT=$mt LINDEN_FRAMES=6 LINDEN_PPM=/tmp/three-$mt.ppm node web/run.mjs web/dist examples/linden/three.lin; done

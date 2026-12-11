@@ -25,14 +25,17 @@ try { code = lin.callMain([...rest, rel]); } catch (e) { if (e && e.name === 'Ex
 // animation frame (web/linden.html).  So here, as there: LINDEN_FRAMES=n resumes it n - 1 more times, timing each,
 // and LINDEN_PPM gets the last frame read from the framebuffer -- the pixels the page would draw.
 const frames = +(process.env.LINDEN_FRAMES || 0), ppm = process.env.LINDEN_PPM;
+// A game that stops before the frames asked is a failure (exit status 3), unless LINDEN_MAY_END=1: what a page shows
+// as "the game ended" -- natively the same game would have run on (LINDEN_FRAMES ends it there, not the game).
 if (frames > 0 && lin._linden_w && lin._linden_w()) {
-  let ms = 0, n = 0;
+  let ms = 0, n = 0, ended = false;
   for (let f = 1; f < frames; f++) {
     lin._linden_input(0, 0, 0, 0);
     const t0 = performance.now(), alive = lin._lin_resume(); ms += performance.now() - t0; n++;
-    if (!alive) break;
+    if (!alive) { ended = f < frames - 1; break; }   // (the engine, told LINDEN_FRAMES too, may end it on the last)
   }
   if (n) process.stderr.write(`run.mjs: ${(ms / n).toFixed(1)} ms of Lin per frame over ${n} frames (${engine})\n`);
+  if (ended && process.env.LINDEN_MAY_END !== '1') { process.stderr.write(`run.mjs: the game ended at frame ${n + 1} of ${frames}\n`); code = code || 3; }
   if (ppm) {
     const w = lin._linden_w(), h = lin._linden_h(), px = new Uint32Array(lin.wasmMemory.buffer, lin._linden_fb() >>> 0, w * h);   // (a pointer past 2 GB comes back signed)
     const out = Buffer.alloc(w * h * 3);

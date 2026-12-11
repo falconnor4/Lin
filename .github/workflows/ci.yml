@@ -37,6 +37,33 @@ jobs:
       - name: Suite
         run: LIN_BIN=./lin test/run_tests.sh
 
+  web:
+    # The browser's engine (web/build.sh, as the Pages site builds it) against the native one, on every pull request
+    # -- not only once it is merged: test/linden_web.sh runs each Linden game in it (node) and checks it runs every
+    # frame, finds every unit it compiles among those built ahead, and draws what the native engine draws.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev
+      - name: Native engine
+        run: |
+          make lin
+          for d in arith readback text simd fn copy; do
+            cc -O2 -std=c99 -fPIC -shared -o std/drivers/$d.so std/drivers/$d.c -ldl -lm -lpthread -lffi
+          done
+          make std/linden/linden.so
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.10
+      - name: WebAssembly build, the games' units compiled ahead
+        run: LINDEN_FRAMES=300 bash web/build.sh -o web/dist $(cat web/games.txt)
+      - name: The games in the browser's engine, against the native engine
+        run: test/linden_web.sh web/dist $(cat web/games.txt)
+
   bench:
     runs-on: ubuntu-latest
     timeout-minutes: 60
