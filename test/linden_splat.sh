@@ -6,7 +6,9 @@
 #   - with no collision mesh: the pack's collision is worked out from the splats (the fallback), so a body
 #     dropped over the floor lands on it, one walked at the wall stops at it, and a ray down meets the floor;
 #   - with a collision mesh (an .obj: a quad half a metre up): the mesh is the collision, the cells step aside,
-#     so the body lands on the quad and the wall, which the mesh does not have, is not there.
+#     so the body lands on the quad and the wall, which the mesh does not have, is not there;
+#   - cropped to the floor (--crop: an object cut out of what was captured around it): the wall's splats are not
+#     kept, so its cells are not solid either -- the body lands on the floor and walks on past where the wall was.
 # The answers must be the same with the function compiler on and off (LIN_FN_OFF=1): the questions are
 # foreign calls inside the program's functions, and a loop that asks them is compiled (the plugin declares them
 # QUERIES, src/lin.h) and must make them as the net does -- not read them as data, which spelled 0.
@@ -40,6 +42,8 @@ EOF
 printf 'v -5 0.5 -5\nv 5 0.5 -5\nv 5 0.5 5\nv -5 0.5 5\nf 1 2 3\nf 1 3 4\n' > "$TMP/floor.obj"
 opts="--up 0,1,0 --origin 0,0,0 --region -6,-1,-6,6,4,6"
 std/linden/splatpack "$TMP/scene.ply" "$TMP/cells.lsp" $opts >"$TMP/c.log" 2>&1 || { echo "FAIL: splatpack (cells)"; cat "$TMP/c.log"; fail=1; }
+std/linden/splatpack "$TMP/scene.ply" "$TMP/crop.lsp" $opts --crop -6,-1,-6,6,0.03,6 >"$TMP/k.log" 2>&1 || { echo "FAIL: splatpack (crop)"; cat "$TMP/k.log"; fail=1; }
+grep -q "^splatpack: 10000 of 18000 splats kept" "$TMP/k.log" || { echo "FAIL: the crop kept $(grep -o '[0-9]* of [0-9]* splats kept' "$TMP/k.log"), want the floor's 10000 of 18000"; fail=1; }
 std/linden/splatpack "$TMP/scene.ply" "$TMP/mesh.lsp" $opts --collision "$TMP/floor.obj" >"$TMP/m.log" 2>&1 || { echo "FAIL: splatpack (mesh)"; cat "$TMP/m.log"; fail=1; }
 query() {   # pack -> the program printing: the landing height (cm), the stop at the wall (cm), inside the wall?, the ray down (cm)
   cat > "$TMP/q.lin" <<EOF
@@ -72,6 +76,9 @@ if [ $fail = 0 ]; then
   read -r my mx minw mry _ <<<"$(query "$TMP/mesh.lsp")"
   in_range "$my" 49 51 && [ "$mx" = 530 ] && [ "$minw" = out ] && in_range "$mry" 249 251 \
     || { echo "FAIL: the mesh: landed at $my cm (want 50), walked to $mx cm (want 530: no wall), $minw the wall, the ray down $mry cm (want 250)"; fail=1; }
+  read -r ky kx kinw _ _ <<<"$(query "$TMP/crop.lsp")"
+  in_range "$ky" 0 30 && [ "$kx" = 530 ] && [ "$kinw" = out ] \
+    || { echo "FAIL: the crop: landed at $ky cm (want the floor), walked to $kx cm (want 530: the wall cropped away), $kinw the wall"; fail=1; }
 fi
-if [ $fail = 0 ]; then echo "linden_splat: OK (a pack's fallback collision from its splats; a collision mesh in its place; compiled and net answers equal)"; fi
+if [ $fail = 0 ]; then echo "linden_splat: OK (a pack's fallback collision from its splats; a collision mesh in its place; a crop; compiled and net answers equal)"; fi
 exit $fail

@@ -458,6 +458,23 @@ The pack holds everything that can be worked out ahead:
 (l3.splatpack 0 "scene.lsp" 7 k)   ; what: 1 the splats as cloud 0, 2 the probes, 4 the collision
 ```
 
+**An object out of a capture.** A capture is of a thing and everything around it.
+`--crop x0,y0,z0,x1,y1,z1` keeps only the splats whose centres are in that box,
+in the game's frame, which is after `--up`, `--origin` and `--scale`. The haze
+around an object is mostly faint splats, so a higher `--min-opacity` clears it.
+The backhoe of the "dozer" capture shows the effect: [rishitdagli/nerf-gs-datasets](https://huggingface.co/datasets/rishitdagli/nerf-gs-datasets),
+`dozer/dozer.ply`, cut out as 30k splats and 0.9 MB from 486k splats and 115 MB.
+
+```sh
+std/linden/splatpack dozer.ply dozer.lsp --up 0.0367,-0.9933,-0.1093 --origin -0.476,1.016,0.359 \
+  --scale 1.9 --crop -4.2,-0.6,-4.2,4.2,4.0,4.2 --min-opacity 0.3
+```
+
+Where the object is and which way is up came from the capture's cameras:
+- **up:** the mean of their up directions;
+- **the object:** the point nearest all their lines of sight;
+- **the ground:** the most common height of the splats in a ring around that point.
+
 ### The collision world
 
 What a body cannot pass through is kept apart from what is drawn: boxes the game
