@@ -267,6 +267,17 @@ else
 fi
 rm -f "$LL_LOG"
 
+# Tier 2.7965: the GPU renderer (LINDEN_GPU=1: OpenGL ES 3 through EGL) draws what the CPU's draws -- meshes, light
+# field, lights, shadows, bloom, lit and baked splats, at 640x360 and 1920x1080 (test/linden_gpu.sh; skips with no
+# GPU, unless LINDEN_GPU_REQUIRED=1, as in CI, where Mesa's llvmpipe is the GPU).
+LG_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/linden_gpu.sh >"$LG_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 1)); echo "PASS test/linden_gpu.sh ($(tail -1 "$LG_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_gpu.sh"; cat "$LG_LOG"
+fi
+rm -f "$LG_LOG"
+
 # Tier 2.797: a game's frame compiled whole -- a turn that waits, its parts compiled once and run around the
 # frame's call -- draws what the net draws (test/linden_turn.sh).
 LT_LOG=$(mktemp)

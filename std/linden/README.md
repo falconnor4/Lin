@@ -37,6 +37,7 @@ the games are in [`examples/linden/`](../../examples/linden).
 | `shader.lin` | A per-pixel shader in a window at the window's size: `shader.run`, `run_with`, `layer` (the shader itself, and its helpers, are `std/shader.lin`) |
 | `linden3d.lin` | The 3D engine, Lin side (`l3.`): scene commands, mesh builders, the light-field bake |
 | `linden3d.c` | The 3D renderer: a threaded rasteriser, shadows, the light field, fog, bloom, tone mapping |
+| `linden3d_gl.c` | The same renderer on the GPU (`LINDEN_GPU=1`): OpenGL ES 3 through EGL natively, WebGL 2 in a page |
 | `splatpack.c` | A tool, run ahead of the game: a scene of Gaussians (a 3DGS `.ply`) into a splat pack (`.lsp`), with its light probes and fallback collision baked |
 | `splatpack_load.h` | The loader of splat packs (`l3.splatpack`) |
 | `collide.c` | The collision world, apart from what is drawn: boxes, collision meshes, a pack's cells; the questions `l3.overlap`, `l3.clip`, `l3.ray` |
@@ -483,6 +484,29 @@ scene with and without a collision mesh and checks both worlds.
 Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
 a compiled kernel), the splats in a WebGPU driver, and the engine moving into
 Lin's standard library.
+
+### On the GPU
+
+`LINDEN_GPU=1` draws the 3D view on the GPU (`linden3d_gl.c`). It is the same
+renderer: the sun's map, the sky, the meshes shaded as the CPU shades them (the
+light field, the sun through its map, every point light, highlights, fog), the
+splats blended over them, bloom, and the tone curve from the CPU's own table.
+The picture is read back into the frame, so the 2D drawing over it, the PPM
+frames and the tests see what they would from the CPU.
+
+Natively it opens `libEGL` when a game asks and loads OpenGL ES 3 by name, with
+no window: the plugin builds and runs where there is no GL. In a page,
+`linden.html?gpu=1` asks for it, and it draws with WebGL 2 on a hidden canvas of
+its own. Where there is no GPU to be had, it says why once on stderr, and the CPU
+draws every frame.
+
+The CPU renderer is the reference. `test/linden_gpu.sh` draws courtyard,
+splatyard and the Lego at 640x360 and 1920x1080 on both, and fails if the
+pictures differ by a mean of 1 level in 255, or 0.5% of the pixels by more than
+32. They differ only where the GPU picks a texture's mipmap level as GPUs do,
+by a few levels at the edges of a texture's detail. CI runs it on Mesa's
+llvmpipe, which draws on the CPU as a GPU would. With `LINDEN_STATS=1`, a frame
+the GPU drew reports `gpu: upload … draw … read back …`.
 
 ## Shaders at the window's size
 

@@ -24,7 +24,7 @@ jobs:
         # run it headless either way).
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev libvulkan-dev mesa-vulkan-drivers glslang-tools libx11-dev
+          sudo apt-get install -y libffi-dev libvulkan-dev mesa-vulkan-drivers glslang-tools libx11-dev libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri
       - name: Build
         run: make all linden
       - name: Native unit cache
@@ -42,7 +42,8 @@ jobs:
       - name: The Lego's pack
         run: examples/linden/assets/lego.sh
       - name: Suite
-        run: LIN_BIN=./lin test/run_tests.sh
+        # (Mesa is the GPU: llvmpipe, so the GPU renderer is tested against the CPU's here, not skipped)
+        run: LINDEN_GPU_REQUIRED=1 LIN_BIN=./lin test/run_tests.sh
 
   web:
     # The browser's engine (web/build.sh, as the Pages site builds it) against the native one, on every pull request

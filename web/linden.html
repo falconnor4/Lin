@@ -223,6 +223,8 @@ function adapt(ms) {   // (auto: aim for a frame of Lin in 20-45 ms)
 const games = (await (await fetch(at('games.txt'))).text()).split('\n').filter(Boolean);
 for (const g of games) $('game').add(new Option(g.replace(/\.lin$/, ''), g));
 const want = new URLSearchParams(location.search).get('game');
+// ?gpu=1: the 3D drawn by WebGL 2 (std/linden/linden3d_gl.c) rather than the CPU; where there is none, the CPU draws
+const GPU = new URLSearchParams(location.search).get('gpu') === '1';
 if (want && games.includes(want + '.lin')) $('game').value = want + '.lin';
 if (!games.length) $('status').textContent = 'no game built: run web/build.sh examples/linden/leaves.lin';
 else { $('start').disabled = false; $('status').textContent = 'ready'; }
@@ -233,7 +235,9 @@ async function start() {
   $('start').disabled = true; $('status').textContent = 'starting…';
   try {
     const src = await (await fetch(at('games/' + $('game').value))).text();
-    lin = await createLin({ locateFile: at, mainScriptUrlOrBlob: at(MT ? 'lin-mt.js' : 'lin.js'), print: () => {}, printErr: (s) => { $('err').textContent += s + '\n'; } });
+    lin = await createLin({ locateFile: at, mainScriptUrlOrBlob: at(MT ? 'lin-mt.js' : 'lin.js'), print: () => {},
+      printErr: (s) => { if (s.startsWith('linden: LINDEN_GPU: ') && !s.includes('the CPU draws')) console.log(s); else $('err').textContent += s + '\n'; },
+      preRun: [(m) => { if (GPU) m.ENV.LINDEN_GPU = '1'; }] });
     resize();                                                 // (before the first frame: the game's first size is the page's)
     try { lin.FS.mkdir('/examples'); } catch {} try { lin.FS.mkdir('/examples/linden'); } catch {}
     lin.FS.writeFile('/examples/linden/game.lin', src); lin.FS.chdir('/');
