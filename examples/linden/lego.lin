@@ -1,0 +1,48 @@
+; ==============================================================================
+; lego.lin -- a model as Gaussian splats: the Lego bulldozer, turning on a stand
+; ------------------------------------------------------------------------------
+; The bulldozer is a splat pack (std/linden/splatpack.c), made by assets/lego.sh from
+; 3D Gaussian Splatting trained on renders of a Blender model: a standalone object of
+; 172k splats.  Its colours are the light the renders saw, so it is drawn as it was
+; seen, the view-dependent part turning as the camera goes round.  The camera circles
+; it on its own; the arrows take over: left and right turn, up and down come nearer
+; and go back.
+;
+; The model: "lego" of the NeRF synthetic scenes, by Heinzelnisse
+; (blendswap.com/blend/11490, CC-BY-NC: credit the author; not for commercial use).
+;
+;   First (from the repository root):  make linden && examples/linden/assets/lego.sh
+;   Run:                               ./lin examples/linden/lego.lin
+;   Headless, for a check:             LINDEN_HEADLESS=1 LINDEN_FRAMES=4 LINDEN_PPM=l.ppm LINDEN_STATS=1 ./lin ...
+; ==============================================================================
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+(load "std/linden/linden3d.lin")
+
+(define PACK "examples/linden/assets/lego.lsp")
+(define MID_Y 0.55)                     ; the height the camera looks at: the model's middle
+(define NEAR 2.2) (define FAR 7.0)
+
+; the view: an angle round the model and a distance from it
+(datatype View (view a d))
+(define clamp (\x (\lo (\hi (fmax lo (fmin hi x))))))
+(define turn (\keys
+  (if (linden.down keys linden.key_left) -0.03
+  (if (linden.down keys linden.key_right) 0.03
+  (if (linden.down keys (bor linden.key_up linden.key_down)) 0.0 0.006)))))
+(define step (\v (\keys (match v ((view a d)
+  (view (fadd a (turn keys))
+        (clamp (fadd d (if (linden.down keys linden.key_up) -0.04 (if (linden.down keys linden.key_down) 0.04 0.0))) NEAR FAR)))))))
+
+(define draw (\v (match v ((view a d)
+  (linden.frame 0 0
+    (l3.sky 0.35 0.55 0.9 0.75 0.82 0.92 0.45 0.4 0.33
+    (l3.sun 0.5 0.7 -0.4 2.6 2.4 2.1
+    (l3.post 1.0 0.1
+    (l3.camera (fsub 0.0 (fmul d (fsin a))) (fadd MID_Y (fmul 0.35 d)) (fsub 0.0 (fmul d (fcos a))) a -0.33 55.0
+    (l3.splats_at 0
+    (l3.render 0 0 0 0 nil)))))))))))
+
+(io_wait (load_lib linden.plugin) (\_ ((l3.splatpack 0 PACK 1) (\_
+  (io_loop (view 0.6 2.8) (\v (linden.play (draw v) (\keys
+    (if (linden.down keys linden.key_quit) io_done (io_next (step v keys)))))))))))

@@ -256,6 +256,16 @@ else
   fail=$((fail+1)); echo "FAIL test/linden_splats.sh"; cat "$LS_LOG"
 fi
 rm -f "$LS_LOG"
+# A real splat scene: the Lego bulldozer (examples/linden/lego.lin, 172k trained splats) drawn whole, the same on
+# any number of threads, the right way up, its camera moved by the keys (test/linden_lego.sh; skips without the
+# pack, which examples/linden/assets/lego.sh makes).
+LL_LOG=$(mktemp)
+if LIN_BIN="$LIN_BIN" bash test/linden_lego.sh >"$LL_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/linden_lego.sh ($(tail -1 "$LL_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_lego.sh"; cat "$LL_LOG"
+fi
+rm -f "$LL_LOG"
 
 # Tier 2.797: a game's frame compiled whole -- a turn that waits, its parts compiled once and run around the
 # frame's call -- draws what the net draws (test/linden_turn.sh).

@@ -18,3 +18,4 @@ web/dist/
 .boot-src
 _site/
 std/linden/splatpack
+examples/linden/assets/lego.lsp
