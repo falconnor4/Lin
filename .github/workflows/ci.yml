@@ -62,7 +62,14 @@ jobs:
       - name: WebAssembly build, the games' units compiled ahead
         run: LINDEN_FRAMES=300 bash web/build.sh -o web/dist $(cat web/games.txt)
       - name: The games in the browser's engine, against the native engine
-        run: test/linden_web.sh web/dist $(cat web/games.txt)
+        run: SAVE_DIR=web-frames test/linden_web.sh web/dist $(cat web/games.txt)
+      - name: The frames that differed from native (if any)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-frames
+          path: web-frames
+          if-no-files-found: ignore
 
   bench:
     runs-on: ubuntu-latest

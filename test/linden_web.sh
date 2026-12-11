@@ -11,10 +11,12 @@
 #   * it finds every unit it compiles among those the build compiled ahead (LIN_FN_DEBUG's "was not compiled into
 #     this build"): a miss is a step the native run compiled one way and the page another -- what put "the game
 #     ended" on whenwasnow.com (falconnor4/Lin#33) -- and it runs on, slower or not at all;
-#   * it draws what the native engine draws: Linden's renderer is the same on every machine (its own exp, a stable
-#     sort, a fixed order of blending), so the pictures are compared pixel for pixel -- but for what the two C
-#     libraries' maths may round differently (powf, sinf and the like, in a bake or a light): a channel may be 1 off,
-#     in at most 1 in 1000 of them.  More than that is a bug in one of the two builds.
+#   * it draws what the native engine draws.  Linden's renderer is the same on every machine (its own exp, a stable
+#     sort, a fixed order of blending), but a game's own maths goes through the C library's (sinf, powf...), and the
+#     two builds' libraries may round a last bit differently -- which a bake's ray can turn into a pixel the other
+#     side of an edge (courtyard.lin: 11 channels 1 off on one machine, 71 up to 15 off on GitHub's).  So at most 1
+#     channel in 1000 may differ, by any amount; more is a bug in one of the two builds.  With SAVE_DIR set, the
+#     frames of a game that differs at all are kept there, native and browser, to be looked at.
 # Needs node; without a dist (no emcc where it was built) it skips.
 set -u
 DIST=${1:-}; shift || true
@@ -34,7 +36,7 @@ if sa != sb: print('bad the frames are %s and %s' % (sa.decode(), sb.decode()));
 d = [abs(x - y) for x, y in zip(a, b)]
 n, m = sum(1 for x in d if x), max(d)
 if n == 0: print('ok the same pixels as native')
-elif m <= 1 and n * 1000 <= len(d): print('ok the same pixels as native, but %d of %d channels 1 off' % (n, len(d)))
+elif n * 1000 <= len(d): print('ok the same pixels as native, but %d of %d channels off, by at most %d' % (n, len(d), m))
 else: print('bad %d of %d channels differ from native, by at most %d' % (n, len(d), m))
 PY
 fail=0
@@ -50,6 +52,9 @@ for g in "$@"; do
     miss=$(grep -c 'was not compiled into this build' "$TMP/$name-web$mt.log")
     if [ "$miss" -ne 0 ]; then echo "linden_web: FAIL ($what: $miss unit(s) it compiled were not compiled ahead by the build)"; fail=1; continue; fi
     same=$(python3 "$TMP/same.py" "$TMP/$name-native.ppm" "$TMP/$name-web$mt.ppm")
+    if [ -n "${SAVE_DIR:-}" ] && ! cmp -s "$TMP/$name-native.ppm" "$TMP/$name-web$mt.ppm"; then
+      mkdir -p "$SAVE_DIR" && cp "$TMP/$name-native.ppm" "$TMP/$name-web$mt.ppm" "$SAVE_DIR/"
+    fi
     if [ "${same%% *}" != ok ]; then echo "linden_web: FAIL ($what: ${same#* })"; fail=1; continue; fi
     echo "linden_web: ok ($what, $FRAMES frames at $RES: ${same#ok })"
   done

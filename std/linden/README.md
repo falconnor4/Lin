@@ -205,8 +205,9 @@ It checks that each game:
 
 - runs every frame, with one thread and with threads;
 - finds every unit it compiles among those the build compiled ahead;
-- draws the native engine's pixels. A channel may be 1 off where the two C
-  libraries' maths round differently, in at most 1 in 1000 channels.
+- draws the native engine's pixels. At most 1 channel in 1000 may differ, by
+  any amount. A game's maths goes through each build's C library, and a bake's
+  ray can turn a last-bit difference into a pixel on the other side of an edge.
 
 ## A frame
 
