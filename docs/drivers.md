@@ -325,6 +325,42 @@ reaches it with a shape the compiler knows only as "data", so it is owned, and
 every step takes and releases a count of a piece. `words` and `bst` pay for the
 count word itself, which makes a two-word cell three.
 
+### Lists as vectors
+
+A list a unit only walks front to back, and only builds at the back, is
+compiled as an [owned vector](#owned-vectors) instead of cells:
+
+- **A cursor:** a parameter the unit matches on and hands its rest to becomes
+  two, the vector and an index. The match becomes a test of the index against
+  the length, the head a read at the index, and the rest the same vector at the
+  next index. A rest handed on, `(skip l)`, is a vector and an index like any other.
+- **A builder:** a function whose result is a list it makes with `cons h (self …)`
+  becomes a loop that pushes `h` onto an accumulator it is handed, so
+  `(map f l)`, a filter or `(upto i n)` fill one block from the front.
+- **At the edges:** the cells the unit is handed become a vector when it starts
+  (one walk), and a vector it hands back becomes cells again.
+
+A list that is used any other way stays cells: held by a constructor or a
+closure, compared whole, handed to a function that keeps it, or one of two list
+datatypes in the same unit. The decision is per parameter and per result, made
+until nothing changes (`LIN_FN_DEBUG=3` prints each list that stayed cells and
+why), and the pass does nothing when no list qualifies.
+
+`bench/spectralnorm.lin` is the case it was written for. Its vectors are rows of
+1000 floats, each read by 1000 row sums:
+
+| `bench/spectralnorm.lin` | Lin | Lin `-t 1` |
+|-----------|-----|------------|
+| cells (`LIN_FN_NOFLAT=1`) | 42 ms | 75 ms |
+| vectors | 40 ms | 57 ms |
+
+Two parallel changes came with it. A row's sum is a loop of independent steps
+like the map over rows it sits inside, and spreading both put threads inside
+threads. Elements of a loop that already has a step for every thread now run
+their own loops plainly. And a call in tail position of the parallel entry, the
+next turn of a power method, no longer counts as a level of forking, so all ten
+turns spread their maps instead of only the first few.
+
 ### Loops
 
 - **Tail calls** are loops.
@@ -499,6 +535,7 @@ whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
 | `LIN_FN_REPORT=1` | At exit, summarise declined calls (place, count, reason) and C compile time; the same as `lin --explain` |
 | `LIN_FN_NO_KT=1` | Always write a call's constants as literals, building a unit per value (for comparison) |
 | `LIN_FN_NOFUSE=1` | Do not fuse loops (for comparison) |
+| `LIN_FN_NOFLAT=1` | Keep every list as cells instead of making lists a unit only walks [vectors](#lists-as-vectors) (for comparison) |
 | `LIN_FN_MEM_MB` | The memory one compile attempt may use before it declines, in MB (default 256) |
 | `LIN_PL_ROWS=1` | Store every input of a parallel loop's elements per element (for comparison) |
 | `LIN_PL_FOLD=1` | Fold a parallel loop's elements one push at a time instead of writing them into the vector (for comparison) |

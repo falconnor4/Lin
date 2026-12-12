@@ -1843,6 +1843,25 @@ static void rc_share_params(Buf *b, int f, const Expr *x, const char *arr, const
     if (arr) put(b, "lin_%s%d(%s[%s%d]); ", rc_mark, sf, arr, idx, k); else put(b, "lin_%s%d(p%d); ", rc_mark, sf, k);
   }
 }
+/* A LOOP IS NOT A FORK.  The depth fp carries counts the threads started above it, and a call of f0 adds one --
+   but a call in TAIL position starts nothing beside itself: it is the next turn of a loop (a power method's ten
+   steps, each with its own parallel maps), and counting it as a level put every turn past the first few at dmax,
+   where nothing is spread (measured on bench/spectralnorm.lin once its rows were vectors: six of its ten steps on
+   one thread).  Such a call keeps the depth it was made at. */
+static unsigned char *fp_tail; static int fp_tail_n;
+static void fp_tails(const Expr *e) {
+  if (!e) return;
+  switch (e->op) {
+  case E_IF: fp_tails(e->b); fp_tails(e->c); break;
+  case E_LET: case E_DROP: fp_tails(e->b); break;
+  case E_MATCH: for (int i = 0; i < e->nargs; i++) fp_tails(e->args[i]); break;
+  case E_CALL: if (e->k == 0 && e->id < fp_tail_n) fp_tail[e->id] = 1; break;
+  default: break;
+  }
+}
+static void fp_tails_of(const Expr *body) {
+  free(fp_tail); fp_tail_n = eid + 1; fp_tail = calloc((size_t)fp_tail_n, 1); fp_tails(body);
+}
 /* A TASK: x on a new thread (while `d < dmax`), as a function of the parameters and the locals it reads.
    Writes the start to b; `call` gets the same computation made here, for when no thread was started.
    Returns the site's number: the join is `sp<k>_ ? (LIN_JOIN(t<k>_), s<k>_.r) : <call>` (THE FORK POOL). */
@@ -2566,7 +2585,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   put(&g, "static void *plrun%d(void *v) { PL%d *s = v; LIN_TASK_START((size_t)256 << 20);\n", f, f);
   put(&g, "  for (int64_t b; (b = __sync_fetch_and_add(&s->next, s->grain)) < s->n; ) for (int64_t i = b, e = b + s->grain < s->n ? b + s->grain : s->n; i < e; i++) s->g[i] = f%d_g(", f);
   PL_MODES(); for (int k = 0; k < na; k++) { pl_arg(&g, k, "s->st", "s->hd", "i"); put(&g, ", "); }
-  put(&g, "s->d + 1);\n  return 0; }\n");
+  put(&g, "s->d);\n  return 0; }\n");
   put(pre, "%s", g.s); free(g.s);
   /* (the rows: NS words an element; the header: NH, the same for all) */
   put(&w, "static int lin_threads_; static int lin_live;\n");
@@ -2650,7 +2669,13 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
     } else put(&w, "  {\n");
     free(vecs); }
   put(&w, "  int T = lin_threads_ > 0 ? lin_threads_ : 1; int64_t gr = n / ((int64_t)T * 16); gr = gr < 1 ? 1 : gr > 4096 ? 4096 : gr;\n");
-  put(&w, "  PL%d s = { st, hd, g, n, 0, d, gr }; pthread_t t[T]; int nt = 0;\n", f);
+  /* (THE ELEMENTS' DEPTH.  When there are at least as many elements as threads, the threads are all busy with this
+     loop, and a loop inside an element -- a row's sum inside a map over rows -- that started threads of its own would
+     only take them from its neighbours, and pay for collecting its states and sharing its blocks: the elements then
+     run at dmax, where their own loops are plain.  Measured on bench/spectralnorm.lin once its rows were vectors:
+     every row's sum spread over the threads took 238 ms, against 48 for the plain loops) */
+  put(&w, "  int ed = n >= T ? dmax : d + 1;\n");
+  put(&w, "  PL%d s = { st, hd, g, n, 0, ed, gr }; pthread_t t[T]; int nt = 0;\n", f);
   {                                     /* (counted: what the threads are given, frozen -- they may share blocks, and no count of them is taken again) */
     Buf sh = nbuf(64);
     for (int i = 0; i < na; i++) { const Expr *ga = GA[i]; while (ga->op == E_DUP || ga->op == E_AFTER) ga = ga->a; int sf = rc_share_fn(shape_of(ga)); if (sf >= 0 && md[i] == PL_ROW) { put(&sh, "lin_%s%d(st[i * %d + %d]); ", rc_mark, sf, NS, col[i]); } }
@@ -2661,7 +2686,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   put(&w, "    if (pthread_create(&t[nt], &attr, plrun%d, &s)) { __sync_sub_and_fetch(&lin_live, 1); break; } nt++; }\n", f);
   put(&w, "  for (int64_t b; (b = __sync_fetch_and_add(&s.next, gr)) < n; ) for (int64_t i = b, e = b + gr < n ? b + gr : n; i < e; i++) g[i] = f%d_g(", f);
   PL_MODES(); for (int k = 0; k < na; k++) { pl_arg(&w, k, "st", "hd", "i"); put(&w, ", "); }
-  put(&w, "d + 1);\n  for (int k = 0; k < nt; k++) { pthread_join(t[k], 0); __sync_sub_and_fetch(&lin_live, 1); }\n  (void)LIN_JOINED;\n  }\n");
+  put(&w, "ed);\n  for (int k = 0; k < nt; k++) { pthread_join(t[k], 0); __sync_sub_and_fetch(&lin_live, 1); }\n  (void)LIN_JOINED;\n  }\n");
   if (inplace) {                                         /* (the elements' own references, let go) */
     Buf dr = nbuf(64);
     for (int i = 0; i < na; i++) { int dd = data_drop(shape_of(GA[i])); if (dd >= 0 && md[i] == PL_ROW) put(&dr, "lin_drop%d(st[i * %d + %d]); ", dd, NS, col[i]); }
@@ -3101,7 +3126,8 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
       if (par) put(b, "fp("); else put(b, "f%" PRId64 "(", e->k);
       for (int i = 0; i < e->nargs; i++) { if (i) put(b, ", "); if (!emit_arg(b, pre, e, i, par, budget - 1)) return 0; }
       if (!par && !call_fv(b, e->k)) return 0;
-      put(b, par ? "%sd + 1)" : ")", e->nargs ? ", " : "");
+      if (par) put(b, "%sd%s)", e->nargs ? ", " : "", fp_tail && e->id < fp_tail_n && fp_tail[e->id] ? "" : " + 1");
+      else put(b, ")");
     }
     return 1;
   }
@@ -5341,6 +5367,278 @@ static void fuse_lists(Expr **entry) {
     if (dbg) DBG("fused f%d's list into f%d: f%d\n", u.p, u.c, F);
   }
 }
+/* LISTS AS VECTORS.  A list the unit builds one cell per step and only ever walks -- each walk a match whose rest is
+   handed to a call, the head read -- is a vector here: the cells are elements, one block, read by index.  The list's
+   own code is pointer chasing: each step loads the next cell from the one before, so no two steps overlap and the C
+   compiler can vectorise nothing (measured, spectralnorm's row: 56 ms over 42 thousand rows of a 1000-cell list;
+   55 the same loop over an array).  So:
+     - a parameter that is a list is a CURSOR, the vector and an index (a parameter of its own, after the others):
+       a match on it is `index >= length`, its head `aget v index`, and its rest handed to a call is the same
+       vector at index + 1;
+     - a function whose result is a list built here is a vector: a BUILDER -- whose results are the end, a cell
+       whose rest is a call of itself, or a call of itself -- takes an accumulator (a parameter after the cursors'),
+       the end is the accumulator, and a cell is `apush acc head` handed on to the call;
+     - the end anywhere else is an empty vector.
+   Which parameters and results are lists that can be so is a fixpoint: all of them are, until a use says otherwise
+   (a list handed to something that is not one of these, a rest kept, a list from outside, elements that are data:
+   their counts are a field's, kept simple here).  The unit's edge is never a vector of this kind: what the net
+   gives is cells, and a result goes back as cells.  The vectors are OWNED VECTORS, so what comes after --
+   counting, reuse, `apush` in place, a loop whose steps are independent run in parallel -- is theirs. */
+static unsigned char **fl_p, *fl_r, *fl_b, **fl_off;  /* a parameter a cursor; a result a vector; a builder; a cursor that may not start at 0 */
+static const LinCtor *fl_nil, *fl_cons; static const char *fl_dt; static int fl_ch;
+static int *fl_ar0;                                  /* each function's arity before */
+static void fl_no_p(int g, int k, const char *why) { if (g >= 0 && g < nfun && k >= 0 && k < fl_ar0[g] && fl_p[g][k]) { fl_p[g][k] = 0; fl_ch = 1; if (dbg > 2) DBG("[flat: f%d's parameter %d is cells: %s]\n", g, k, why); } }
+static void fl_no_r(int g, const char *why) { if (g >= 0 && g < nfun && fl_r[g]) { fl_r[g] = 0; fl_ch = 1; if (dbg > 2) DBG("[flat: f%d's result is cells: %s]\n", g, why); } }
+static int fl_isdt(const LinCtor *ci) {             /* a constructor of the one list datatype this unit's vectors are */
+  if (!ci) return 0;
+  if (fl_dt) return ci->dt == fl_dt;
+  const LinCtor *k0 = NULL, *k1 = NULL; int n = 0;
+  for (int64_t k = 1; lin_ctor_info(k); k++) { const LinCtor *c = lin_ctor_info(k); if (c->dt != ci->dt) continue; n++; if (c->k == 0) k0 = c; else if (c->k == 2) k1 = c; }
+  if (n != 2 || !k0 || !k1) return 0;
+  fl_dt = ci->dt; fl_nil = k0; fl_cons = k1; return 1;
+}
+static int fl_parm(const Expr *e, int g) { return e && e->op == E_PARAM && e->nargs == g && e->nargs >= 0 && e->k < fl_ar0[g] && fl_p[g][e->k]; }
+static int fl_tail(const Expr *e, int g) { return e && e->op == E_FIELD && e->k == 1 && fl_parm(e->a, g); }   /* (field 1: the rest) */
+static int fl_nilc(const Expr *e) { return e && e->op == E_CTOR && e->nargs == 0 && fl_isdt(e->ci) && e->ci->k == 0; }
+/* a value that is a vector, whole (index 0) */
+static int fl_whole(const Expr *e, int g) {
+  if (!e) return 0;
+  if (fl_nilc(e)) return 1;
+  if (e->op == E_CALL && e->k >= 0 && e->k < nfun && fl_r[e->k]) return 1;
+  if (fl_parm(e, g) && !fl_off[g][e->k]) return 1;
+  return 0;
+}
+static int fl_value(const Expr *e, int g) { return fl_whole(e, g) || fl_parm(e, g) || fl_tail(e, g); }   /* a cursor of some kind */
+/* the sources of a vector-valued node used where cells are: they are cells */
+static void fl_cells(const Expr *e, int g, const char *why) {
+  if (!e) return;
+  if (e->op == E_CALL && e->k >= 0 && e->k < nfun) fl_no_r((int)e->k, why);
+  if (e->op == E_PARAM && e->nargs >= 0 && e->nargs < nfun) fl_no_p(e->nargs, (int)e->k, why);
+  if (e->op == E_FIELD && e->k == 1 && e->a && e->a->op == E_PARAM && e->a->nargs >= 0) fl_no_p(e->a->nargs, (int)e->a->k, why);
+  (void)g;
+}
+static void fl_walk(const Expr *e, int g, int res, unsigned char *seen);
+/* a result position of g */
+static void fl_res(const Expr *e, int g, unsigned char *seen) {
+  if (!e) return;
+  if (e->op == E_IF) { fl_walk(e->a, g, 0, seen); fl_res(e->b, g, seen); fl_res(e->c, g, seen); return; }
+  if (e->op == E_MATCH) { fl_walk(e, g, 1, seen); return; }
+  if (g < 0 || !fl_r[g]) { fl_walk(e, g, 0, seen); fl_cells(e, g, "a result of a function whose result is cells"); return; }
+  if (e->op == E_CTOR && e->nargs == 2 && fl_isdt(e->ci) && e->ci->k == 2) {        /* a cell: its rest a call of g, its head a number */
+    const Expr *t = e->args[1];
+    if (!(t->op == E_CALL && t->k == g) || e->args[0]->kind != 1) fl_no_r(g, "a cell whose rest is not its own next call, or whose head is not a number");
+    fl_walk(e->args[0], g, 0, seen);
+    if (t->op == E_CALL && t->k == g) fl_walk(t, g, 0, seen); else { fl_walk(t, g, 0, seen); fl_cells(t, g, "the rest of a cell"); }
+    fl_b[g] = 1; return;
+  }
+  if (fl_nilc(e)) return;
+  if (fl_parm(e, g)) { if (fl_off[g][e->k]) { fl_no_r(g, "a result that is a rest"); fl_cells(e, g, "a result of a function whose result is cells"); } else if (fl_b[g]) fl_no_r(g, "a builder's result that is another vector"); return; }
+  fl_walk(e, g, 0, seen);
+  if (e->op == E_CALL && e->k == g) return;
+  if (!fl_whole(e, g)) { fl_no_r(g, "a result that is not a vector"); fl_cells(e, g, "a result of a function whose result is cells"); }
+  else if (fl_b[g]) fl_no_r(g, "a builder's result that is another vector");
+}
+static void fl_walk(const Expr *e, int g, int res, unsigned char *seen) {
+  if (!e) return;
+  if (e->op == E_CONST) return;
+  if (!res) { if (seen[e->id]) return; seen[e->id] = 1; }
+  if (e->op == E_PARAM) { if (fl_parm(e, g) || (e->nargs >= 0 && e->nargs != g)) fl_cells(e, g, "used whole"); return; }
+  if (e->op == E_FIELD) {
+    if (e->a && e->a->op == E_PARAM) {
+      if (e->a->nargs != g) { fl_cells(e->a, g, "a field read in another function"); return; }
+      if (e->k == 1) fl_cells(e->a, g, "its rest kept");
+      return;
+    }
+    fl_walk(e->a, g, 0, seen); return;
+  }
+  if (e->op == E_MATCH) {
+    const Expr *s = e->a;
+    if (s->op == E_PARAM && s->nargs == g && g >= 0 && s->k < fl_ar0[g] && fl_p[g][s->k]) {
+      if (!fl_isdt(e->ci) || e->nargs != 2) fl_no_p(g, (int)s->k, "taken apart as something else");
+    } else { fl_walk(s, g, 0, seen); fl_cells(s, g, "taken apart where it is not a parameter"); }
+    for (int i = 0; i < e->nargs; i++) { if (res) fl_res(e->args[i], g, seen); else fl_walk(e->args[i], g, 0, seen); }
+    return;
+  }
+  if (e->op == E_CALL) {
+    int h = (int)e->k;
+    for (int i = 0; i < e->nargs; i++) {
+      const Expr *a = e->args[i];
+      if (h >= 0 && h < nfun && i < fl_ar0[h] && fl_p[h][i]) {
+        if (!fl_value(a, g) && g < 0) { fl_walk(a, g, 0, seen); continue; }   /* (the unit's edge: the cells it is handed are made a vector, once) */
+        if (!fl_value(a, g)) { if (dbg > 2 && fl_p[h][i]) DBG("[flat: f%d hands f%d's parameter %d a node %d (k%" PRId64 ")]\n", g, h, i, a->op, a->k); fl_no_p(h, i, "handed something that is not a vector"); fl_walk(a, g, 0, seen); fl_cells(a, g, "handed to cells"); continue; }
+        if (fl_tail(a, g) || (fl_parm(a, g) && fl_off[g][a->k])) { if (!fl_off[h][i]) { fl_off[h][i] = 1; fl_ch = 1; } }
+        if (a->op == E_CALL) fl_walk(a, g, 0, seen);
+        continue;
+      }
+      fl_walk(a, g, 0, seen);
+      if (fl_value(a, g) && !fl_nilc(a)) fl_cells(a, g, "handed to a parameter that is cells");
+    }
+    return;
+  }
+  if (e->op == E_IF && res) { fl_res(e, g, seen); return; }
+  if (e->op == E_CTOR && e->c) fl_walk(e->c, g, 0, seen);
+  fl_walk(e->a, g, 0, seen); fl_walk(e->b, g, 0, seen); if (e->op != E_CTOR) fl_walk(e->c, g, 0, seen);
+  for (int i = 0; i < e->nargs && e->args; i++) {
+    fl_walk(e->args[i], g, 0, seen);
+    if (fl_value(e->args[i], g) && !fl_nilc(e->args[i])) fl_cells(e->args[i], g, "held by another node");
+  }
+  if (fl_value(e->a, g)) fl_cells(e->a, g, "held by another node");
+  if (fl_value(e->b, g)) fl_cells(e->b, g, "held by another node");
+  if (e->op != E_CTOR && fl_value(e->c, g)) fl_cells(e->c, g, "held by another node");
+}
+/* --- the rewrite --- */
+static Expr **fl_idx, **fl_acc; static int *fl_ix0;   /* each cursor's index parameter (by g: fl_ix0[g] + rank); each builder's accumulator */
+static Expr **fl_mv, **fl_mr; static int fl_mn;
+static Expr *fl_ixp(int g, int k) { int r = 0; for (int j = 0; j < k; j++) r += fl_p[g][j]; return fl_idx[fl_ix0[g] + r]; }
+static Expr *fl_num(int64_t v) { Expr *z = mke(E_CONST, 1); z->k = v; return hc(z); }
+static Expr *fl_bin(int op, Expr *a, Expr *b) { Expr *x = mke(E_BIN, LIN_OP_IS_CMP(op) ? 3 : 1); x->k = op; x->a = a; x->b = b; return hc(x); }
+static Expr *fl_vop(int code, int kind, int n, Expr *a, Expr *b) { Expr *x = mke(E_VOP, kind); x->k = code; x->nargs = n; x->args = A(sizeof(Expr *) * 2); x->args[0] = a; x->args[1] = b; vop_used = 1; return hc(x); }
+static Expr *fl_empty(void) { return fl_vop(LIN_VOP_NEW, 5, 2, fl_num(0), fl_num(0)); }
+static Expr *fl_rv(Expr *e, int g);
+/* THE EDGE: cells the unit is handed, made a vector -- a function of the unit, `conv l acc`, walking them once */
+static int fl_conv = -1;
+static Expr *fl_to_vec(Expr *cells) {
+  if (fl_conv < 0) {
+    if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
+    int C = fl_conv = nfun++;
+    funs[C].lam = -1; funs[C].arity = 2; funs[C].strict = 3u; funs[C].known = NULL; funs[C].outer = NULL;
+    funs[C].pnode = A(sizeof(Expr *) * 2);
+    for (int i = 0; i < 2; i++) { Expr *q = mke(E_PARAM, i ? 5 : 5); q->k = i; q->nargs = C; funs[C].pnode[i] = hc(q); }
+    Expr *l = funs[C].pnode[0], *acc = funs[C].pnode[1];
+    int box = 0, untag = dt_boxed(fl_dt, &box) == 1;
+    Expr *m = mke(E_MATCH, 5); m->a = l; m->nargs = 2; m->args = A(sizeof(Expr *) * 2); m->untag = untag; m->box = box; m->ci = fl_cons;
+    Expr *rec = mke(E_CALL, 5); rec->k = C; rec->nargs = 2; rec->args = A(sizeof(Expr *) * 2);
+    rec->args[0] = field_expr(l, 1, untag, fl_cons); rec->args[0]->kind = 5; rec->args[0] = hc(rec->args[0]);
+    rec->args[1] = fl_vop(LIN_VOP_PUSH, 5, 2, acc, field_expr(l, 0, untag, fl_cons));
+    m->args[fl_nil->i] = acc; m->args[fl_cons->i] = hc(rec);
+    funs[C].body = hc(m);
+    if (dbg) DBG("f%d makes the cells the unit is handed a vector\n", C);
+  }
+  Expr *x = mke(E_CALL, 5); x->k = fl_conv; x->nargs = 2; x->args = A(sizeof(Expr *) * 2); x->args[0] = cells; x->args[1] = fl_empty();
+  return hc(x);
+}
+static Expr *fl_call(const Expr *e, int g, Expr *acc) {   /* a call: each cursor its vector and index, a builder its accumulator */
+  int h = (int)e->k;
+  if (h < 0 || h >= nfun) { Expr *x = fu_clone(e); if (e->nargs) { x->args = A(sizeof(Expr *) * (size_t)e->nargs); for (int i = 0; i < e->nargs; i++) x->args[i] = fl_rv(e->args[i], g); } return hc(x); }
+  int na = funs[h].arity; Expr *x = fu_clone(e); x->nargs = na; x->args = A(sizeof(Expr *) * (size_t)(na ? na : 1));
+  if (fl_r[h]) x->kind = 5;
+  int r = 0;
+  for (int i = 0; i < fl_ar0[h]; i++) {
+    const Expr *a = e->args[i];
+    if (!fl_p[h][i]) { x->args[i] = fl_rv((Expr *)a, g); continue; }
+    Expr *v, *ix;
+    if (fl_tail(a, g)) { v = funs[g].pnode[a->a->k]; ix = fl_bin(LIN_OP_ADD, fl_ixp(g, (int)a->a->k), fl_num(1)); }
+    else if (fl_parm(a, g)) { v = (Expr *)a; ix = fl_ixp(g, (int)a->k); }
+    else { v = fl_rv((Expr *)a, g); ix = fl_num(0); if (g < 0 && !fl_whole(a, g)) v = fl_to_vec(v); }
+    x->args[i] = v; x->args[fl_ar0[h] + r++] = ix;
+  }
+  if (fl_b[h]) x->args[na - 1] = acc ? acc : fl_empty();
+  return hc(x);
+}
+static Expr *fl_match(const Expr *e, int g, int res) {   /* a match on a cursor: the index against the length */
+  int k = (int)e->a->k; Expr *v = funs[g].pnode[k], *ix = fl_ixp(g, k);
+  int nilb = fl_nil->i, consb = fl_cons->i;
+  Expr *x = mke(E_IF, e->kind); x->a = fl_bin(LIN_OP_GEQ, ix, fl_vop(LIN_VOP_LEN, 1, 1, v, NULL));
+  x->b = res ? fl_rv(e->args[nilb], -2 - g) : fl_rv(e->args[nilb], g);
+  x->c = res ? fl_rv(e->args[consb], -2 - g) : fl_rv(e->args[consb], g);
+  if (x->b->kind == 5 || x->c->kind == 5) x->kind = 5;
+  return hc(x);
+}
+/* fl_rv(e, g): e in g, a value; g <= -2: e is a result position of builder -2 - g */
+static Expr *fl_rv(Expr *e, int g) {
+  if (!e) return NULL;
+  int res = g <= -2; int f = res ? -2 - g : g;
+  Expr **memo = res ? fl_mr : fl_mv;
+  if (e->id < fl_mn && memo[e->id]) return memo[e->id];
+  Expr *x;
+  if (res && e->op == E_IF) { x = fu_clone(e); x->a = fl_rv(e->a, f); x->b = fl_rv(e->b, g); x->c = fl_rv(e->c, g); x = hc(x); }
+  else if (e->op == E_MATCH && e->a->op == E_PARAM && f >= 0 && fl_parm(e->a, f)) x = fl_match(e, f, res);
+  else if (res && e->op == E_MATCH) { x = fu_clone(e); x->a = fl_rv(e->a, f); x->args = A(sizeof(Expr *) * (size_t)e->nargs); for (int i = 0; i < e->nargs; i++) x->args[i] = fl_rv(e->args[i], g); x = hc(x); }
+  else if (res && fl_nilc(e)) x = fl_acc[f];
+  else if (res && e->op == E_CTOR && e->nargs == 2 && fl_isdt(e->ci)) x = fl_call(e->args[1], f, fl_vop(LIN_VOP_PUSH, 5, 2, fl_acc[f], fl_rv(e->args[0], f)));
+  else if (res && e->op == E_CALL && e->k == f) x = fl_call(e, f, fl_acc[f]);
+  else if (e->op == E_CALL) x = fl_call(e, f, NULL);
+  else if (fl_nilc(e) && f >= 0) x = e;            /* (cells: a vector's end is made where it is handed to one) */
+  else if (e->op == E_FIELD && e->k == 0 && f >= 0 && fl_parm(e->a, f)) x = fl_vop(LIN_VOP_GET, 1, 2, funs[f].pnode[e->a->k], fl_ixp(f, (int)e->a->k));
+  else if (e->op == E_PARAM || e->op == E_CONST) x = e;
+  else {
+    x = fu_clone(e);
+    x->a = fl_rv(e->a, f); x->b = fl_rv(e->b, f); x->c = e->op == E_CTOR ? e->c : fl_rv(e->c, f);
+    if (e->nargs && e->args) { x->args = A(sizeof(Expr *) * (size_t)e->nargs); for (int i = 0; i < e->nargs; i++) x->args[i] = fl_rv(e->args[i], f); }
+    x = hc(x);
+  }
+  if (e->id < fl_mn) memo[e->id] = x;
+  return x;
+}
+static void flat_lists(Expr **entry) {
+  fl_conv = -1;
+  if (!nfun || !vop_ok()) { if (dbg > 2) DBG("[flat: no vectors in this unit]\n"); return; }
+  fl_dt = NULL; fl_nil = fl_cons = NULL;
+  if (dbg > 3) { for (int i = 0; i < nfun; i++) { DBG("[flat f%d (arity %d):]\n", i, funs[i].arity); ex_dump(funs[i].body, 1); } }
+  fl_p = A(sizeof *fl_p * (size_t)nfun); fl_off = A(sizeof *fl_off * (size_t)nfun); fl_r = A((size_t)nfun); fl_b = A((size_t)nfun); fl_ar0 = A(sizeof *fl_ar0 * (size_t)nfun);
+  for (int g = 0; g < nfun; g++) {
+    int a = funs[g].arity; fl_ar0[g] = a;
+    fl_p[g] = A((size_t)(a ? a : 1)); fl_off[g] = A((size_t)(a ? a : 1));
+    int live = funs[g].body != NULL;
+    for (int k = 0; k < a; k++) fl_p[g][k] = (unsigned char)live;
+    fl_r[g] = (unsigned char)live;
+  }
+  do {
+    fl_ch = 0;
+    for (int g = -1; g < nfun; g++) {
+      const Expr *b = g < 0 ? *entry : funs[g].body; if (!b) continue;
+      if (g >= 0) fl_b[g] = 0;
+      unsigned char *seen = calloc((size_t)eid + 1, 1);
+      if (g < 0) { fl_walk(b, -1, 0, seen); fl_cells(b, -1, "the unit's result"); } else fl_res(b, g, seen);
+      free(seen);
+    }
+  } while (fl_ch);
+  if (!fl_dt) { if (dbg > 2) DBG("[flat: no list datatype met]\n"); return; }
+  /* (a parameter no list ever reached, and a result no list is: numbers and the rest -- nothing to rewrite) */
+  int any = 0;
+  for (int g = 0; g < nfun; g++) {
+    if (fl_r[g] && !fl_b[g]) { /* (a result that only hands a vector on is one only if some builder or cursor makes it) */ }
+    for (int k = 0; k < fl_ar0[g]; k++) any |= fl_p[g][k];
+    any |= fl_r[g];
+  }
+  if (!any) return;
+  /* every flat parameter must be a list: one some match takes apart as one, or one handed on to such */
+  int nidx = 0, nacc = 0;
+  for (int g = 0; g < nfun; g++) { int extra = fl_b[g] && fl_r[g]; for (int k = 0; k < fl_ar0[g]; k++) extra += fl_p[g][k];
+    if (fl_ar0[g] + extra > (int)(sizeof(unsigned) * 8)) { if (dbg > 2) DBG("[flat: f%d would have too many parameters]\n", g); return; }   /* (a function's parameters are a bit set: see strict) */
+    nidx += extra; nacc += fl_b[g] && fl_r[g]; }
+  for (int g = 0; g < nfun; g++) if (!fl_r[g]) fl_b[g] = 0;
+  fl_idx = A(sizeof *fl_idx * (size_t)(nidx ? nidx : 1)); fl_acc = A(sizeof *fl_acc * (size_t)nfun); fl_ix0 = A(sizeof *fl_ix0 * (size_t)nfun);
+  int at = 0;
+  for (int g = 0; g < nfun; g++) {
+    int nc = 0; for (int k = 0; k < fl_ar0[g]; k++) nc += fl_p[g][k];
+    int na = fl_ar0[g] + nc + fl_b[g];
+    fl_ix0[g] = at;
+    if (na == fl_ar0[g]) continue;
+    Expr **pn = A(sizeof(Expr *) * (size_t)na);
+    for (int k = 0; k < fl_ar0[g]; k++) pn[k] = funs[g].pnode[k];
+    for (int k = fl_ar0[g]; k < na; k++) { Expr *q = mke(E_PARAM, k < fl_ar0[g] + nc ? 1 : 5); q->k = k; q->nargs = g; pn[k] = hc(q); }
+    for (int r = 0; r < nc; r++) fl_idx[at + r] = pn[fl_ar0[g] + r];
+    at += nc;
+    if (fl_b[g]) fl_acc[g] = pn[na - 1];
+    funs[g].pnode = pn; funs[g].arity = na;
+    funs[g].strict |= ((na >= 32 ? ~0u : (1u << na) - 1u) & ~((fl_ar0[g] >= 32 ? ~0u : (1u << fl_ar0[g]) - 1u)));   /* (an index and an accumulator are always read) */
+  }
+  fl_mn = eid;
+  for (int g = 0; g < nfun; g++) {
+    if (!funs[g].body) continue;
+    fl_mv = calloc((size_t)fl_mn + 1, sizeof *fl_mv); fl_mr = calloc((size_t)fl_mn + 1, sizeof *fl_mr);
+    funs[g].body = fl_rv(funs[g].body, fl_b[g] ? -2 - g : g);
+    free(fl_mv); free(fl_mr);
+  }
+  fl_mv = calloc((size_t)fl_mn + 1, sizeof *fl_mv); fl_mr = calloc((size_t)fl_mn + 1, sizeof *fl_mr);
+  *entry = fl_rv(*entry, -1);
+  free(fl_mv); free(fl_mr);
+  if (dbg) for (int g = 0; g < nfun; g++) {
+    for (int k = 0; k < fl_ar0[g]; k++) if (fl_p[g][k]) DBG("f%d's parameter %d is a vector and an index (LISTS AS VECTORS)\n", g, k);
+    if (fl_r[g]) DBG("f%d's result is a vector%s\n", g, fl_b[g] ? ", built by apush" : "");
+  }
+}
 /* A DATATYPE SHAPE's functions: its drop, its copy, and (counted) its SHARE -- a structure handed to another thread
    is marked as visible to more than one (its counts negated, and from then on atomic), all the way down to what is
    already shared -- so a positive count is only ever touched by the one thread that can see the block. */
@@ -5551,6 +5849,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
     entry = one_match(entry);
     dedup_funs(&entry);
     if (!getenv("LIN_FN_NOFUSE")) fuse_lists(&entry);
+    if (!getenv("LIN_FN_NOFLAT")) flat_lists(&entry);
     mm_new(MM_CALL); mm_new(MM_SELF);              /* the DAG is complete: its structure answers stay valid */
     for (int it = 0, changed = 1; changed && it <= LIN_INT_BITS; it++) {   /* strictness: down to the fixpoint */
       changed = 0;
@@ -5681,7 +5980,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
       if (ok && data) {                                /* data: on its own large stack, the tree recursions forked */
         Buf ebp = nbuf(1024);
         nsite = 0; emitting = 0; fscope++; pl_unit = 1;
-        int pok = !nfv[0] && emit_region(&pb, &pre, funs[0].body, 1, 4096);   /* (the parallel copy is of f0's own parameters) */
+        fp_tails_of(funs[0].body); int pok = !nfv[0] && emit_region(&pb, &pre, funs[0].body, 1, 4096); free(fp_tail); fp_tail = NULL;   /* (the parallel copy is of f0's own parameters) */
         emitting = -1; fscope++; entry_np = nnum;
         pok = pok && emit_region(&ebp, &pre, entry, 1, 4096);
         pl_unit = 0;
@@ -5764,7 +6063,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
       }
       nsite = 0; emitting = 0; fscope++;
       if (!ok || data || aports || nfv[0]) goto done;
-      ok = emit_region(&pb, &pre, funs[0].body, 1, 4096);
+      fp_tails_of(funs[0].body); ok = emit_region(&pb, &pre, funs[0].body, 1, 4096); free(fp_tail); fp_tail = NULL;
       if (ok) {
         put(&b, "static int dmax; static pthread_attr_t attr;\nstatic int64_t fp("); plist(&b, 1);
         put(&b, "%sint d);\n%sstatic int64_t fp(", arity ? ", " : "", pre.s); plist(&b, 1);
