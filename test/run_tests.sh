@@ -203,10 +203,11 @@ else
 fi
 rm -f "$L3_LOG"
 # Tier 2.7960: splat packs and the collision world: a scene's fallback collision worked out from its splats, a
-# collision mesh in its place, the same answers compiled and from the net (test/linden_splat.sh).
+# collision mesh in its place, the same answers compiled and from the net, and a level's computed pieces beside
+# the cells (test/linden_splat.sh).
 LP_LOG=$(mktemp)
 if bash test/linden_splat.sh "$LIN_BIN" >"$LP_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/linden_splat.sh ($(tail -1 "$LP_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 11)); echo "PASS test/linden_splat.sh ($(tail -1 "$LP_LOG"))"
 else
   fail=$((fail+1)); echo "FAIL test/linden_splat.sh"; cat "$LP_LOG"
 fi
@@ -366,6 +367,23 @@ else
   fail=$((fail+1)); echo "FAIL test/io_loop.sh"; cat "$IL_LOG"
 fi
 rm -f "$IL_LOG"
+# Tier 2.7951: effects a recursion makes (test/io_recursion.sh): world calls read their own copy's operands, and a
+# print's function continuation runs, compiled and on the net.
+IR_LOG=$(mktemp)
+if bash test/io_recursion.sh "$LIN_BIN" >"$IR_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/io_recursion.sh ($(tail -1 "$IR_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/io_recursion.sh"; cat "$IR_LOG"
+fi
+rm -f "$IR_LOG"
+# Tier 2.7952: lists as vectors in the function compiler (test/fn_flat.sh): the pass on, off and the net agree.
+FF_LOG=$(mktemp)
+if bash test/fn_flat.sh "$LIN_BIN" >"$FF_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 18)); echo "PASS test/fn_flat.sh ($(tail -1 "$FF_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_flat.sh"; cat "$FF_LOG"
+fi
+rm -f "$FF_LOG"
 
 # Tier 2.796: a loop's state kept resident between turns, written out to the net only on a hand-off
 # (test/loop_keep.sh).

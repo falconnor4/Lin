@@ -480,8 +480,11 @@ Where the object is and which way is up came from the capture's cameras:
 
 What a body cannot pass through is kept apart from what is drawn: boxes the game
 places (`l3.col_box`, for development walls and placeholders), collision meshes
-(`l3.col_obj`, or a pack's), and a pack's cells. Building it is an effect, made
-before the game runs; asking it is a question:
+(`l3.col_obj`, or a pack's), the triangles of a mesh the game builds
+(`l3.col_mesh`, which takes what `l3.mesh` takes), and a pack's cells. A scene's
+own collision mesh replaces the cells; a mesh the game places (`l3.col_mesh`)
+sits alongside them. Building it is an effect, made before the game runs; asking
+it is a question:
 
 ```scheme
 (l3.overlap x y z hx hy hz)          ; is the box (centre, half sizes) in anything
@@ -497,6 +500,16 @@ compiled unit makes them as it runs, where the net would have made them. A unit
 that reaches one during a build or a precompile is abandoned to the net, so no
 answer is ever baked into an artifact. `test/linden_splat.sh` converts a small
 scene with and without a collision mesh and checks both worlds.
+
+A list of `l3.col_box` calls a recursion computes works as well: the runner reads
+each call's operands from that call's own copy of the recursion
+(`src/io.c`, *FOLLOWING THE COPY A WALK CAME DOWN*). A call whose operands still
+do not read is reported on stderr (`lin: io_wait: the call to ... was not
+made`), never skipped silently. Many boxes go in faster as one mesh:
+
+```scheme
+(l3.col_mesh (boxes_at (array 0 0.0) 0))   ; the development boxes, solid as drawn
+```
 
 Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
 a compiled kernel), the splats in a WebGPU driver, and the engine moving into

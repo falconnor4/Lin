@@ -125,7 +125,9 @@ the background for every later run (see [tiered compilation](../docs/drivers.md#
 ## Where Lin is behind
 
 - **`spectralnorm`, `collatz` against parallel C.** The C's inner loop runs over
-  a flat array and is vectorised; Lin's walks a list.
+  a flat array and is vectorised. `spectralnorm`'s rows are now vectors too
+  ([lists as vectors](../docs/drivers.md#lists-as-vectors)); its row sum is still
+  one bounds-checked read at a time, where the C's is unrolled and vectorised.
 - **`words` (about 5×), `knucleotide` (about 2×).** A list of characters, and a
   hash trie, against flat C memory.  `words` is also short enough (3 ms) that
   process start is most of Lin's time.
@@ -147,7 +149,9 @@ code is as good as C's over the same data. The 2.5x to the C row comes from the
 data's layout: a flat array the C compiler can vectorise, against cells it must
 follow one at a time. The same holds for `nbody`, `fannkuch` and `words`. Closing
 it means the function compiler choosing a flat layout for a list it can prove is
-only walked in order. That is driver work, and the core's semantics don't change.
+only walked in order. That is driver work, and the core's semantics don't change:
+the first step is [lists as vectors](../docs/drivers.md#lists-as-vectors), which
+takes `spectralnorm` on one core from 75 ms to 57 ms.
 
 **A game's state stays in compiled memory.** A compiled game loop used to read
 its whole state in from the net and write it back each frame: most of the Linden
