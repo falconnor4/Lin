@@ -833,16 +833,18 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
          program went on.  Measured: a game's development walls, a recursive list of l3.col_box calls, were never
          built, and its player walked through them.  The answer is still empty (a run does not stop on it), but
          the program is told, once per symbol. */
-      if (!fv.kind && src_p.node >= 0) {
-        char fnb[96]; Port q = net_dhop(n, src_p);
-        if (q.port == 0 && net_ffi_fn(n, q, fnb, sizeof fnb) && !lin_build_depth && !lin_precompile_depth) {
-          static char warned[16][96]; static int nwarned;
+      if (!fv.kind && src_p.node >= 0 && !lin_build_depth && !lin_precompile_depth) {
+        Port q = net_dhop(n, src_p), a1, argp; const char *fn;
+        if (q.port == 0 && net_ffi_header(n, (Port){q.node, 0}, &a1, &argp) && a1.node >= 0 && a1.port == 1 &&
+            n->tag[a1.node] == APP && net_read_string_arena(n, wire((Port){a1.node, 2}), LIN_ENC_NUM, &fn) > 0) {
+          static char **warned; static size_t nwarned, cwarned;
           int seen = 0;
-          for (int i = 0; i < nwarned; i++) if (!strcmp(warned[i], fnb)) seen = 1;
+          for (size_t i = 0; i < nwarned; i++) if (!strcmp(warned[i], fn)) seen = 1;
           if (!seen) {
-            if (nwarned < 16) { strcpy(warned[nwarned], fnb); nwarned++; }
+            if (nwarned == cwarned) { size_t c = cwarned ? cwarned * 2 : 4; char **w = realloc(warned, c * sizeof *w); if (w) { warned = w; cwarned = c; } }
+            if (nwarned < cwarned) { char *d = strdup(fn); if (d) warned[nwarned++] = d; }
             fprintf(stderr, "lin: io_wait: the call to %s was not made: its operands did not read as values (one held by "
-                            "each copy of a recursion?  pass computed values as one list or array, or as io_loop state)\n", fnb);
+                            "each copy of a recursion?  pass computed values as one list or array, or as io_loop state)\n", fn);
           }
         }
       }
