@@ -5580,9 +5580,12 @@ static void flat_lists(Expr **entry) {
     int a = funs[g].arity; fl_ar0[g] = a;
     fl_p[g] = A((size_t)(a ? a : 1)); fl_off[g] = A((size_t)(a ? a : 1));
     int live = funs[g].body != NULL;
-    for (int k = 0; k < a; k++) fl_p[g][k] = (unsigned char)live;
+    for (int k = 0; k < a; k++) fl_p[g][k] = (unsigned char)(live && g != 0);   /* (f0's own: see below) */
     fl_r[g] = (unsigned char)live;
   }
+  /* (f0 keeps its parameters: the entry and the parallel copy fp are written for its arity, which is the unit's --
+     the host's arguments are its arguments.  Its lists are cells, and so is its result if it would be a builder,
+     whose accumulator is a parameter too.  A vector it hands back as it is, it may return) */
   do {
     fl_ch = 0;
     for (int g = -1; g < nfun; g++) {
@@ -5590,6 +5593,7 @@ static void flat_lists(Expr **entry) {
       if (g >= 0) fl_b[g] = 0;
       unsigned char *seen = calloc((size_t)eid + 1, 1);
       if (g < 0) { fl_walk(b, -1, 0, seen); fl_cells(b, -1, "the unit's result"); } else fl_res(b, g, seen);
+      if (g == 0 && fl_b[0] && fl_r[0]) { fl_no_r(0, "a builder's result, and f0's parameters are the unit's"); fl_b[0] = 0; }
       free(seen);
     }
   } while (fl_ch);
