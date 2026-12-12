@@ -827,6 +827,27 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
       /* the runner OBSERVES the source, so it forces it: under needed order nothing else had a reason to */
       if (src_p.node >= 0) src_p = net_force_val(n, src_p);
       Val fv = (src_p.node >= 0) ? run_ffi(n, src_p) : (Val){0};
+      /* A CALL THAT CANNOT BE MADE SAYS SO.  A closure whose operands do not read -- each is held by one copy of a
+         recursion's body, and which copy this call is the runner cannot tell (src/io.c, WHEN COPY 1 IS NOT A GUESS)
+         -- used to fall through to the descriptor read below, which answers nothing: the call was skipped and the
+         program went on.  Measured: a game's development walls, a recursive list of l3.col_box calls, were never
+         built, and its player walked through them.  The answer is still empty (a run does not stop on it), but
+         the program is told, once per symbol. */
+      if (!fv.kind && src_p.node >= 0 && !lin_build_depth && !lin_precompile_depth) {
+        Port q = net_dhop(n, src_p), a1, argp; const char *fn;
+        if (q.port == 0 && net_ffi_header(n, (Port){q.node, 0}, &a1, &argp) && a1.node >= 0 && a1.port == 1 &&
+            n->tag[a1.node] == APP && net_read_string_arena(n, wire((Port){a1.node, 2}), LIN_ENC_NUM, &fn) > 0) {
+          static char **warned; static size_t nwarned, cwarned;
+          int seen = 0;
+          for (size_t i = 0; i < nwarned; i++) if (!strcmp(warned[i], fn)) seen = 1;
+          if (!seen) {
+            if (nwarned == cwarned) { size_t c = cwarned ? cwarned * 2 : 4; char **w = realloc(warned, c * sizeof *w); if (w) { warned = w; cwarned = c; } }
+            if (nwarned < cwarned) { char *d = strdup(fn); if (d) warned[nwarned++] = d; }
+            fprintf(stderr, "lin: io_wait: the call to %s was not made: its operands did not read as values (one held by "
+                            "each copy of a recursion?  pass computed values as one list or array, or as io_loop state)\n", fn);
+          }
+        }
+      }
       if (fv.kind == 1) { res_int = fv.iv; is_int = 1; }
       else if (fv.kind == 3) is_int = 2;                      /* bool result */
       else if (fv.kind == 4) is_int = 3;                      /* float result (its bits) */
