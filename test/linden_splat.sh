@@ -82,8 +82,8 @@ if [ $fail = 0 ]; then
 fi
 # PIECES OF A LEVEL beside the pack's cells: boxes a recursion computes (a platform 1 m up over the floor, in two
 # halves) go in as one mesh (l3.col_mesh), solid where they are drawn, and the cells stay -- the wall is still there.
-# The same boxes as a recursive list of l3.col_box calls cannot be made (each call's operands are held by one copy
-# of the recursion), and the runner says so instead of going on without them.
+# The same boxes as a recursive list of l3.col_box calls (a slab 4 m up) are made too, each with its own copy's
+# operands (src/io.c, FOLLOWING THE COPY A WALK CAME DOWN): they once went unmade, and then each got the first's.
 if [ $fail = 0 ]; then
   cat > "$TMP/p.lin" <<EOF
 (load "std/std.lin")
@@ -92,20 +92,22 @@ if [ $fail = 0 ]; then
 (define cm (\v (str_of_num (f2i (fmul v 100.0)))))
 (define cx (\i (fsub (fmul 1.0 (i2f i)) 1.5)))
 (define plat (\g (\i (if (eq i 2) g (plat (l3.box g (cx i) 1.0 0.0 0.5 0.05 0.5) (add i 1))))))
-(define listed (\i (if (eq i 2) nil (cons (l3.col_box (fsub (cx i) 0.5) 3.0 -0.5 (fadd (cx i) 0.5) 3.1 0.5) (listed (add i 1))))))
+(define listed (\i (if (eq i 2) nil (cons (l3.col_box (fsub (cx i) 0.5) 4.0 -0.5 (fadd (cx i) 0.5) 4.1 0.5) (listed (add i 1))))))
 (define land (\x (\y (fadd (fadd y -0.5) (l3.clip x y 0.0 0.3 0.5 0.3 1 -5.0)))))
 (io_wait (load_lib linden.plugin) (\_
  (l3.seq (cons (l3.splatpack 0 "$TMP/cells.lsp" 7) (cons (l3.col_mesh (plat (array 0 0.0) 0)) (listed 0))) (\_
  (io_print (cm (land -1.5 3.0)) (\_ (io_print " " (\_ (io_print (cm (land -0.5 3.0)) (\_ (io_print " " (\_
  (io_print (cm (land 1.0 3.0)) (\_ (io_print " " (\_
- (io_print (if (l3.overlap 2.5 1.5 0.0 0.1 0.1 0.1) "in" "out") (\_ (io_print "\n" (\_ io_done))))))))))))))))))))
+ (io_print (if (l3.overlap 2.5 1.5 0.0 0.1 0.1 0.1) "in" "out") (\_ (io_print " " (\_
+ (io_print (if (l3.overlap -1.5 4.05 0.0 0.1 0.01 0.1) "in" "out") (\_ (io_print " " (\_
+ (io_print (if (l3.overlap -0.5 4.05 0.0 0.1 0.01 0.1) "in" "out") (\_ (io_print "\n" (\_ io_done))))))))))))))))))))))))))))
 EOF
-  read -r p1 p2 pf pw <<<"$(LINDEN_HEADLESS=1 timeout 300 "$LIN_BIN" "$TMP/p.lin" 2>"$TMP/p.err")"
+  read -r p1 p2 pf pw l1 l2 <<<"$(LINDEN_HEADLESS=1 timeout 300 "$LIN_BIN" "$TMP/p.lin" 2>"$TMP/p.err")"
   # the platform's top is 1.05 m: the feet land there over either half, and on the floor (cells) past it
   in_range "$p1" 104 106 && in_range "$p2" 104 106 && in_range "$pf" 0 30 && [ "$pw" = in ] \
     || { echo "FAIL: pieces: landed at $p1 and $p2 cm over the platform (want 105), $pf cm past it (want the floor), $pw the wall (want in)"; cat "$TMP/p.err"; fail=1; }
-  grep -q "the call to linden_col_box was not made" "$TMP/p.err" \
-    || { echo "FAIL: pieces: a col_box call that could not be made went by without a word"; cat "$TMP/p.err"; fail=1; }
+  [ "$l1 $l2" = "in in" ] && ! grep -q "was not made" "$TMP/p.err" \
+    || { echo "FAIL: pieces: the listed boxes: $l1 the first, $l2 the second (want in in)"; cat "$TMP/p.err"; fail=1; }
 fi
 if [ $fail = 0 ]; then echo "linden_splat: OK (a pack's fallback collision from its splats; a collision mesh in its place; a crop; compiled and net answers equal; a level's pieces beside the cells)"; fi
 exit $fail
