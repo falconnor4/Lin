@@ -827,6 +827,25 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
       /* the runner OBSERVES the source, so it forces it: under needed order nothing else had a reason to */
       if (src_p.node >= 0) src_p = net_force_val(n, src_p);
       Val fv = (src_p.node >= 0) ? run_ffi(n, src_p) : (Val){0};
+      /* A CALL THAT CANNOT BE MADE SAYS SO.  A closure whose operands do not read -- each is held by one copy of a
+         recursion's body, and which copy this call is the runner cannot tell (src/io.c, WHEN COPY 1 IS NOT A GUESS)
+         -- used to fall through to the descriptor read below, which answers nothing: the call was skipped and the
+         program went on.  Measured: a game's development walls, a recursive list of l3.col_box calls, were never
+         built, and its player walked through them.  The answer is still empty (a run does not stop on it), but
+         the program is told, once per symbol. */
+      if (!fv.kind && src_p.node >= 0) {
+        char fnb[96]; Port q = net_dhop(n, src_p);
+        if (q.port == 0 && net_ffi_fn(n, q, fnb, sizeof fnb) && !lin_build_depth && !lin_precompile_depth) {
+          static char warned[16][96]; static int nwarned;
+          int seen = 0;
+          for (int i = 0; i < nwarned; i++) if (!strcmp(warned[i], fnb)) seen = 1;
+          if (!seen) {
+            if (nwarned < 16) { strcpy(warned[nwarned], fnb); nwarned++; }
+            fprintf(stderr, "lin: io_wait: the call to %s was not made: its operands did not read as values (one held by "
+                            "each copy of a recursion?  pass computed values as one list or array, or as io_loop state)\n", fnb);
+          }
+        }
+      }
       if (fv.kind == 1) { res_int = fv.iv; is_int = 1; }
       else if (fv.kind == 3) is_int = 2;                      /* bool result */
       else if (fv.kind == 4) is_int = 3;                      /* float result (its bits) */
