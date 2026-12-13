@@ -723,10 +723,24 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
   int did_io = 0;
   static Net *loops_net;                             /* (the loops are this net's: a resumed run keeps them, another net starts afresh) */
   if (loops_net != n) { loops_net = n; nloops = 0; lin_io_looping = 0; swept_at = 0; }
+  int k_pending = 0;                                 /* a print's continuation went in unapplied (below) */
   for (;;) {
     Port r = net_dup_hop(n, net_force_val(n, wire((Port){0, 0})));  /* an effect is only visible once reached */
     int code; Port pay[3]; int npay;
-    if (!eff_dig(n, r, &code, pay, &npay)) break;
+    if (!eff_dig(n, r, &code, pay, &npay)) {
+      /* A CONTINUATION REACHED THROUGH A FAN.  A print's continuation is applied to a unit when it is a function and
+         not an effect, but the test is of its shape where it stands, and a recursion's continuation stands behind
+         the fans of the recursion's copies: it went in as it was, and reduced to the function it is.  Measured:
+         `(io_print (str_of_num i) (\_ (loop (add i 1))))` printed 0 and ended the program, which said nothing. */
+      if (k_pending && live(r) && n->tag[r.node] == LAM && r.port == 0) {
+        k_pending = 0;
+        eff_apply(n, wire((Port){0, 0}), net_alloc_scott(n, 0));
+        io_reduce(n, step_limit);
+        continue;
+      }
+      break;
+    }
+    k_pending = 0;
     if (!eff_open(n, step_limit, &code, pay, &npay)) break;
 
     if (code == EFF_DONE) { for (int i = 0; i < npay; i++) eff_erase(n, eff_pay_now(n, i)); nloops = 0; lin_io_looping = 0; return 1; }
@@ -757,7 +771,7 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
       next_p = eff_pay_now(n, code == EFF_WRITE ? 2 : 1);
       if (live(next_p) && n->tag[next_p.node] == LAM && !eff_shape(n, next_p))
         eff_apply(n, next_p, net_alloc_scott(n, 0));
-      else net_link(n, (Port){0, 0}, next_p, 1);
+      else { net_link(n, (Port){0, 0}, next_p, 1); k_pending = 1; }
       io_reduce(n, step_limit);
       did_io = 1;
       continue;
@@ -826,7 +840,9 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
       int64_t res_int = -1; int is_int = 0;
       /* the runner OBSERVES the source, so it forces it: under needed order nothing else had a reason to */
       if (src_p.node >= 0) src_p = net_force_val(n, src_p);
+      lin_fan_follow_begin();                               /* (a call's operands are its own copy's: follow it) */
       Val fv = (src_p.node >= 0) ? run_ffi(n, src_p) : (Val){0};
+      lin_fan_follow_end();
       /* A CALL THAT CANNOT BE MADE SAYS SO.  A closure whose operands do not read -- each is held by one copy of a
          recursion's body, and which copy this call is the runner cannot tell (src/io.c, WHEN COPY 1 IS NOT A GUESS)
          -- used to fall through to the descriptor read below, which answers nothing: the call was skipped and the
@@ -844,7 +860,7 @@ static int64_t run_io_body(Net *n, int64_t step_limit) {
             if (nwarned == cwarned) { size_t c = cwarned ? cwarned * 2 : 4; char **w = realloc(warned, c * sizeof *w); if (w) { warned = w; cwarned = c; } }
             if (nwarned < cwarned) { char *d = strdup(fn); if (d) warned[nwarned++] = d; }
             fprintf(stderr, "lin: io_wait: the call to %s was not made: its operands did not read as values (one held by "
-                            "each copy of a recursion?  pass computed values as one list or array, or as io_loop state)\n", fn);
+                            "each copy of a recursion?  io_loop state, or one list or array, reads as values)\n", fn);
           }
         }
       }

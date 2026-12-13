@@ -501,17 +501,15 @@ that reaches one during a build or a precompile is abandoned to the net, so no
 answer is ever baked into an artifact. `test/linden_splat.sh` converts a small
 scene with and without a collision mesh and checks both worlds.
 
-Boxes the game *computes* go in as one mesh, not as a recursive list of
-`l3.col_box` calls:
+A list of `l3.col_box` calls a recursion computes works as well: the runner reads
+each call's operands from that call's own copy of the recursion
+(`src/io.c`, *FOLLOWING THE COPY A WALK CAME DOWN*). A call whose operands still
+do not read is reported on stderr (`lin: io_wait: the call to ... was not
+made`), never skipped silently. Many boxes go in faster as one mesh:
 
 ```scheme
 (l3.col_mesh (boxes_at (array 0 0.0) 0))   ; the development boxes, solid as drawn
 ```
-
-Each call in a list a recursion builds has operands held by one copy of the
-recursion's body, and the effect runner cannot tell which copy is which, so the
-call cannot be made. The runner says so on stderr (`lin: io_wait: the call to
-linden_col_box was not made ...`) and does not go on silently without it.
 
 Next: per-pixel material shaders written in Lin (the engine's G-buffer handed to
 a compiled kernel), the splats in a WebGPU driver, and the engine moving into

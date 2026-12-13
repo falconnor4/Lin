@@ -83,6 +83,42 @@ void lin_fan_choose(int node, int port) {
   fch_node[fch_n] = node; fch_port[fch_n] = port; fch_n++;
 }
 void lin_fan_unchoose_all(void) { fch_n = 0; }
+/* FOLLOWING THE COPY A WALK CAME DOWN.  A walk that enters a fan by a copy port stands, from then on, for that copy
+   of what the fan shares: a fan of the same label met later from its principal is that copy's way back out, and
+   the walk leaves by the same port -- the pairing of fans that interaction itself makes, and the one net_reify_data
+   (rd_term) rebuilds a value by.  A reader that needs it -- the effect runner reading a world call's operands, which
+   a recursion's body holds one per copy -- turns it on (lin_fan_follow_begin) and every walk records the copy ports
+   it enters by; the record is cut back to a mark where a read branches off (each operand from the spine). */
+/* Each entry is a way in (a fan entered by copy port aux) or a way out (a fan left from its principal, by aux).
+   A read walks the same stretch more than once -- a shape probe, then the read -- so both are kept per NODE: a fan
+   entered again by the same port is not a second way in, and a fan left once is left the same way every time. */
+static Scope *ffl_lab; static int *ffl_aux, *ffl_node; static char *ffl_out; static int ffl_n, ffl_cap, ffl_on;
+void lin_fan_follow_begin(void) { ffl_on++; if (ffl_on == 1) ffl_n = 0; }
+void lin_fan_follow_end(void) { if (ffl_on > 0 && --ffl_on == 0) ffl_n = 0; }
+int  lin_fan_follow_mark(void) { return ffl_n; }
+void lin_fan_follow_cut(int mark) { if (mark >= 0 && mark <= ffl_n) ffl_n = mark; }
+static void ffl_push(const Net *n, Port q, int out) {
+  for (int i = ffl_n - 1; i >= 0; i--) if (ffl_node[i] == q.node && ffl_out[i] == out && (out || ffl_aux[i] == q.port)) return;
+  if (ffl_n >= ffl_cap) { ffl_cap = ffl_cap ? ffl_cap * 2 : 32; ffl_lab = realloc(ffl_lab, (size_t)ffl_cap * sizeof *ffl_lab);
+                          ffl_aux = realloc(ffl_aux, (size_t)ffl_cap * sizeof *ffl_aux); ffl_node = realloc(ffl_node, (size_t)ffl_cap * sizeof *ffl_node);
+                          ffl_out = realloc(ffl_out, (size_t)ffl_cap); }
+  ffl_lab[ffl_n] = n->scope[q.node]; ffl_aux[ffl_n] = q.port; ffl_node[ffl_n] = q.node; ffl_out[ffl_n] = (char)out; ffl_n++;
+}
+/* The copy port a walk came down a fan of this label by (0: none).  Fans of one label NEST -- a recursion's calls
+   are copies of copies of its body -- so a way out closes the latest way in NOT YET CLOSED, as brackets do: each
+   way out met going back down the record skips one way in. */
+static int ffl_find(Net *n, int fan) {
+  for (int i = ffl_n - 1; i >= 0; i--) if (ffl_out[i] && ffl_node[i] == fan) return ffl_aux[i];   /* (left before) */
+  int skip = 0;
+  for (int i = ffl_n - 1; i >= 0; i--) {
+    if (!scope_eq(n, ffl_lab[i], n->scope[fan])) continue;
+    if (ffl_out[i]) { skip++; continue; }
+    if (skip) { skip--; continue; }
+    ffl_push(n, (Port){fan, ffl_aux[i]}, 1);
+    return ffl_aux[i];
+  }
+  return 0;
+}
 /* WHEN COPY 1 IS NOT A GUESS.  A fan's label is its sharing point.  One that ENCLOSES the reader's position shares
    a value bound around it -- a variable used more than once -- and every copy of it is that one value, so copy 1
    reads as well as copy 2.  Any other fan arrived at from its principal joins copies that differ -- the instances of a function body that recursion or
@@ -120,8 +156,9 @@ static int fw_stop;
    still not crossed, and not named here either: naming it split redexes the plain readers had always left whole
    (measured: test/fuzz_net.py's program 45 then read a discarded node). */
 static inline Port fstep(Net *n, Port q, int cross) {
-  if (q.port != 0) return wr(n, (Port){q.node, 0});
+  if (q.port != 0) { if (ffl_on) ffl_push(n, q, 0); return wr(n, (Port){q.node, 0}); }
   for (int i = fch_n - 1; i >= 0; i--) if (fch_node[i] == q.node) return wr(n, (Port){q.node, fch_port[i]});
+  if (ffl_on) { int a = ffl_find(n, q.node); if (a) return wr(n, (Port){q.node, a}); }
   if (!cross) return wr(n, (Port){q.node, 0});
   lin_fan_ambiguous++;
   if (lin_fan_undecided < 0) lin_fan_undecided = q.node;
@@ -151,9 +188,23 @@ static inline Port fan_walk_from(Net *n, Port p, int cross, int64_t lim) {
 /* The walk's copy-to-principal stretches are net_descend's, whose answers are kept: a reader crossing the same
    waiting fans again pays one step for all of them.  The rest of the walk -- at principals, where a crossing
    walk chooses a copy -- is as before, given what remains of its budget, so it ends where it always did. */
+Port net_force_val(Net *n, Port p);
+/* FOLLOWING, A WALK FORCES WHERE IT ARRIVES.  A read forces its value and then walks to it; past a fan it took by the
+   copy it came down, it can arrive at a computation of that copy that nothing has forced (a reduction stops at the
+   fan).  So the walk forces what it arrives at and walks on from the value, until it arrives at a value. */
+static inline Port fan_walk_follow(Net *n, Port p, int cross) {
+  Port a = fan_walk_from(n, p, cross, (int64_t)n->nn);
+  for (int64_t i = 0; i < n->nn && live(n, a) && (n->tag[a.node] == APP && a.port == 1); i++) {
+    Port v = net_force_val(n, a);
+    if (v.node == a.node && v.port == a.port) break;
+    a = live(n, v) && n->tag[v.node] == DUP ? fan_walk_from(n, v, cross, (int64_t)n->nn) : v;
+  }
+  return a;
+}
 static inline Port fan_walk(Net *n, Port p, int cross) {
   int64_t lim = (int64_t)n->nn, h = 0;
   if (!live(n, p) || n->tag[p.node] != DUP) return p;
+  if (ffl_on) return fan_walk_follow(n, p, cross);                    /* (following: every fan entered is recorded) */
   if (p.port == 0) return fan_walk_from(n, p, cross, lim);
   Port a = net_descend(n, p, &h);
   if (live(n, a) && n->tag[a.node] == DUP && a.port != 0) return fan_walk_from(n, p, cross, lim);   /* (a ring of fans: walked as before) */
@@ -180,7 +231,7 @@ Port net_force_val(Net *n, Port p) {
     Port s = wr(n, p);
     if (lin_read_crossed) return p;                  /* (past a fan whose copies differ: see lin_read_at) */
     if (!n->dead[p.node]) {                         /* (the reduction it runs reads for itself, under no read's rule) */
-      int at = lin_read_at; lin_read_at = -1; net_force(n, p); lin_read_at = at;
+      int at = lin_read_at, fo = ffl_on; lin_read_at = -1; ffl_on = 0; net_force(n, p); lin_read_at = at; ffl_on = fo;
     }
     if (!n->dead[p.node]) return p;
     if (s.node < 0 || s.node >= n->nn || n->dead[s.node]) return p;
@@ -855,7 +906,9 @@ int net_spine_args(Net *n, Port argp, const int *doms, int ndoms, Val *vals, int
     if (!cons_layer(n, cur, &L)) break;
     if (L.layer != L_INDUCTIVE) break;
     int dom = doms[step < ndoms ? step : ndoms - 1];
+    int fmark = lin_fan_follow_mark();
     if (dec_arg(n, L.head, dom, &vals[argc])) argc++;
+    lin_fan_follow_cut(fmark);
     /* THE TAIL IS RE-READ FROM THE LIVE CELL: decoding a slot FORCES it, and a force can rebuild the
        very cell the walk is standing on (the list of a compiled closure is a chain of applications
        until something walks it).  Carrying the tail across the decode hands the next slot a port

@@ -108,9 +108,7 @@
 (define col_clear (\k (io_wait (ccall "linden_col_clear" nil) k)))
 (define col_box (\x0 (\y0 (\z0 (\x1 (\y1 (\z1 (\k (io_wait (ccall "linden_col_box" (l3.fc x0 (l3.fc y0 (l3.fc z0 (l3.fc x1 (l3.fc y1 (l3.fc z1 nil))))))) k)))))))))
 (define col_obj (\path (\k (io_wait (ccall "linden_col_obj" (cons path nil)) k))))
-; a mesh's triangles, built as for l3.mesh (l3.box, l3.sphere ...): what is drawn is solid.  Boxes a game computes go
-; in this way -- as one array -- and not as a list of col_box calls made by a recursion, whose operands each call's
-; copy holds and the effect runner cannot read
+; a mesh's triangles, built as for l3.mesh (l3.box, l3.sphere ...): what is drawn is solid -- many boxes in one call
 (define col_mesh (\g (\k (io_wait (ccall "linden_col_mesh" (l3.flist g 0)) k))))
 ; and its questions, pure (the world is built before the game runs): is the box (centre, half sizes) in anything;
 ; how far it can move along an axis (0 x, 1 y, 2 z), d at most; how far a ray goes (tmax if it meets nothing)

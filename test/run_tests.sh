@@ -367,6 +367,23 @@ else
   fail=$((fail+1)); echo "FAIL test/io_loop.sh"; cat "$IL_LOG"
 fi
 rm -f "$IL_LOG"
+# Tier 2.7951: effects a recursion makes (test/io_recursion.sh): world calls read their own copy's operands, and a
+# print's function continuation runs, compiled and on the net.
+IR_LOG=$(mktemp)
+if bash test/io_recursion.sh "$LIN_BIN" >"$IR_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/io_recursion.sh ($(tail -1 "$IR_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/io_recursion.sh"; cat "$IR_LOG"
+fi
+rm -f "$IR_LOG"
+# Tier 2.7952: lists as vectors in the function compiler (test/fn_flat.sh): the pass on, off and the net agree.
+FF_LOG=$(mktemp)
+if bash test/fn_flat.sh "$LIN_BIN" >"$FF_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 20)); echo "PASS test/fn_flat.sh ($(tail -1 "$FF_LOG"))"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_flat.sh"; cat "$FF_LOG"
+fi
+rm -f "$FF_LOG"
 
 # Tier 2.796: a loop's state kept resident between turns, written out to the net only on a hand-off
 # (test/loop_keep.sh).

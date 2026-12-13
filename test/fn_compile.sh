@@ -167,13 +167,14 @@ sites=$(LIN_FN_DEBUG=1 timeout 120 "$LIN_BIN" "$TMP/par.lin" 2>&1 >/dev/null | g
 # the three selectors below share one list, and each must leave it whole for the next.
 printf '%s\n' '(v3y (v3scale 2.0 (vec3 1.0 2.0 3.0)))' > "$TMP/shared.lin"
 [ "$(LIN_NO_SHRINK=1 timeout 120 "$LIN_BIN" "$TMP/shared.lin" 2>/dev/null)" = "=> 4" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL a shared block was consumed"; }
-# DESTINATION PASSING: a recursion that builds a cell around its own call is a loop, so a list far deeper than
+# DESTINATION PASSING (lists kept cells for the form's check: as vectors, the builders push instead -- the
+# answers are checked either way): a recursion that builds a cell around its own call is a loop, so a list far deeper than
 # any stack is mapped, filtered and appended -- and the answers are what the short lists give.
 printf '%s\n' '(ssum (sfilter (\x (eq (mod x 3) 0)) (smap (\x (add x 1)) (sappend (srange 0 3000000) (srange 0 3000000)))))' \
   '(slength (stake 2500000 (srange 0 3000000)))' '(ssum (smap (\x (mul x 2)) (srange 0 10)))' > "$TMP/dp.lin"
 dp=$(timeout 120 "$LIN_BIN" "$TMP/dp.lin" 2>/dev/null | tr '\n' ' ')
 [ "$dp" = "=> 3000003000000 => 2500000 => 90 " ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL destination passing: '$dp'"; }
-dn=$(LIN_FN_DEBUG=2 timeout 120 "$LIN_BIN" "$TMP/dp.lin" 2>&1 >/dev/null | grep -c "_d(int64_t \*dst")
+dn=$(LIN_FN_NOFLAT=1 LIN_FN_DEBUG=2 timeout 120 "$LIN_BIN" "$TMP/dp.lin" 2>&1 >/dev/null | grep -c "_d(int64_t \*dst")
 [ "$dn" -ge 1 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL no destination-passing form was written"; }
 # A CAPTURED VARIABLE is held by the inner function for every step of its loop: in the n-body benchmark the list
 # of bodies is read by each body's update while the map over that same list runs, so the map must not rebuild
@@ -224,8 +225,12 @@ pmok=1; for t in 2 3 7 8; do [ "$(timeout 120 "$LIN_BIN" -t $t "$TMP/pm.lin" 2>/
 sed 's/(srange 0 1003)/(srange 0 40)/' "$TMP/pm.lin" > "$TMP/pms.lin"   # (the net's own answer, on a list it can walk in time)
 pmn=$(LIN_FN_OFF=1 timeout 300 "$LIN_BIN" "$TMP/pms.lin" 2>/dev/null); pmc=$(timeout 120 "$LIN_BIN" -t 8 "$TMP/pms.lin" 2>/dev/null)
 [ -n "$pm1" ] && [ "$pmok" = 1 ] && [ -n "$pmn" ] && [ "$pmc" = "$pmn" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL parallel map: -t 1 '$pm1' widths agree $pmok; short list compiled '$pmc' net '$pmn'"; }
-pmd=$(LIN_FN_DEBUG=1 timeout 120 "$LIN_BIN" -t 4 "$TMP/pm.lin" 2>&1 >/dev/null | grep -c "maps its list in parallel")
+# (the cells' forms are checked with lists kept cells: with LISTS AS VECTORS the map's list is a vector, and its
+# elements are a loop of independent steps instead -- in parallel too)
+pmd=$(LIN_FN_NOFLAT=1 LIN_FN_DEBUG=1 timeout 120 "$LIN_BIN" -t 4 "$TMP/pm.lin" 2>&1 >/dev/null | grep -c "maps its list in parallel")
 [ "$pmd" -ge 1 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL no map was run in parallel"; }
+pmv=$(LIN_FN_DEBUG=1 timeout 120 "$LIN_BIN" -t 4 "$TMP/pm.lin" 2>&1 >/dev/null | grep -c "run in parallel\|maps its list in parallel")
+[ "$pmv" -ge 1 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL no map was run in parallel with lists as vectors"; }
 # A FIELD DECLARED bool is a condition: taken out of a block and used by `if`, it is compiled, not left to the net.
 printf '%s\n' '(datatype B (bb (n bool) (m num)))' \
   '(define h (\k (\a (if (eq k 0) a (h (sub k 1) (match a ((bb n m) (bb (not n) (add m 1)))))))))' \

@@ -549,6 +549,11 @@ extern int64_t lin_fan_ambiguous;
 extern int lin_fan_undecided;            /* the first un-chosen fan whose principal a crossing walk reached (-1: none) */
 void lin_fan_choose(int node, int port);  /* read the superposition at `node` as its copy `port` (1 or 2) */
 void lin_fan_unchoose_all(void);
+/* follow the copy a walk came down (src/io.c, FOLLOWING THE COPY A WALK CAME DOWN): on between begin and end */
+void lin_fan_follow_begin(void);
+void lin_fan_follow_end(void);
+int  lin_fan_follow_mark(void);
+void lin_fan_follow_cut(int mark);
 /* A READ THAT MUST NOT SPECULATE (src/io.c, CHOOSING A COPY).  `lin_read_at` is the level of the redex whose operands
    are being read (-1: no such read).  A crossing walk that reaches the principal of a fan nobody chose, from a fan
    whose sharing point does not enclose that level, sets `lin_read_crossed`, and the read forces nothing from then on:
