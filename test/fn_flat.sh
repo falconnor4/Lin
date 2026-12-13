@@ -8,7 +8,8 @@
 #   - a filter (a builder that pushes on one branch only), a map, a loop that rebuilds its list each turn;
 #   - a list the unit hands back (made cells again for the host), built by reversing onto an accumulator;
 #   - a list of lists: the rows are vectors, the outer list whatever the pass can prove.
-# And bench/spectralnorm.lin, whose rows are the case this was written for: its answer, its loops vectors.
+# And bench/spectralnorm.lin, whose rows are the case this was written for: its answer, its loops vectors; and
+# bench/nbody.lin, a list of records, compiled without a decline.
 set -u
 LIN_BIN="${1:-./lin}"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
@@ -57,5 +58,10 @@ got=$(timeout 300 "$LIN_BIN" bench/spectralnorm.lin 2>&1 | tail -1)
 if [ "$got" != "=> 784791279" ]; then echo "fn_flat: spectralnorm: got '$got'"; fail=1; else pass=$((pass+1)); fi
 v=$(LIN_FN_DEBUG=1 timeout 300 "$LIN_BIN" bench/spectralnorm.lin 2>&1 | grep -c 'LISTS AS VECTORS')
 if [ "$v" -lt 4 ]; then echo "fn_flat: spectralnorm: its rows were not made vectors ($v)"; fail=1; else pass=$((pass+1)); fi
+# A list of records is a guess the rest of the compiler refuses: bench/nbody.lin's bodies, read back from a vector as
+# numbers, are taken apart as Bodies.  The attempt is made again with the lists cells, and the unit is not declined.
+got=$(LIN_NATIVE_CACHE="$TMP/nb" LIN_FN_DEBUG=1 timeout 300 "$LIN_BIN" bench/nbody.lin 2>&1)
+if ! printf '%s\n' "$got" | grep -q '^=> -169267133$'; then echo "fn_flat: nbody: wrong answer"; fail=1; else pass=$((pass+1)); fi
+if printf '%s\n' "$got" | grep -q '^fn: declined: '; then echo "fn_flat: nbody: a unit was declined"; printf '%s\n' "$got" | grep '^fn: declined: '; fail=1; else pass=$((pass+1)); fi
 echo "fn_flat: $pass checks passed"
 exit $fail

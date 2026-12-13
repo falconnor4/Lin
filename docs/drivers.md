@@ -344,7 +344,10 @@ A list that is used any other way stays cells: held by a constructor or a
 closure, compared whole, handed to a function that keeps it, or one of two list
 datatypes in the same unit. The decision is per parameter and per result, made
 until nothing changes (`LIN_FN_DEBUG=3` prints each list that stayed cells and
-why), and the pass does nothing when no list qualifies.
+why), and the pass does nothing when no list qualifies. A vector's elements are
+read back as numbers, so a list of records the program takes apart (`bench/nbody.lin`'s
+bodies) can make the rest of the compiler refuse the unit: it is then compiled
+again with its lists as cells, and only that attempt's declines are reported.
 
 `bench/spectralnorm.lin` is the case it was written for. Its vectors are rows of
 1000 floats, each read by 1000 row sums:

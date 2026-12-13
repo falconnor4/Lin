@@ -368,10 +368,15 @@ static void decline_report(void) {
   if (nunits_cc) fprintf(stderr, "lin: compiled %d unit%s with the C compiler (%.0f ms; cached, so the next run skips this)\n", nunits_cc, nunits_cc == 1 ? "" : "s", cc_ms);
 }
 static void declined(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* (LISTS AS VECTORS is a guess the rest of the compiler may refuse -- a vector's words read back as numbers where
+   the program takes a record apart, bench/nbody.lin's bodies.  An attempt that made lists vectors and declined is
+   made again with them cells, and only that attempt's declines are the unit's: the first is said at level 3) */
+static int fl_did, fl_noflat;
 static void declined(const char *fmt, ...) {
   va_list ap; va_start(ap, fmt); int len = vsnprintf(NULL, 0, fmt, ap); va_end(ap);
   char *why = malloc((size_t)len + 1); if (!why) return;
   va_start(ap, fmt); vsnprintf(why, (size_t)len + 1, fmt, ap); va_end(ap);
+  if (fl_did && !fl_noflat) { if (dbg > 2) DBG("[flat: with lists as vectors the unit declines (%s): again with cells]\n", why); free(why); return; }
   DBG("declined: %s\n", why);
   if (rep < 0) { const char *r = getenv("LIN_FN_REPORT"); rep = r && r[0] && r[0] != '0'; if (rep) atexit(decline_report); }
   if (!rep) { free(why); return; }
@@ -5572,6 +5577,7 @@ static Expr *fl_rv(Expr *e, int g) {
 }
 static void flat_lists(Expr **entry) {
   fl_conv = -1;
+  if (fl_noflat) return;
   if (!nfun || !vop_ok()) { if (dbg > 2) DBG("[flat: no vectors in this unit]\n"); return; }
   fl_dt = NULL; fl_nil = fl_cons = NULL;
   if (dbg > 3) { for (int i = 0; i < nfun; i++) { DBG("[flat f%d (arity %d):]\n", i, funs[i].arity); ex_dump(funs[i].body, 1); } }
@@ -5606,6 +5612,7 @@ static void flat_lists(Expr **entry) {
     any |= fl_r[g];
   }
   if (!any) return;
+  fl_did = 1;
   /* every flat parameter must be a list: one some match takes apart as one, or one handed on to such */
   int nidx = 0, nacc = 0;
   for (int g = 0; g < nfun; g++) { int extra = fl_b[g] && fl_r[g]; for (int k = 0; k < fl_ar0[g]; k++) extra += fl_p[g][k];
@@ -5772,6 +5779,8 @@ static int gen_defer(uint64_t g) {                  /* 1: a unit like this one w
 static Compiled *compile_fn_ex2(Net *n, int F, const Port *aports, const int *anum) {
   vop_used = 0;
   Compiled *r = compile_fn_ex1(n, F, aports, anum);
+  if (!r && fl_did && !gen_deferred) { fl_noflat = 1; vop_used = 0; r = compile_fn_ex1(n, F, aports, anum); fl_noflat = 0; }   /* (see declined) */
+  fl_did = 0;
   if (!r && vop_used && !vop_off && !gen_deferred) { vop_off = 1; r = compile_fn_ex1(n, F, aports, anum); vop_off = 0; }   /* (see OWNED VECTORS) */
   kt_on = 0;
   if (!r) kt_n = 0;                                  /* (the table is the unit's that compiled: its call reads it) */
@@ -5793,6 +5802,7 @@ static Compiled *compile_fn_ex(Net *n, int F, const Port *aports, const int *anu
   return compile_fn_ex2(n, F, aports, anum);
 }
 static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *anum) {
+  fl_did = 0;
   N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
   kt_on = aports && (lin_io_looping || kt_force) && !getenv("LIN_FN_NO_KT"); kt_n = 0;
   /* a one-time compile: the budget only stops an evaluation that does not end */
