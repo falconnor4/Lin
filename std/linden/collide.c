@@ -20,7 +20,9 @@
    and the building calls (effects):
      linden_col_clear                       an empty world
      linden_col_box x0 y0 z0 x1 y1 z1       a box
-     linden_col_obj path                    an .obj's triangles (v and f lines; in the game's frame) */
+     linden_col_obj path                    an .obj's triangles (v and f lines; in the game's frame)
+     linden_col_mesh v[8n]                  a mesh's triangles, its vertices as linden_mesh takes them (x y z
+                                            nx ny nz u v, three a triangle): what a game draws, solid */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +35,7 @@ static int64_t bits_of(double d) { int64_t w; memcpy(&w, &d, 8); return w; }
 
 static float *boxes; static int nbox, cbox;                 /* 6 a box: lo, hi */
 static float *tri; static int ntri, ctri;                   /* 9 a triangle */
+static int nscene;                                          /* of them, a scene mesh's (below: A SCENE'S MESH) */
 /* the triangles' grid: each cell lists the triangles whose box reaches it */
 static float tg_cell = 2.0f; static float tg_lo[3]; static int tg_n[3]; static int *tg_start, *tg_list; static int tg_ok;
 /* the cells */
@@ -45,7 +48,7 @@ static int grow(void **p, int *cap, int want, size_t sz) {
   *p = q; *cap = c; return 1;
 }
 
-void col_clear(void) { nbox = 0; ntri = 0; tg_ok = 0; free(cells); cells = NULL; cg_on = 0; }
+void col_clear(void) { nbox = 0; ntri = 0; nscene = 0; tg_ok = 0; free(cells); cells = NULL; cg_on = 0; }
 int col_add_box(const float lo[3], const float hi[3]) {
   if (!grow((void **)&boxes, &cbox, nbox + 1, sizeof *boxes * 6)) return 0;
   float *b = boxes + nbox * 6;
@@ -53,21 +56,25 @@ int col_add_box(const float lo[3], const float hi[3]) {
   nbox++; return 1;
 }
 static void tg_build(void);
-int col_add_tris(const float *t, int n) {
+/* A SCENE'S MESH and A PIECE'S MESH.  A collision mesh an artist made for the scene (an .obj, a pack's own) covers what
+   the worked-out cells cover, better, and they step aside for it; a mesh the game places as a piece of the level (its
+   development boxes, l3.col_mesh) stands beside them, and the cells stay. */
+static int add_tris(const float *t, int n, int scene) {
   if (n <= 0) return 1;
   if (!grow((void **)&tri, &ctri, ntri + n, sizeof *tri * 9)) return 0;
   memcpy(tri + (size_t)ntri * 9, t, sizeof *tri * 9 * (size_t)n);
   ntri += n; tg_build();                           /* (built here, not at the first question: questions may be asked at once, from threads) */
-  cg_on = 0;                                       /* (a mesh made by hand: the worked-out cells step aside) */
+  if (scene) { nscene += n; cg_on = 0; }
   return 1;
 }
+int col_add_tris(const float *t, int n) { return add_tris(t, n, 1); }
 int col_set_cells(const uint8_t *bits, const int n[3], const float lo[3], float cell) {
   size_t nb = ((size_t)n[0] * n[1] * n[2] + 7) / 8;
   uint8_t *c = malloc(nb ? nb : 1); if (!c) return 0;
   memcpy(c, bits, nb);
   free(cells); cells = c;
   memcpy(cg_n, n, sizeof cg_n); memcpy(cg_lo, lo, sizeof cg_lo); cg_cell = cell;
-  cg_on = ntri == 0;
+  cg_on = nscene == 0;
   return 1;
 }
 
@@ -286,6 +293,15 @@ int col_call(const char *fn, int argc, const int64_t *a, int64_t *out, int *outk
     if (argc < 6) return 0;
     float lo[3] = { fb(a[0]), fb(a[1]), fb(a[2]) }, hi[3] = { fb(a[3]), fb(a[4]), fb(a[5]) };
     *out = col_add_box(lo, hi); *outkind = 1; return 1;
+  }
+  if (!strcmp(fn, "col_mesh")) {                   /* a mesh's vertices as l3.mesh takes them, 8 floats each, 3 a triangle */
+    int nt = argc / 24;
+    float *t = malloc(sizeof *t * 9 * (size_t)(nt ? nt : 1));
+    if (!t) return 0;
+    for (int i = 0; i < nt; i++) for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++)
+      t[i * 9 + c * 3 + k] = fb(a[i * 24 + c * 8 + k]);
+    *out = add_tris(t, nt, 0) ? nt : 0; *outkind = 1;
+    free(t); return 1;
   }
   if (!strcmp(fn, "col_obj")) {
     if (argc < 1 || !a[0]) return 0;
