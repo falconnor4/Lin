@@ -3674,8 +3674,9 @@ static int compile_body_spec(int G, Env *outer, V **known) {
   int ar = fun_params(G, params, N_OF(params), &body);
   for (int i = 0; i < nfun; i++) if (funs[i].lam == G && known_eq(funs[i].known, known, ar)) return i;
   /* (the net holds one copy of a definition per use, so a program applying a library function in five places
-     reaches five copies of everything under it; the bound is against mutual recursion re-copying for ever) */
-  if (nfun >= 4 * LIN_INT_BITS) { fail("too many functions in one unit"); return -1; }
+     reaches five copies of everything under it -- the copies are merged once all are compiled (dedup_funs), so a
+     big program passes hundreds of them; the bound is against mutual recursion re-copying for ever) */
+  if (nfun >= 64 * LIN_INT_BITS) { fail("too many functions in one unit"); return -1; }
   if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
   int fid = nfun++; funs[fid].lam = G; funs[fid].body = NULL; funs[fid].strict = ~0u; funs[fid].pnode = NULL;
   funs[fid].outer = outer; funs[fid].known = NULL;
