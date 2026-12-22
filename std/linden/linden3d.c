@@ -940,6 +940,22 @@ static void splat_light(void *ctx, int i) {
   Cloud *c = ctx; int e = (i + 1) * SCHUNK < c->n ? (i + 1) * SCHUNK : c->n;
   for (int k = i * SCHUNK; k < e; k++) c->s[k].irr = lf_irradiance(c->s[k].p, c->s[k].n);
 }
+/* what the frame's point lights give a splat, with a mesh's falloff.  A captured splat's normal has no side to it
+   (two: lit from either), since a splat's thinnest axis points either way. */
+static V3 splat_lamps(V3 p, V3 n, int two) {
+  V3 e = v3(0, 0, 0);
+  for (int i = 0; i < nlights; i++) {
+    const PLight *L = &lights[i];
+    V3 d = vsub(L->p, p); float d2 = vdot(d, d), r2 = L->r * L->r;
+    if (d2 >= r2) continue;
+    float nl = vdot(n, d) / fmaxf_(sqrtf(d2), 1e-4f);
+    if (two) nl = fabsf(nl);
+    if (nl <= 0) continue;
+    float f = 1 - (d2 * d2) / (r2 * r2);
+    e = vadd(e, vmul(L->c, nl * f * f / (d2 + 1)));
+  }
+  return e;
+}
 static void splat_project(void *ctx, int j) {
   (void)ctx;
   const Cloud *c = &clouds[spj[j].cloud];
@@ -984,6 +1000,12 @@ static void splat_project(void *ctx, int j) {
       o->r = untone_of(s->alb.x + w[0] * vd.x + w[1] * vd.y + w[2] * vd.z);
       o->g = untone_of(s->alb.y + w[3] * vd.x + w[4] * vd.y + w[5] * vd.z);
       o->b = untone_of(s->alb.z + w[6] * vd.x + w[7] * vd.y + w[8] * vd.z);
+      if (nlights) {             /* a lamp lights what was captured: the captured colour is taken for the surface's */
+        V3 e = splat_lamps(s->p, s->n, 1);
+        o->r += fmaxf_(s->alb.x + w[0] * vd.x + w[1] * vd.y + w[2] * vd.z, 0) * e.x;
+        o->g += fmaxf_(s->alb.y + w[3] * vd.x + w[4] * vd.y + w[5] * vd.z, 0) * e.y;
+        o->b += fmaxf_(s->alb.z + w[6] * vd.x + w[7] * vd.y + w[8] * vd.z, 0) * e.z;
+      }
       o->op = s->op;
       continue;
     }
@@ -991,6 +1013,7 @@ static void splat_project(void *ctx, int j) {
     V3 irr = lf.on ? s->irr : hemi_irradiance(s->n);
     float ndl = vdot(s->n, view.sun_dir);
     if (ndl > 0) { float sh_ = smap ? shadow_at(s->p, s->n) : 1; irr = vadd(irr, vmul(view.sun_col, ndl * sh_)); }
+    if (nlights) irr = vadd(irr, splat_lamps(s->p, s->n, 0));
     V3 col = vmulv(s->alb, irr);
     if (view.fog > 0) {
       float dist = sqrtf(vdot(q, q)), f = expf(-view.fog * dist);

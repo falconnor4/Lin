@@ -407,6 +407,10 @@ walls, and a mesh cube circling them.
   is computed once and kept until the field is baked again. The sun's part is
   computed every frame through the shadow map, so a moving mesh shadows the
   splats. Meshes are lit by the same light field.
+  A frame's point lights (`l3.light`) light splats too, with the falloff they
+  have on meshes, so a muzzle flash or a lamp carried past is seen on the world.
+  A captured splat takes its captured colour for the surface's, and is lit from
+  either side (its normal has none). Lamps cast no shadows and do not bounce.
 * **Shadows of the splat world.** The sun's map needs triangles, so the splat
   world casts through stand-in meshes drawn with material `-2` (`l3.shadow`): only
   the sun's map sees them. The light field is baked from the same boxes.

@@ -5,7 +5,8 @@
 ; still, and each is lit once by the light field and every frame by the sun, through its
 ; shadow map.  The sun's map sees the walls as meshes that are never drawn (l3.shadow),
 ; so the walls shadow the ground; the light field is baked from the same boxes.  The
-; cube that circles is a mesh, lit by that light field -- and it shadows the splats.
+; cube that circles is a mesh, lit by that light field -- and it shadows the splats.  It carries a lamp (l3.light),
+; which lights the splats and the cube as it goes.
 ;
 ;   Run (from the repository root):  make linden && ./lin examples/linden/splatyard.lin
 ;   Headless, for a check:           LINDEN_HEADLESS=1 LINDEN_FRAMES=4 LINDEN_PPM=s.ppm LINDEN_STATS=1 ./lin ...
@@ -60,7 +61,8 @@
     (l3.splats_at 0
     (l3.splats_at 1
     (l3.draw 0 -1 (fmul 3.0 (fsin a)) 1.0 (fmul 3.0 (fcos a)) a 0.3 0.0 1.0
-    (l3.render 0 0 0 0 nil)))))))))))))))
+    (l3.light (fmul 3.0 (fsin a)) 1.6 (fmul 3.0 (fcos a)) 40.0 6.0 0.5 5.0
+    (l3.render 0 0 0 0 nil))))))))))))))))
 
 (define update (\t (\keys (add t 1))))
 
