@@ -334,7 +334,7 @@ static Net *N; static int64_t fuel; static int failed;
 static int64_t ctx_fails;   /* failures that depend on where a value is read, not on the value (see markers) */
 /* THE UNIT: every function this compilation reaches.  funs[0] is the one being called; a call to another
    recursive function (a `Y G` met while evaluating) compiles G as funs[k], once per node. */
-typedef struct { int lam, arity; Expr *body; unsigned strict; Expr **pnode; struct V **known; struct Env *outer; } Fun;   /* pnode: each parameter's node */
+typedef struct { int lam, arity; Expr *body; unsigned strict; Expr **pnode; struct V **known; struct Env *outer; unsigned bools; } Fun;   /* pnode: each parameter's node */
 /* known: a FUNCTION-VALUED parameter this copy is specialised to (NULL: a parameter like any other) -- see spec_call */
 static Fun *funs; static int nfun, funcap;
 /* A SPECULATIVE read that fails leaves the functions it began half-built.  They are not handed their numbers
@@ -444,7 +444,7 @@ static Expr *to_expr(V *v);
 static Expr *ffi_expr(V *v);
 /* An `_op` head: \x. ((\k. B) x) with k unused, applied to its operand list (code, a, b). */
 static int compile_body(int G, Env *outer);
-static int compile_body_spec(int G, Env *outer, V **known);
+static int compile_body_spec(int G, Env *outer, V **known, unsigned bools);
 static V *fix_call(int G, Env *genv, int target, Lz **args, int nargs);
 static int fun_arity(int G);
 static int is_y(const Net *n, int h);
@@ -2558,7 +2558,7 @@ static void pl_arg(Buf *b, int i, const char *st, const char *hd, const char *ix
 }
 static int emit_region(Buf *b, Buf *pre, const Expr *e, int par, int budget);
 static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per unit into `pre` */
-  if (pl_done[f]) return 1;
+  if (pl_done[f]) return pl_done[f] == 1;   /* (one that failed stays failed: its callers were written before its text) */
   pl_done[f] = 1;
   const PL *L = &plinfo[f]; int ar = funs[f].arity, ok = 1, se = emitting; emitting = f;
   const Expr *G = L->G, *Gw = L->Gw ? L->Gw : G; int na = L->nin; const Expr *const *GA = L->in; int inplace = G->op != E_CALL;
@@ -2714,6 +2714,7 @@ static int pl_emit(Buf *pre, int f, int budget) {    /* fN_pl, written once per 
   ok = ok && emit_region(&w, pre, L->step->args[L->acc], 0, budget - 1);
   Gx->var = sv; Gx->vscope = ss; if (L->Gname) ((Expr *)L->Gname)->var = -1;
   put(&w, ";\n  }\n  free(st); free(g);\n  return acc;\n}\n");
+  if (!ok) pl_done[f] = 2;
   put(pre, "%s", w.s); free(w.s); free(md); free(col); free(cs); PL_MODES_BACK();
   emitting = se;
   return ok;
@@ -2913,7 +2914,7 @@ static void vl_tail(const Expr *e, int depth) {     /* mark the walks that are t
 static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
   int tp = tailpos; tailpos = 0;
   if (budget <= 0) return 0;
-  if ((e->op == E_DUP || e->op == E_AFTER || e->op == E_DROP) && bound(e)) { put(b, tp ? "LIN_SET(dst, v%d)" : "v%d", e->var); return 1; }   /* (a value standing for itself: pl_emit) */
+  if ((e->op == E_DUP || e->op == E_AFTER || e->op == E_DROP || e->op == E_LET || e->op == E_SPEC) && bound(e)) { put(b, tp ? "LIN_SET(dst, v%d)" : "v%d", e->var); return 1; }   /* (a value standing for itself: pl_emit) */
   if (e->op == E_LET && par && emitting == -1 && !let_chain) {   /* (the entry's bindings: THE ENTRY'S LOOPS, STARTED EARLY) */
     int n = 0; const Expr *body = e;
     int cap = 8; const Expr **lets = malloc(sizeof *lets * (size_t)cap);
@@ -3314,8 +3315,10 @@ static int run_cc(const char *src, const char *so, const char *opt) {
    on bench/fasta.lin's 75 KB unit, 1.1 s at -O3, 0.46 s at -O1.  So the first run compiles at -O1, loads that,
    and leaves a detached process compiling -O3 into the cache, where every later run finds it.  The two levels
    compute the same values -- arithmetic wraps by definition (std/runtime/i64.h), floats are strict IEEE with
-   contraction off -- so the tier only changes how fast the answer comes.  LIN_FN_TIER=0 compiles -O3 at once. */
+   contraction off -- so the tier only changes how fast the answer comes.  LIN_FN_TIER=0 compiles -O3 at once;
+   LIN_FN_TIER=1 stays at -O1 (no process left compiling behind the program). */
 static int tier_on(void) { const char *t = getenv("LIN_FN_TIER"); return !(t && t[0] == '0'); }
+static int tier_up(void) { const char *t = getenv("LIN_FN_TIER"); return !(t && t[0] == '1'); }
 static void run_cc_detached(const char *src, const char *so) {
   pid_t pid = fork();
   if (pid < 0) return;
@@ -3435,7 +3438,7 @@ static Compiled *compile_src(const char *src, int ar, int kind, Shape res) {
         /* (the -O1 object is the cache's at once, so the next run -- the program cache included -- finds a unit
            whether or not the -O3 one has replaced it yet; the replacement is a rename, never a partial file) */
         if (run_cc(c, so, "-O1")) hnd = dlopen(so, RTLD_NOW | RTLD_LOCAL);
-        if (hnd) run_cc_detached(c, so);
+        if (hnd && tier_up()) run_cc_detached(c, so);
       }
       if (!hnd && run_cc(c, so, "-O3")) hnd = dlopen(so, RTLD_NOW | RTLD_LOCAL);
     }
@@ -3570,6 +3573,14 @@ static int fun_eq(V *a, V *b) {
 }
 /* Is v a function (and not data, a number, a boolean or an FFI call -- all of which are lambdas too)?  Asked
    speculatively: reading it as a number applies it to markers, which must leave no trace in the unit. */
+/* `true` or `false` as the net holds them, `\a.\b.a` or `\a.\b.b` -- read without evaluating anything, so it can be
+   asked before a unit's body is compiled */
+static int bool_const_port(const Net *n, Port p) {
+  Port a = dhop(n, p); if (!is(n, a, LAM, 0)) return 0;
+  Port b = dhop(n, W(n, (Port){a.node, 2})); if (!is(n, b, LAM, 0)) return 0;
+  Port x = dhop(n, W(n, (Port){b.node, 2}));
+  return x.port == 1 && (x.node == a.node || x.node == b.node);
+}
 static int is_fun_value(V *v) {
   if (!v) return 0;
   if (v->k == V_FIX) return v->nargs == 0;
@@ -3584,6 +3595,19 @@ static int is_fun_value(V *v) {
   failed = 0; if (isf && ffi_expr(v)) isf = 0;
   failed = sf; fuel = sfu; fun_rollback(snf); (void)seid; fail_quiet--;
   return isf;
+}
+/* is v a condition: a comparison, a choice between conditions, or one of the two boolean constants? */
+static int is_bool_value(V *v) {
+  if (!v) return 0;
+  if (v->k == V_SYM) return v->e->kind == 3;
+  if (v->k != V_CLO || op_head(v->lam) || is_y(N, v->lam) || numeral_shape(N, (Port){v->lam, 0})) return 0;
+  { int nl = 0; Port q = (Port){v->lam, 0}, mb, mid; int ml;       /* (two binders, no constructor's marker) */
+    while (nl < N->nn && is(N, q, LAM, 0)) { nl++; q = dhop(N, W(N, (Port){q.node, 2})); }
+    if (nl != 2 || marker_app(q, &mb, &ml, &mid)) return 0; }
+  int sf = failed, snf = nfun, ok = 0; int64_t sfu = fuel; fail_quiet++;
+  const_bool(v, &ok); if (failed) ok = 0;
+  failed = sf; fuel = sfu; fun_rollback(snf); fail_quiet--;
+  return ok;
 }
 static int known_eq(V **a, V **b, int ar) {
   for (int i = 0; i < ar; i++) {
@@ -3669,24 +3693,30 @@ static void red_run(Buf *b, const Red *red, int data, const char *threads, const
 }
 
 /* Evaluate G = \self.\p1..\pk. body into the unit (specialised to `known`); its index, or -1. */
-static int compile_body_spec(int G, Env *outer, V **known) {
+static int is_bool_value(V *v);
+static int bool_const_port(const Net *n, Port p);
+/* `bools`: the parameters handed booleans.  A parameter is data until something says otherwise, and `if` on data
+   reads as a `match` on its constructor -- a boolean passed through a recursion was declined for it ("a value applied
+   to something that is not a branch", "a closure where a number belongs").  So the call says which are conditions,
+   and a copy is compiled for them. */
+static int compile_body_spec(int G, Env *outer, V **known, unsigned bools) {
   int params[sizeof(unsigned) * 8]; Port body;
   int ar = fun_params(G, params, N_OF(params), &body);
-  for (int i = 0; i < nfun; i++) if (funs[i].lam == G && known_eq(funs[i].known, known, ar)) return i;
+  for (int i = 0; i < nfun; i++) if (funs[i].lam == G && funs[i].bools == bools && known_eq(funs[i].known, known, ar)) return i;
   /* (the net holds one copy of a definition per use, so a program applying a library function in five places
      reaches five copies of everything under it -- the copies are merged once all are compiled (dedup_funs), so a
      big program passes hundreds of them; the bound is against mutual recursion re-copying for ever) */
   if (nfun >= 64 * LIN_INT_BITS) { fail("too many functions in one unit"); return -1; }
   if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
   int fid = nfun++; funs[fid].lam = G; funs[fid].body = NULL; funs[fid].strict = ~0u; funs[fid].pnode = NULL;
-  funs[fid].outer = outer; funs[fid].known = NULL;
+  funs[fid].outer = outer; funs[fid].known = NULL; funs[fid].bools = bools;
   if (known) { funs[fid].known = A(sizeof(V *) * (size_t)(ar ? ar : 1)); memcpy(funs[fid].known, known, sizeof(V *) * (size_t)ar); }
   funs[fid].arity = ar;
   if (ar == 0) { fail("a function with no parameters"); return -1; }
   Env *env = A(sizeof *env); env->lam = G; V *self = mkv(V_SELF); self->lam = fid; env->t = ready(self); env->next = outer; env->bar = 1;
   funs[fid].pnode = A(sizeof(Expr *) * (size_t)ar);
   for (int i = 0; i < ar; i++) {
-    Env *e = A(sizeof *e); e->lam = params[i]; V *s = mkv(V_SYM); s->e = mke(E_PARAM, 1); s->e->k = i; s->e->nargs = fid;
+    Env *e = A(sizeof *e); e->lam = params[i]; V *s = mkv(V_SYM); s->e = mke(E_PARAM, bools >> i & 1 ? 3 : 1); s->e->k = i; s->e->nargs = fid;
     funs[fid].pnode[i] = s->e;
     e->t = ready(known && known[i] ? known[i] : s); e->next = env; env = e;   /* a known function: itself */
   }
@@ -3697,7 +3727,7 @@ static int compile_body_spec(int G, Env *outer, V **known) {
   funs[fid].body = top;
   return fid;
 }
-static int compile_body(int G, Env *outer) { return compile_body_spec(G, outer, NULL); }
+static int compile_body(int G, Env *outer) { return compile_body_spec(G, outer, NULL, 0); }
 /* A full call of the recursive function G (closure genv): the copy its function arguments select (`target`, the
    copy making a self call, when they are its own), and the call over the rest. */
 static V *fix_call(int G, Env *genv, int target, Lz **args, int ar) {
@@ -3706,7 +3736,9 @@ static V *fix_call(int G, Env *genv, int target, Lz **args, int ar) {
     V *av = force(args[i]); if (!av) return NULL;
     if (is_fun_value(av)) { if (!known) known = A(sizeof(V *) * (size_t)ar); known[i] = av; }
   }
-  int fid = target >= 0 && known_eq(funs[target].known, known, ar) ? target : compile_body_spec(G, genv, known);
+  unsigned bools = 0;
+  for (int i = 0; i < ar && i < (int)(sizeof bools * 8); i++) if (!(known && known[i]) && is_bool_value(force(args[i]))) bools |= 1u << i;
+  int fid = target >= 0 && !(bools & ~funs[target].bools) && known_eq(funs[target].known, known, ar) ? target : compile_body_spec(G, genv, known, bools);
   if (fid < 0) return NULL;
   /* (the call's kind is its function's: a recursive predicate's result is a condition, and `if` on it picks a
      branch rather than taking data apart -- known once the body is, which it is unless this is a call of
@@ -5431,7 +5463,7 @@ static void fuse_lists(Expr **entry) {
     /* the fused function */
     if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
     int F = u.F = nfun++, ar = u.ap + u.ac - 1;
-    funs[F].lam = -1; funs[F].arity = ar; funs[F].strict = ~0u; funs[F].known = NULL; funs[F].outer = NULL; funs[F].body = NULL;
+    funs[F].lam = -1; funs[F].bools = 0; funs[F].arity = ar; funs[F].strict = ~0u; funs[F].known = NULL; funs[F].outer = NULL; funs[F].body = NULL;
     funs[F].pnode = A(sizeof(Expr *) * (size_t)(ar ? ar : 1));
     for (int i = 0; i < ar; i++) { Expr *q = mke(E_PARAM, 1); q->k = i; q->nargs = F; funs[F].pnode[i] = q; }
     fu_mp = calloc((size_t)fu_n + 1, sizeof *fu_mp); fu_mr = calloc((size_t)fu_n + 1, sizeof *fu_mr); fu_mc = calloc((size_t)fu_n + 1, sizeof *fu_mc);
@@ -5584,7 +5616,7 @@ static Expr *fl_to_vec(Expr *cells) {
   if (fl_conv < 0) {
     if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
     int C = fl_conv = nfun++;
-    funs[C].lam = -1; funs[C].arity = 2; funs[C].strict = 3u; funs[C].known = NULL; funs[C].outer = NULL;
+    funs[C].lam = -1; funs[C].bools = 0; funs[C].arity = 2; funs[C].strict = 3u; funs[C].known = NULL; funs[C].outer = NULL;
     funs[C].pnode = A(sizeof(Expr *) * 2);
     for (int i = 0; i < 2; i++) { Expr *q = mke(E_PARAM, i ? 5 : 5); q->k = i; q->nargs = C; funs[C].pnode[i] = hc(q); }
     Expr *l = funs[C].pnode[0], *acc = funs[C].pnode[1];
@@ -5910,8 +5942,11 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
   /* (the copy choices are the CALLEE's: its body is what the unit replaces nothing of.  The arguments and the context
      are the call site's, which may itself be shared between copies -- a value read there for one copy and folded
      into the shared call would be every copy's -- so they are read without them.) */
+  unsigned bools = 0;                                /* (the arguments that are `true` or `false`: see compile_body_spec) */
+  if (aports) for (int k = 0, ar = fun_arity(F); k < ar && k < (int)(sizeof bools * 8); k++)
+    if (!anum[k] && !(known && known[k]) && bool_const_port(N, aports[k])) bools |= 1u << k;
   xing_on = 1;
-  int body_ok = compile_body_spec(F, NULL, known) == 0;
+  int body_ok = compile_body_spec(F, NULL, known, bools) == 0;
   xing_on = 0;
   if (body_ok && !failed) {
     arity = funs[0].arity;
