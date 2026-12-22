@@ -540,6 +540,7 @@ whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
 |----------|--------|
 | `LIN_FN_OFF=1` | Disable the function compiler |
 | `LIN_FN_TIER=0` | Compile a new unit at `-O3` before running it, instead of `-O1` now and `-O3` in the background |
+| `LIN_FN_TIER=1` | Compile at `-O1` only: no background `-O3` compile |
 | `LIN_FN_DEBUG=1` | Print decisions and timings; `2` also prints the generated C |
 | `LIN_FN_REPORT=1` | At exit, summarise declined calls (place, count, reason) and C compile time; the same as `lin --explain` |
 | `LIN_FN_NO_KT=1` | Always write a call's constants as literals, building a unit per value (for comparison) |

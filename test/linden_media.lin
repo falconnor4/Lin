@@ -1,0 +1,11 @@
+; A SMALL PICTURE DRAWN LARGE, AND A RECORDED SOUND (test/linden_media.sh): four pixels drawn 64 x 36, and a
+; hundred samples of a square wave played.
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+
+(define pic (aset (aset (aset (aset (array 4 0) 0 16711680) 1 65280) 2 255) 3 16777215))
+(define wave (\i (\a (if (eq i (alen a)) a (wave (add i 1) (aset a i (if (lt (mod i 20) 10) 8000 (sub 0 8000))))))))
+(define snd (wave 0 (array 200 0)))
+(define draw (\s (linden.frame 64 36 (linden.image_scaled 0 0 64 36 2 2 pic (if (eq s 1) (linden.samples snd 22050 100 nil) nil)))))
+(define update (\s (\keys (add s 1))))
+(linden.game draw update 0)

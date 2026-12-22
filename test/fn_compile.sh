@@ -389,5 +389,19 @@ pvb=$(LIN_FN_STATS=1 timeout 120 "$LIN_BIN" -t 1 "$TMP/pv.lin" 2>&1 >/dev/null |
 printf '%s\n' '(define f (\n (\a (if (eq n 0) a (f (sub n 1) (add a (ccall "strlen" (cons "abc" nil))))))))' '(f 4 1)' > "$TMP/fc.lin"
 fc=$(timeout 120 "$LIN_BIN" "$TMP/fc.lin" 2>/dev/null); fcn=$(LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/fc.lin" 2>/dev/null)
 [ "$fc" = "=> 13" ] && [ "$fcn" = "$fc" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL foreign call in a unit: compiled '$fc', net '$fcn', want '=> 13'"; }
+# A BOOLEAN THROUGH A RECURSION, AND A BRANCH BETWEEN TWO LISTS: each was declined ("a closure where a number
+# belongs") -- a boolean parameter read as data, and a fold of independent steps that wrote no accumulator line.
+# Compiled here means compiled: the net's answer, and nothing declined.
+printf '%s\n' '(define go (\k (\flag (\acc (if (is_zero k) acc (go (sub k 1) (not flag) (if flag (add acc 2) (add acc 1))))))))' \
+  '(go 100 bool.true 0)' > "$TMP/bp.lin"
+printf '%s\n' '(define sum (\l (match l (nil 0) ((cons h t) (add h (sum t))))))' \
+  '(define a (\n (\r (cons 1 (cons n r)))))' '(define b (\n (\r (cons 2 (cons n (cons n r))))))' \
+  '(define loop (\i (\s (if (is_zero i) s (loop (sub i 1) (add s (sum (if (eq (mod i 2) 0) (a i nil) (b i nil)))))))))' \
+  '(loop 100 0)' > "$TMP/bl.lin"
+for c in "bp 150" "bl 7700"; do
+  set -- $c
+  got=$(LIN_FN_REPORT=1 timeout 120 "$LIN_BIN" "$TMP/$1.lin" 2>"$TMP/$1.err")
+  [ "$got" = "=> $2" ] && ! grep -q "declined" "$TMP/$1.err" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $1: '$got', want '=> $2' with nothing declined: $(grep -v '^ *$' "$TMP/$1.err" | tail -3)"; }
+done
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail

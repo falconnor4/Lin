@@ -431,13 +431,22 @@ static void draw_sprite(int64_t x, int64_t y, int64_t id, int64_t flags, int64_t
  * played; LINDEN_AUDIO=0 keeps it closed), the page's Web Audio in the browser, and headless a WAV file
  * (LINDEN_WAV=path) -- a frame's worth of samples a frame, so a scripted run sounds the same every time. */
 #define RATE 22050                       /* samples a second: enough for a beep's harmonics, and half the work */
-typedef struct { int wave; double f0, f1, ph; int64_t n, len; double vol; uint32_t lfsr; } Voice;
+typedef struct { int wave; double f0, f1, ph; int64_t n, len; double vol; uint32_t lfsr; int16_t *pcm; int64_t npcm; } Voice;   /* (wave 4: recorded samples, ph the place in them, f0 the step) */
 static Voice *voices; static int nvoices, cvoices;
 static int sound_used;
 static void sound_start(int64_t wave, int64_t f0, int64_t f1, int64_t ms, int64_t vol) {
   if (ms <= 0 || vol <= 0 || wave < 0 || wave > 3) return;
   if (nvoices == cvoices) { int c = cvoices ? cvoices * 2 : 8; Voice *t = realloc(voices, sizeof *t * (size_t)c); if (!t) return; voices = t; cvoices = c; }
-  voices[nvoices++] = (Voice){ (int)wave, (double)f0, (double)f1, 0, 0, ms * RATE / 1000, (vol > 100 ? 100 : vol) / 100.0, 0xACE1u };
+  voices[nvoices++] = (Voice){ (int)wave, (double)f0, (double)f1, 0, 0, ms * RATE / 1000, (vol > 100 ? 100 : vol) / 100.0, 0xACE1u, NULL, 0 };
+  sound_used = 1;
+}
+/* `12 rate vol n s0..sn-1` plays recorded samples: mono, -32768..32767, `rate` a second */
+static void sound_samples(int64_t rate, int64_t vol, const int64_t *s, int64_t n) {
+  if (rate <= 0 || vol <= 0 || n <= 0) return;
+  if (nvoices == cvoices) { int c = cvoices ? cvoices * 2 : 8; Voice *t = realloc(voices, sizeof *t * (size_t)c); if (!t) return; voices = t; cvoices = c; }
+  int16_t *pcm = malloc(sizeof *pcm * (size_t)n); if (!pcm) return;
+  for (int64_t i = 0; i < n; i++) pcm[i] = (int16_t)(s[i] > 32767 ? 32767 : s[i] < -32768 ? -32768 : s[i]);
+  voices[nvoices++] = (Voice){ 4, (double)rate / RATE, 0, 0, 0, (int64_t)((double)n * RATE / (double)rate), (vol > 100 ? 100 : vol) / 100.0, 0, pcm, n };
   sound_used = 1;
 }
 static void sound_mix(int16_t *out, int n) {
@@ -446,6 +455,11 @@ static void sound_mix(int16_t *out, int n) {
     for (int v = 0; v < nvoices; v++) {
       Voice *o = &voices[v];
       if (o->n >= o->len) continue;
+      if (o->wave == 4) {                            /* recorded: between the two samples around the place */
+        int64_t i = (int64_t)o->ph; double u = o->ph - (double)i;
+        double a = i < o->npcm ? o->pcm[i] : 0, b = i + 1 < o->npcm ? o->pcm[i + 1] : a;
+        s += (a + (b - a) * u) / 32768.0 * o->vol; o->ph += o->f0; o->n++; continue;
+      }
       double t = (double)o->n / (double)o->len, f = o->f0 + (o->f1 - o->f0) * t, ph = o->ph, w;
       switch (o->wave) {
         case 0: w = ph < 0.5 ? 1 : -1; break;
@@ -462,7 +476,7 @@ static void sound_mix(int16_t *out, int n) {
     if (s > 1) s = 1; else if (s < -1) s = -1;
     out[k] = (int16_t)(s * 32767);
   }
-  int m = 0; for (int v = 0; v < nvoices; v++) if (voices[v].n < voices[v].len) voices[m++] = voices[v];
+  int m = 0; for (int v = 0; v < nvoices; v++) if (voices[v].n < voices[v].len) voices[m++] = voices[v]; else free(voices[v].pcm);
   nvoices = m;
 }
 
@@ -491,6 +505,23 @@ static int render(int argc, const int64_t *a) {
         for (int64_t x = 0; x < w; x++) { int64_t xx = x0 + x; if (xx >= 0 && xx < W) fb[yy * W + xx] = (uint32_t)a[i + y * w + x]; }
       }
       i += (int)(w * h); continue;
+    }
+    if (op == 11) {                                 /* (an image drawn at dw x dh: the nearest of its pixels) */
+      if (i + 6 > argc) break;
+      int64_t x0 = a[i], y0 = a[i + 1], dw = a[i + 2], dh = a[i + 3], sw = a[i + 4], sh = a[i + 5]; i += 6;
+      if (sw < 0 || sh < 0 || (sw && sh > (argc - i) / sw)) break;
+      if (sw && sh && dw > 0 && dh > 0 && x0 < W && y0 < H && x0 > -dw && y0 > -dh)
+        for (int64_t y = y0 < 0 ? -y0 : 0; y < dh && y0 + y < H; y++) {
+          const int64_t *row = a + i + (int64_t)((__int128)y * sh / dh) * sw;   /* (any dw, dh: the product is wide) */
+          for (int64_t x = x0 < 0 ? -x0 : 0; x < dw && x0 + x < W; x++) fb[(y0 + y) * W + x0 + x] = (uint32_t)row[(int64_t)((__int128)x * sw / dw)];
+        }
+      i += (int)(sw * sh); continue;
+    }
+    if (op == 12) {
+      if (i + 3 > argc) break;
+      int64_t rate = a[i], vol = a[i + 1], n = a[i + 2]; i += 3;
+      if (n < 0 || n > argc - i) break;
+      sound_samples(rate, vol, a + i, n); i += (int)n; continue;
     }
     if (op >= 16) {                                 /* the 3D view (linden3d.c) */
       int n3 = r3d_len(op);

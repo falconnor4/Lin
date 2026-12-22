@@ -9,6 +9,8 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <sys/resource.h>
+#include <unistd.h>
+#include <signal.h>
 #ifdef _OPENMP
 #include <omp.h>
 static inline void set_omp_th(int t) { if (t > 0) omp_set_num_threads(t); }
@@ -16,11 +18,51 @@ static inline void set_omp_th(int t) { if (t > 0) omp_set_num_threads(t); }
 static inline void set_omp_th(int t) { (void)t; }
 #endif
 
-static void bump_stack(void) {
+/* Past even that, it says what happened: the handler runs on a stack of its own (the one that ran out cannot). */
+#ifdef __EMSCRIPTEN__
+static void stack_watch(void) {}
+#else
+static char *stack_top; static size_t stack_room;
+static void stack_fault(int sig, siginfo_t *si, void *ctx) {
+  (void)ctx;
+  char *at = si->si_addr;
+  if (at < stack_top && (size_t)(stack_top - at) < stack_room + (1UL << 24)) {
+    static const char msg[] = "Error: stack overflow: the program nests too deeply (a term or a recursion deeper than the stack; "
+                              "`ulimit -Hs` caps it at most 1 GB)\n";
+    if (write(2, msg, sizeof msg - 1) < 0) _exit(1);
+    _exit(1);
+  }
+  signal(sig, SIG_DFL);                              /* (some other fault: take it as it was) */
+}
+static void stack_watch(void) {
+  static char alt[1 << 16]; char here;
   struct rlimit rl;
-  if (!getrlimit(RLIMIT_STACK, &rl)) {
-    rl.rlim_cur = (rl.rlim_max != RLIM_INFINITY && (1L << 30) > rl.rlim_max) ? rl.rlim_max : (1L << 30);
-    setrlimit(RLIMIT_STACK, &rl);
+  if (getrlimit(RLIMIT_STACK, &rl) || rl.rlim_cur == RLIM_INFINITY) return;
+  stack_top = &here; stack_room = rl.rlim_cur;
+  stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
+  struct sigaction sa; memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = stack_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  if (!sigaltstack(&ss, NULL)) sigaction(SIGSEGV, &sa, NULL);
+}
+#endif
+/* A DEEP PROGRAM NEEDS A DEEP STACK: the reader and every pass over a term recurse with its nesting, a list literal's
+   included.  Raising the limit here is not enough on Linux -- the kernel fixes the room below the main stack at exec,
+   from the limit then, so a process started under the usual 8 MB stops near 128 MB whatever it sets later (a bare
+   segfault).  So it starts itself again, once, under the raised limit (which the new process already has: no loop). */
+static void bump_stack(char **argv) {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_STACK, &rl)) return;
+  rlim_t want = 1UL << 30;
+  if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max) want = rl.rlim_max;
+  if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
+    rl.rlim_cur = want;
+    if (!setrlimit(RLIMIT_STACK, &rl)) {
+#ifdef __linux__
+      execv("/proc/self/exe", argv);                 /* (on failure, carry on with what there is) */
+#else
+      (void)argv;
+#endif
+    }
   }
 }
 
@@ -167,18 +209,35 @@ static void occ_enter(Term *b) {                     /* b's name now means b (un
 static void occ_pop(void) { OccBind *e = &occ_st[--occ_sp]; occ_slot(e->b->name)->top = e->prev; }
 static Term *occ_binder(const char *nm) { int i = occ_slot(nm)->top; return i >= 0 ? occ_st[i].b : NULL; }
 enum { OCC_MANY = 255 };                             /* (a count past what a byte holds: "many", never decremented) */
-static void occ_walk(Term *t) {
-  for (; t; t = t->r) {                              /* (the right spine iteratively, as everywhere here) */
-    if (t->type == TVAR) { if (t->name[0]) { Term *b = occ_binder(t->name); if (b && b->occ < OCC_MANY) b->occ++; } return; }
-    if (t->type == TLAM && t->name[0]) { t->occ = 1; occ_enter(t); occ_walk(t->l); occ_pop(); return; }
-    occ_walk(t->l);                                  /* (a let's value means the enclosing names) */
-    if (t->type == TLET && t->name[0]) { t->occ = 1; occ_enter(t); occ_walk(t->r); occ_pop(); return; }
+/* ...and it marks every subterm that names nothing outside itself (a list literal's rest, say).  Such a term holds
+   no variable to substitute for and no free name a binder could capture, so shrinking need not look inside it: looking
+   made a constant list quadratic in its length, every cell's beta walking all the cells after it.  Returns the
+   outermost binder (its place on the stack) named from within: OCC_IN none, -1 a name no binder here owns. */
+#define OCC_IN INT_MAX
+static int occ_walk(Term *t) {
+  if (!t) return OCC_IN;
+  int lo = OCC_IN, depth = occ_sp;
+  if (t->type == TVAR) {
+    if (!t->name[0]) return OCC_IN;
+    int i = occ_slot(t->name)->top;
+    if (i >= 0 && occ_st[i].b->occ < OCC_MANY) occ_st[i].b->occ++;
+    t->closed = 0; return i;
   }
+  if (t->type == TLAM && t->name[0]) { t->occ = 1; occ_enter(t); lo = occ_walk(t->l); occ_pop(); if (lo >= depth) lo = OCC_IN; }
+  else {
+    lo = occ_walk(t->l);                             /* (a let's value means the enclosing names) */
+    int named = t->type == TLET && t->name[0], r;
+    if (named) { t->occ = 1; occ_enter(t); }
+    r = occ_walk(t->r);
+    if (named) { occ_pop(); if (r >= depth) r = OCC_IN; }
+    if (r < lo) lo = r;
+  }
+  t->closed = lo == OCC_IN; return lo;
 }
 /* A term shrinking DROPS (an argument nobody uses, a dead let's value): the binders its names meant lose those
    uses, so a let used only inside it is seen to be dead too.  `shrink` keeps the binders in scope as it goes. */
 static void occ_drop(Term *t) {
-  for (; t; t = t->r) {
+  for (; t && !t->closed; t = t->r) {
     if (t->type == TVAR) { if (t->name[0]) { Term *b = occ_binder(t->name); if (b && b->occ > 1 && b->occ < OCC_MANY) b->occ--; } return; }
     if (t->type == TLAM && t->name[0]) { occ_enter(t); occ_drop(t->l); occ_pop(); return; }
     occ_drop(t->l);
@@ -212,7 +271,7 @@ static void sp_put(SpTab *T, const char *nm, int ix) {
 }
 static int shrink_protocol(const char *x);
 static void sp_names(const Term *t, SpTab *C, int *n) {   /* every name an argument mentions (a superset of its free ones) */
-  for (; t; t = t->r) {
+  for (; t && !t->closed; t = t->r) {
     /* (never a protocol binder's name: those occurrences are bound inside the argument, and renaming an `_op`
        binder elsewhere would take its head out of the protocol -- it would be beta-reduced like any lambda) */
     if (t->name && t->name[0] && (t->type == TVAR) && !shrink_protocol(t->name) && *n < SP_SLOTS / 2 && sp_find(C, t->name) < 0) { sp_put(C, t->name, 0); (*n)++; }
@@ -245,18 +304,18 @@ static void ns_put(NameSet *S, const char *nm) {
   S->nm[j] = nm; S->n++;
 }
 static void ns_names(const Term *t, NameSet *S) {   /* as sp_names, unbounded */
-  for (; t; t = t->r) {
+  for (; t && !t->closed; t = t->r) {
     if (t->name && t->name[0] && t->type == TVAR && !shrink_protocol(t->name)) ns_put(S, t->name);
     if (t->type == TVAR) return;
     ns_names(t->l, S);
   }
 }
 #define SS_CAPTURES(nm) (ss_names ? sp_find(ss_names, (nm)) >= 0 : ns_has(&ss_big, (nm)))
-/* t[x := a]: consumes t, copies a at the (single) occurrence */
-static Term *shrink_subst(Term *t, const char *x, const Term *a) {
-  if (!t) return NULL;
+/* t[x := a]: consumes t, and a where the (single) occurrence is */
+static Term *shrink_subst(Term *t, const char *x, Term **a) {   /* (a: taken where x is) */
+  if (!t || t->closed || !*a) return t;
   if (t->type == TVAR) {
-    if (!strcmp(t->name, x)) { term_free(t); return term_copy((Term *)a); }
+    if (!strcmp(t->name, x)) { Term *v = *a; *a = NULL; term_free(t); return v; }
     return t;
   }
   if (t->type == TLAM && t->name) {
@@ -284,7 +343,7 @@ static Term *shrink_subst(Term *t, const char *x, const Term *a) {
    count every parameter and once to substitute the linear ones.  Only when no argument mentions a parameter's
    name (then the order of the betas cannot matter); otherwise the one-at-a-time path below does it. */
 static void sp_count(const Term *t, const SpTab *T, uint64_t mask, unsigned char *cnt) {
-  for (; t && mask; t = t->r) {
+  for (; t && mask && !t->closed; t = t->r) {
     if (t->type == TVAR) { int i = sp_find(T, t->name); if (i >= 0 && ((mask >> i) & 1) && cnt[i] < 2) cnt[i]++; return; }
     if (t->type == TLAM && t->name) { int i = sp_find(T, t->name); if (i >= 0) mask &= ~((uint64_t)1 << i); sp_count(t->l, T, mask, cnt); return; }
     sp_count(t->l, T, mask, cnt);                    /* (a let's value sees the enclosing names; its body, the let's) */
@@ -292,7 +351,7 @@ static void sp_count(const Term *t, const SpTab *T, uint64_t mask, unsigned char
   }
 }
 static Term *sp_subst(Term *t, const SpTab *T, uint64_t mask, Term **args, const SpTab *C) {
-  if (!t || !mask) return t;
+  if (!t || !mask || t->closed) return t;
   if (t->type == TVAR) {
     int i = sp_find(T, t->name);
     if (i >= 0 && ((mask >> i) & 1)) { Term *a = args[i]; args[i] = NULL; term_free(t); return a; }   /* (its one occurrence: the argument moves) */
@@ -314,7 +373,7 @@ static Term *sp_subst(Term *t, const SpTab *T, uint64_t mask, Term **args, const
 }
 static int shrink_protocol(const char *x);
 static Term *shrink(Term *t);
-static Term *shrink_spine(Term *t) {                  /* NULL: not such a redex (nothing was touched) */
+static __attribute__((noinline)) Term *shrink_spine(Term *t) {   /* (its tables are large: kept off the recursion's frame) NULL: not such a redex (nothing was touched) */
   int n = 0; Term *h = t;
   while (h && h->type == TAPP) { n++; h = h->l; }
   if (n < 2 || n > SP_ARGS || !h || h->type != TLAM) return NULL;
@@ -343,15 +402,36 @@ static Term *shrink_spine(Term *t) {                  /* NULL: not such a redex 
   }
   b = sp_subst(b, &T, once, arg, &C);
   for (int i = n - 1; i >= 0; i--) {                 /* a parameter used more than once keeps its redex */
-    if (cnt[i] >= 2) { lam[i]->l = b; lam[i]->nl = 1; app[i]->l = lam[i]; app[i]->r = arg[i]; b = app[i]; }
+    if (cnt[i] >= 2) { lam[i]->l = b; lam[i]->nl = 1; lam[i]->closed = 0; app[i]->l = lam[i]; app[i]->r = arg[i]; app[i]->closed = 0; b = app[i]; }
     else { term_release(lam[i]); term_release(app[i]); }
   }
   return again ? shrink(b) : b;
 }
 static int shrink_protocol(const char *x) { return !strcmp(x, "_op") || !strcmp(x, "_k") || !strcmp(x, "_c") || !strcmp(x, "_m"); }
+/* body[x := *a], binders that would capture a free name of *a renamed (its own frame: the table is large) */
+static __attribute__((noinline)) Term *shrink_move(Term *body, const char *x, Term **a) {
+  SpTab C; memset(&C, 0, sizeof C); int nc = 0;
+  sp_names(*a, &C, &nc);
+  const SpTab *sv = ss_names; ss_names = nc < SP_SLOTS / 2 ? &C : NULL;
+  NameSet svb = ss_big;
+  if (!ss_names) { ss_big = (NameSet){0}; ns_names(*a, &ss_big); }
+  body = shrink_subst(body, x, a);
+  if (!ss_names) free(ss_big.nm);
+  ss_big = svb; ss_names = sv;
+  return body;
+}
+/* (a closed subterm once shrunk stays shrunk -- nothing is substituted into it -- and is marked so (closed 2): the
+   re-walk a landed lambda asks for passes over it, where it walked a whole constant list again at every cell) */
+static Term *shrink_node(Term *t);
 static Term *shrink(Term *t) {
-  if (!t) return NULL;
-  if (t->type == TAPP) { Term *r = shrink_spine(t); if (r) return r; }
+  if (!t || t->closed == 2) return t;
+  int closed = t->closed;                            /* (read first: t may be rewritten away) */
+  Term *r = shrink_node(t);
+  if (r && closed) r->closed = 2;                    /* (reducing a term that names nothing outside leaves one) */
+  return r;
+}
+static Term *shrink_node(Term *t) {
+  if (t->type == TAPP && t->l && t->l->type == TAPP) { Term *r = shrink_spine(t); if (r) return r; }
   if (t->type == TLAM && t->name[0]) { occ_enter(t); t->l = shrink(t->l); occ_pop(); t->r = shrink(t->r); }
   else if (t->type == TLET && t->name[0]) { t->l = shrink(t->l); occ_enter(t); t->r = shrink(t->r); occ_pop(); }
   else { t->l = shrink(t->l); t->r = shrink(t->r); }
@@ -369,16 +449,7 @@ static Term *shrink(Term *t) {
       /* a new redex can only appear where a LAMBDA landed in function position; anything else leaves the body
          (already shrunk) as it is -- re-walking it per beta was quadratic in a long argument list */
       int again = uses == 1 && arg && arg->type == TLAM;
-      if (uses == 1) {
-        SpTab C; memset(&C, 0, sizeof C); int nc = 0;
-        sp_names(arg, &C, &nc);
-        const SpTab *sv = ss_names; ss_names = nc < SP_SLOTS / 2 ? &C : NULL;
-        NameSet svb = ss_big;
-        if (!ss_names) { ss_big = (NameSet){0}; ns_names(arg, &ss_big); }
-        body = shrink_subst(body, lam->name, arg);
-        if (!ss_names) free(ss_big.nm);
-        ss_big = svb; ss_names = sv;
-      }
+      if (uses == 1) body = shrink_move(body, lam->name, &arg);
       if (uses == 0) occ_drop(arg);
       term_free(arg); term_release(lam); term_release(t);
       return again ? shrink(body) : body;
@@ -1143,6 +1214,7 @@ static void process_def(Term *t) {
 }
 
 #include <unistd.h>
+#include <signal.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -1879,7 +1951,8 @@ static void native_cache_check(void) {
 }
 
 int main(int argc, char **argv) {
-  bump_stack();
+  bump_stack(argv);
+  stack_watch();
   native_cache_check();
   lin_domains_init();
   builtin_list();
