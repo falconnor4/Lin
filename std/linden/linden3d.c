@@ -1106,11 +1106,60 @@ static void splat_fill(void *ctx, int j) {
   }
 }
 /* a radix pass of 8 bits over 64-bit keys: stable */
-static void radix8(const uint64_t *a, uint64_t *b, int n, int shift) {
-  int cnt[257] = { 0 };
-  for (int i = 0; i < n; i++) cnt[(a[i] >> shift & 255) + 1]++;
-  for (int i = 0; i < 256; i++) cnt[i + 1] += cnt[i];
-  for (int i = 0; i < n; i++) b[cnt[a[i] >> shift & 255]++] = a[i];
+/* THE ORDER: the splats seen, keyed depth then number -- the depth's float bits over the splat's number (positive
+   floats sort as their bits do), so the order is the same on any number of threads.  Gathered in jobs, each job
+   counting its own and then writing where the jobs before it end; sorted by a stable radix sort of the depth's
+   31 bits (the sign is never set) in three passes, each job counting and then placing its own share. */
+#define RBITS 11
+#define RBUCKETS (1 << RBITS)
+typedef struct { uint64_t *a, *b; int n, jobs, shift; int *cnt; } Radix;
+static void radix_count(void *ctx, int j) {
+  Radix *r = ctx; int *c = r->cnt + (size_t)j * RBUCKETS;
+  memset(c, 0, sizeof *c * RBUCKETS);
+  for (size_t i = (size_t)r->n * j / r->jobs, e = (size_t)r->n * (j + 1) / r->jobs; i < e; i++) c[r->a[i] >> r->shift & (RBUCKETS - 1)]++;
+}
+static void radix_place(void *ctx, int j) {
+  Radix *r = ctx; int *c = r->cnt + (size_t)j * RBUCKETS;
+  for (size_t i = (size_t)r->n * j / r->jobs, e = (size_t)r->n * (j + 1) / r->jobs; i < e; i++) r->b[c[r->a[i] >> r->shift & (RBUCKETS - 1)]++] = r->a[i];
+}
+/* n keys of `a` sorted by their high words; the answer is in the array returned, a or b */
+static uint64_t *sort_keys(uint64_t *a, uint64_t *b, int n) {
+  static int *cnt; static int ccnt;
+  Radix r = { a, b, n, nthreads(), 32, NULL };
+  if (r.jobs > n / RBUCKETS) r.jobs = n / RBUCKETS > 0 ? n / RBUCKETS : 1;   /* (a job's share worth its buckets) */
+  if (r.jobs > ccnt) { int *q = realloc(cnt, sizeof *q * RBUCKETS * (size_t)r.jobs); if (q) { cnt = q; ccnt = r.jobs; } }
+  if (!cnt) return NULL;
+  if (r.jobs > ccnt) r.jobs = ccnt;
+  r.cnt = cnt;
+  for (r.shift = 32; r.shift < 63; r.shift += RBITS) {
+    par_for(r.jobs, radix_count, &r);
+    int at = 0;                                   /* (bucket by bucket, job by job: stable) */
+    for (int v = 0; v < RBUCKETS; v++) for (int j = 0; j < r.jobs; j++) { int *c = &cnt[(size_t)j * RBUCKETS + v]; int k = *c; *c = at; at += k; }
+    par_for(r.jobs, radix_place, &r);
+    uint64_t *t = r.a; r.a = r.b; r.b = t;
+  }
+  return r.a;
+}
+static int *gat; static int cgat;                                    /* (each gathering job's count, then its start) */
+static void gather_count(void *ctx, int j) {
+  (void)ctx;
+  const Cloud *c = &clouds[spj[j].cloud];
+  int k0 = spj[j].k0, k1 = k0 + SCHUNK < c->n ? k0 + SCHUNK : c->n, m = 0;
+  size_t off = (size_t)j * SCHUNK - (size_t)k0;
+  for (int k = k0; k < k1; k++) m += psp[off + (size_t)k].op > 0;
+  gat[j] = m;
+}
+static void gather_keys(void *ctx, int j) {
+  (void)ctx;
+  const Cloud *c = &clouds[spj[j].cloud];
+  int k0 = spj[j].k0, k1 = k0 + SCHUNK < c->n ? k0 + SCHUNK : c->n, at = gat[j];
+  size_t off = (size_t)j * SCHUNK - (size_t)k0;
+  for (int k = k0; k < k1; k++) {
+    const PSplat *o = &psp[off + (size_t)k];
+    if (o->op <= 0) continue;
+    uint32_t zb; memcpy(&zb, &o->z, 4);
+    sk_a[at++] = (uint64_t)zb << 32 | (uint32_t)(off + (size_t)k);
+  }
 }
 static void splats_render(void) {
   nsplat_vis = 0; nsplat_culled = 0; nsplat_ent = 0; sp_on = 0;
@@ -1154,19 +1203,14 @@ static void splats_render(void) {
     if (!a || !b) return;
     csk = total;
   }
+  if (!grow((void **)&gat, &cgat, nspj, sizeof *gat)) return;
+  par_for(nspj, gather_count, NULL);
   int n = 0;
-  for (int j = 0; j < nspj; j++) {
-    const Cloud *c = &clouds[spj[j].cloud];
-    int k0 = spj[j].k0, k1 = k0 + SCHUNK < c->n ? k0 + SCHUNK : c->n;
-    size_t off = (size_t)j * SCHUNK - (size_t)k0;
-    for (int k = k0; k < k1; k++) {
-      const PSplat *o = &psp[off + (size_t)k];
-      if (o->op <= 0) continue;
-      uint32_t zb; memcpy(&zb, &o->z, 4);                           /* (a positive float's bits sort as it does) */
-      sk_a[n++] = (uint64_t)zb << 32 | (uint32_t)(off + (size_t)k);
-    }
-  }
-  for (int sh_ = 32; sh_ < 64; sh_ += 16) { radix8(sk_a, sk_b, n, sh_); radix8(sk_b, sk_a, n, sh_ + 8); }
+  for (int j = 0; j < nspj; j++) { int m = gat[j]; gat[j] = n; n += m; }
+  par_for(nspj, gather_keys, NULL);
+  uint64_t *order = sort_keys(sk_a, sk_b, n);
+  if (!order) return;
+  if (order != sk_a) { sk_b = sk_a; sk_a = order; }           /* (three passes: it ends in the other) */
   nsk = n; nsplat_vis = n;
   int nj = (n + SCHUNK - 1) / SCHUNK;
   size_t nt = (size_t)stw * sth;
