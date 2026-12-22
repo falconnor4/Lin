@@ -125,9 +125,11 @@ the background for every later run (see [tiered compilation](../docs/drivers.md#
 ## Where Lin is behind
 
 - **`spectralnorm`, `collatz` against parallel C.** The C's inner loop runs over
-  a flat array and is vectorised. `spectralnorm`'s rows are now vectors too
-  ([lists as vectors](../docs/drivers.md#lists-as-vectors)); its row sum is still
-  one bounds-checked read at a time, where the C's is unrolled and vectorised.
+  a flat array and is vectorised. `spectralnorm`'s rows are vectors too
+  ([lists as vectors](../docs/drivers.md#lists-as-vectors)) and its row sum is a
+  counted loop whose terms are computed several at a time. What remains is that
+  gcc also runs four of the C's *rows* side by side (outer-loop vectorisation),
+  each row's sum still in order; Lin computes one row at a time.
 - **`words` (about 5×), `knucleotide` (about 2×).** A list of characters, and a
   hash trie, against flat C memory.  `words` is also short enough (3 ms) that
   process start is most of Lin's time.

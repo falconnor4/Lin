@@ -364,6 +364,12 @@ their own loops plainly. And a call in tail position of the parallel entry, the
 next turn of a power method, no longer counts as a level of forking, so all ten
 turns spread their maps instead of only the first few.
 
+A fold over such a vector that adds floats, `acc + term` with the term made of
+arithmetic and reads, is written as a counted loop with a `double` accumulator.
+The C compiler then computes the terms several at a time and still adds them one
+at a time in the list's order, so the answer is the same to the bit
+(`bench/spectralnorm.lin` `-t 1`: about 15% less).
+
 ### Loops
 
 - **Tail calls** are loops.
