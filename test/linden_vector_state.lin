@@ -1,0 +1,12 @@
+; A STATE THAT IS A BARE VECTOR (test/linden_turn.sh): built by a loop before the game's first turn, read by the
+; draw and rewritten by the update.  The two are compiled apart, the draw reading it as the library's tree and the
+; update as a flat vector: kept between turns as the update lays it out, the draw fell over it on the second turn.
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+
+(define dots (\i (\a (\rest (if (eq i (alen a)) rest (linden.rect i (aget a i) 1 1 255 (dots (add i 1) a rest)))))))
+(define fill (\i (\a (if (eq i (alen a)) a (fill (add i 1) (aset a i i))))))
+(define bump (\i (\a (if (eq i (alen a)) a (bump (add i 1) (aset a i (add (aget a i) 1)))))))
+(define draw (\s (linden.frame 64 36 (linden.clear 0 (dots 0 s nil)))))
+(define update (\s (\keys (bump 0 s))))
+(linden.game draw update (fill 0 (array 32 0)))

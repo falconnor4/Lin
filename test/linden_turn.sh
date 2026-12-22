@@ -40,6 +40,12 @@ for t in deep shallow; do [ -s "$TMP/$t.ppm" ] || { echo "FAIL: the $t waits run
 grep -q "step: compiled as its parts (3 waits in a row)" "$TMP/deep.log" || { echo "FAIL: a turn of three waits was not compiled as three levels"; grep "step:" "$TMP/deep.log"; fail=1; }
 grep -q "step: compiled as its parts" "$TMP/shallow.log" && { echo "FAIL: LIN_STEP_DEEP_OFF still compiled the deeper turn"; fail=1; }
 [ $fail = 0 ] && { cmp -s "$TMP/deep.ppm" "$TMP/shallow.ppm" || { echo "FAIL: the turn of three waits, compiled, draws something else than the net"; fail=1; }; }
+# A STATE THAT IS A VECTOR, its parts laying it out differently: it runs, and draws what the net draws
+vec() { local tag=$1; shift; env "$@" LINDEN_HEADLESS=1 LINDEN_FRAMES=8 LINDEN_RES=64x36 LINDEN_PPM="$TMP/$tag.ppm" \
+  LIN_NATIVE_CACHE="$TMP/cache-$tag" timeout 600 "$LIN_BIN" test/linden_vector_state.lin >"$TMP/$tag.log" 2>&1; }
+vec vec X=1 || { echo "FAIL: a game whose state is a vector died"; tail -5 "$TMP/vec.log"; fail=1; }
+vec vnet LIN_FN_OFF=1
+[ -s "$TMP/vnet.ppm" ] && cmp -s "$TMP/vec.ppm" "$TMP/vnet.ppm" || { echo "FAIL: a vector state, compiled, draws something else than the net"; fail=1; }
 for t in turn net wturn wnet wlong; do
   [ -s "$TMP/$t.ppm" ] || { echo "FAIL: the $t run drew no picture"; tail -5 "$TMP/$t.log"; fail=1; }
 done

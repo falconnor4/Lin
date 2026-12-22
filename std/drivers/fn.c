@@ -7535,9 +7535,25 @@ static int step_part(Net *n, int holder, Port arg, int an, int part, int lvl, St
 }
 /* a compiled step's state can be kept here when the unit that makes the next state reads it at a shape known to its
    leaves (the shape it is kept and written out by) */
+/* The kept state is one block of memory, given to every part of a turn as it is, so every part that reads it must lay
+   it out alike.  They are compiled apart and may not: a part that only reads a vector can take it for the library's
+   tree (arr n d t) where the part that writes it takes it for a flat vector -- handed that, it walked a length as a
+   tree and fell over.  A part that never looks at a value (shape unknown) reads it any way at all. */
+static int sh_agrees(Shape a, Shape b, int depth) {
+  if (!a.k || !b.k || depth > 64) return 1;          /* (a datatype's own arguments repeat) */
+  if (a.k != 5 || b.k != 5) return a.k != 5 && b.k != 5;   /* (a number and a boolean are a word each) */
+  if (a.dt != b.dt && (!a.dt || !b.dt || strcmp(a.dt, b.dt))) return 0;
+  for (int i = 0; a.a && b.a && i < a.a->n && i < b.a->n; i++) if (!sh_agrees(a.a->s[i], b.a->s[i], depth + 1)) return 0;
+  return 1;
+}
+static int part_agrees(const StepPart *p, Shape kept) { return !p->c || !p->c->npsh || sh_agrees(p->c->psh[0], kept, 0); }
 static void *step_keep(FnStep *u, const Compiled *c) {
   static int64_t ntok;
   if (u->an != 2 || !c || !c->npsh || !shape_closed(c->psh[0], 0) || c->psh[0].k != 5) return u;
+  for (int l = 0; u->wait && l < u->depth; l++)
+    if (!part_agrees(&u->code[l], c->psh[0]) || !part_agrees(&u->args[l], c->psh[0]) || !part_agrees(&u->name[l], c->psh[0]) ||
+        (l && !part_agrees(&u->end[l], c->psh[0]))) {
+      DBG("step: the state is not kept: the parts of a turn lay it out differently\n"); return u; }
   u->ss = c->psh[0]; u->sc = c; u->tok = (int64_t)0x4C494E00000000LL + ++ntok;
   if (res_nreg == res_creg) res_reg = realloc(res_reg, sizeof *res_reg * (size_t)(res_creg = res_creg ? res_creg * 2 : 4));
   res_reg[res_nreg++] = u;
