@@ -717,6 +717,18 @@ else
 fi
 
 # ----------------------------------------------------------------------------
+# Tier 5.74: a Linden image drawn scaled, and recorded sound
+#   See test/linden_media.sh.
+# ----------------------------------------------------------------------------
+LM_LOG=$(mktemp)
+if bash test/linden_media.sh "$LIN_BIN" "$STD_DIR" >"$LM_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 2)); echo "PASS test/linden_media.sh ($(tail -1 "$LM_LOG"))"
+  rm -f "$LM_LOG"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_media.sh"; cat "$LM_LOG"; rm -f "$LM_LOG"
+fi
+
+# ----------------------------------------------------------------------------
 # Tier 5.75: a big program (long constants, deep nesting, an 8 MB stack)
 #   See test/big_program.sh.
 # ----------------------------------------------------------------------------

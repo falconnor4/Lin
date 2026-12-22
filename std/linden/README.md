@@ -229,6 +229,7 @@ ended by `nil`:
 | `(tri x0 y0 x1 y1 x2 y2 c r)` | A filled triangle |
 | `(number x y n s c r)`, `(text x y "str" s c r)`, `(glyph x y ch s c r)` | Digits and text, `s` pixels per dot |
 | `(image x y w h pixels r)` | A `w` by `h` block of pixels: a vector of colours, row by row |
+| `(image_scaled x y dw dh sw sh pixels r)` | The same `sw` by `sh` pixels drawn `dw` by `dh`, nearest pixel |
 
 Coordinates are integers and colours are `0xRRGGBB` numbers (`rgb r g b` builds
 one).
@@ -263,6 +264,7 @@ A sound is a command in the frame it starts in:
 | Command | Plays |
 |---------|-------|
 | `(sound wave f0 f1 ms vol r)` | `wave` (`square`, `triangle`, `saw`, `noise`) sliding from `f0` to `f1` Hz over `ms` milliseconds, `vol` percent loud |
+| `(samples data rate vol r)` | Recorded sound: a vector of mono samples (-32768..32767), `rate` a second, `vol` percent loud |
 | `(coin r)`, `(jump r)`, `(hit r)`, `(boom r)` | Ready-made effects |
 
 Any number of sounds mix. In a window they play through ALSA, in the browser

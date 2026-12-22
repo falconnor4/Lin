@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # web/build.sh: Lin for the browser -- the engine, the std and its drivers, as one WebAssembly module.
 #
-#   web/build.sh [-o out-dir] [program.lin ...]
+#   web/build.sh [-o out-dir] [-a path ...] [program.lin ...]
+#
+# -a adds a file or a directory of the game's own to the page's files, at the same relative path (its other
+# modules, its pictures).  It may be given more than once.
 #
 # LIN_EMCC_FLAGS adds flags to the final link (e.g. --profiling-funcs, for names in a stack trace).
 # Needs emcc (`nix shell nixpkgs#emscripten`) and, to compile programs' units ahead, the native ./lin
@@ -23,10 +26,12 @@
 # compiled ahead is computed by the net instead: the same answer, more slowly.  See web/README.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-OUT=web/dist; PROGS=()
+OUT=web/dist; PROGS=(); ADDS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) OUT=$2; shift 2 ;;
+    -a) a=${2#./}; case "$a" in /*|..|../*|*/../*) echo "web/build.sh: -a takes a path under the tree: $2" >&2; exit 1 ;; esac
+        [ -e "$a" ] || { echo "web/build.sh: no such file: $2" >&2; exit 1; }; ADDS+=(--preload-file "${a%/}@/${a%/}"); shift 2 ;;
     *) PROGS+=("$1"); shift ;;
   esac
 done
@@ -74,7 +79,7 @@ link() {   # link <name> [flags...]: the engine as <out>/<name>.js
     -sEXPORTED_FUNCTIONS=_main,_lin_resume,_linden_fb,_linden_w,_linden_h,_linden_input,_linden_resize,_linden_audio,_linden_rate,_linden_net_out,_linden_net_out_len,_linden_net_seq,_linden_net_in \
     -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV,HEAPU8,wasmMemory \
     --preload-file std@/std \
-    --preload-file examples/linden/assets@/examples/linden/assets \
+    --preload-file examples/linden/assets@/examples/linden/assets ${ADDS[@]+"${ADDS[@]}"} \
     --exclude-file '*.so' --exclude-file '*.c' -lm -lGL -sMAX_WEBGL_VERSION=2
 }
 link lin -sENVIRONMENT=web,node ${UOBJS[@]+"${UOBJS[@]}"}

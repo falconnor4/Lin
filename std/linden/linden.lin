@@ -109,6 +109,8 @@
 ; lists them is compiled (std/drivers/fn), and its words are handed to the frame flat.
 (define image (\x (\y (\w (\h (\pix (\r (cons 8 (cons x (cons y (cons w (cons h (linden.pixels pix (alen pix) r)))))))))))))
 (define pixels (\v (\i (\r (if (eq i 0) r (linden.pixels v (sub i 1) (cons (aget v (sub i 1)) r)))))))
+; ...and the same pixels drawn dw x dh (each the nearest of the sw x sh it was given): a small picture, a big window
+(define image_scaled (\x (\y (\dw (\dh (\sw (\sh (\pix (\r (cons 11 (cons x (cons y (cons dw (cons dh (cons sw (cons sh (linden.pixels pix (alen pix) r)))))))))))))))))
 
 (define sprite (\x (\y (\id (\r (cons 9 (cons x (cons y (cons id (cons 0 (cons 1 r)))))))))))
 (define sprite_at (\x (\y (\id (\fl (\s (\r (cons 9 (cons x (cons y (cons id (cons fl (cons s r)))))))))))))
@@ -117,6 +119,8 @@
 
 ; --- sound: each onto the rest of the frame (r) ------------------------------------
 (define sound (\wave (\f0 (\f1 (\ms (\vol (\r (cons 10 (cons wave (cons f0 (cons f1 (cons ms (cons vol r)))))))))))))
+; recorded sound: a vector of samples (mono, -32768..32767), `rate` a second, at vol percent
+(define samples (\data (\rate (\vol (\r (cons 12 (cons rate (cons vol (cons (alen data) (linden.pixels data (alen data) r))))))))))
 (define square 0)
 (define triangle 1)
 (define saw 2)
