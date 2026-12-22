@@ -298,6 +298,7 @@ static char **ach; static size_t *achsz; static int nach, achcap, ach_cur = -1;
 static size_t ar_used, ar_budget;
 static void *ar_keep(void *p) {
   if (narena >= arcap) arena = realloc(arena, (size_t)(arcap = arcap ? arcap * 2 : 1024) * sizeof *arena);
+  if (!p) { fputs("Error: out of memory compiling a function (LIN_FN_OFF=1 runs without the compiler)\n", stderr); exit(1); }
   arena[narena++] = p; return p;
 }
 static void *A(size_t sz) {
@@ -310,7 +311,8 @@ static void *A(size_t sz) {
       if (nach == achcap) { achcap = achcap ? achcap * 2 : 16; ach = realloc(ach, sizeof *ach * (size_t)achcap); achsz = realloc(achsz, sizeof *achsz * (size_t)achcap); }
       ach[nach] = NULL; achsz[nach] = 0; nach++;
     }
-    if (achsz[ach_cur] < sz) { free(ach[ach_cur]); ach[ach_cur] = malloc(ar_chunk); achsz[ach_cur] = ar_chunk; }
+    if (achsz[ach_cur] < sz) { free(ach[ach_cur]); ach[ach_cur] = malloc(ar_chunk); achsz[ach_cur] = ar_chunk;
+      if (!ach[ach_cur]) { fputs("Error: out of memory compiling a function (LIN_FN_OFF=1 runs without the compiler)\n", stderr); exit(1); } }
     ar_at = ach[ach_cur]; ar_left = achsz[ach_cur];
     if (ar_chunk < ar_left) ar_chunk = ar_left;
     ar_chunk *= 2;
@@ -4988,12 +4990,14 @@ static const Expr *ho_find(const Expr *e) {          /* the first, largest, such
   for (int i = 0; !r && i < e->nargs && e->args; i++) r = ho_find(e->args[i]);
   return r;
 }
-static Expr **ho_map; static int ho_cap; static const Expr *ho_x; static Expr *ho_p, *ho_extra;
+/* (the map is one scratch buffer, stamped: a fresh one per function per round, each the size of the whole graph
+   and held until the attempt ended, reached gigabytes on a program of a few hundred functions) */
+static Expr **ho_map; static unsigned *ho_gen, ho_g; static int ho_cap, ho_room; static const Expr *ho_x; static Expr *ho_p, *ho_extra;
 static Expr *ho_rep(Expr *e) {                       /* x -> p (when p), and every call of ho_f given `extra` */
   if (!e) return NULL;
   if (e == ho_x && ho_p) return ho_p;
   if (e->op == E_PARAM || e->op == E_CONST) return e;   /* (a parameter's `nargs` is its function, not a count) */
-  if (e->id < ho_cap && ho_map[e->id]) return ho_map[e->id];
+  if (e->id < ho_cap && ho_gen[e->id] == ho_g) return ho_map[e->id];
   Expr *a = ho_rep(e->a), *b = ho_rep(e->b), *c = e->op != E_CTOR ? ho_rep(e->c) : e->c;
   int grow = e->op == E_CALL && e->k == ho_f, ch = grow || a != e->a || b != e->b || c != e->c;
   Expr **args = e->args;
@@ -5005,11 +5009,17 @@ static Expr *ho_rep(Expr *e) {                       /* x -> p (when p), and eve
   }
   Expr *r = e;
   if (ch) { Expr *n = A(sizeof *n); *n = *e; n->id = eid++; n->var = -1; n->a = a; n->b = b; n->c = c; n->args = args; n->nargs = e->nargs + grow; r = hc(n); }
-  if (e->id < ho_cap) ho_map[e->id] = r;
+  if (e->id < ho_cap) { ho_map[e->id] = r; ho_gen[e->id] = ho_g; }
   return r;
 }
 static Expr *ho_apply(Expr *body, const Expr *x, Expr *p, Expr *extra) {
-  ho_cap = eid; ho_map = A(sizeof *ho_map * (size_t)(ho_cap ? ho_cap : 1));
+  ho_cap = eid;
+  if (ho_cap > ho_room) {
+    ho_room = ho_cap * 2; free(ho_map); free(ho_gen); ho_g = 0;
+    ho_map = malloc(sizeof *ho_map * (size_t)ho_room); ho_gen = calloc((size_t)ho_room, sizeof *ho_gen);
+    if (!ho_map || !ho_gen) { ho_cap = ho_room = 0; }   /* (no map: the walk is only slower) */
+  }
+  if (++ho_g == 0) { if (ho_room) memset(ho_gen, 0, sizeof *ho_gen * (size_t)ho_room); ho_g = 1; }
   ho_x = x; ho_p = p; ho_extra = extra;
   return ho_rep(body);
 }
@@ -5024,6 +5034,8 @@ static Expr *hoist_captured(Expr *entry) {
     }
     if (!x) break;
     ho_f = f;
+    /* (each round rebuilds what it changes: the attempt's memory budget holds here as it does in eval) */
+    if (ar_budget && ar_used > ar_budget) { ctx_fails++; fail("out of fuel (its memory)"); break; }
     Expr *p = mke(E_PARAM, x->kind); p->k = funs[f].arity; p->nargs = f; p = hc(p);
     Expr **pn = A(sizeof *pn * (size_t)(funs[f].arity + 1));
     for (int k = 0; k < funs[f].arity; k++) pn[k] = funs[f].pnode ? funs[f].pnode[k] : NULL;
@@ -5923,6 +5935,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
       entry = x; nnum = nesh;
     }
     entry = hoist_captured(entry); arity = funs[0].arity;   /* (the unit's own function may have gained a parameter) */
+    if (failed) { arena_free(); return NULL; }
     r0_g++;
     for (int i = 0; i < nfun; i++) funs[i].body = one_match(funs[i].body);
     entry = one_match(entry);
