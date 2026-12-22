@@ -412,7 +412,7 @@ walls, and a mesh cube circling them.
   the sun's map sees them. The light field is baked from the same boxes.
 * **Drawing.** Each splat in view becomes a 2D Gaussian on the screen (EWA, with
   the projection made affine at its centre). The visible splats are sorted
-  nearest first by a stable radix sort and listed in every 16x16 tile they reach.
+  nearest first by a stable radix sort across the threads and listed in every 16x16 tile they reach.
   One thread blends each tile, splat by splat, four pixels at a time (SSE, or
   SIMD128 in a page). A pixel stops taking light once less than 1/255 of what is
   behind still shows, or once the next splat lies behind the mesh surface at that
@@ -537,6 +537,10 @@ pictures differ by a mean of 1 level in 255, or 0.5% of the pixels by more than
 by a few levels at the edges of a texture's detail. CI runs it on Mesa's
 llvmpipe, which draws on the CPU as a GPU would. With `LINDEN_STATS=1`, a frame
 the GPU drew reports `gpu: upload … draw … read back …`.
+
+The splats' order is the CPU's on both renderers: their depths are gathered and
+sorted across the threads by a stable radix sort (three passes over the depth's
+31 bits), so it is the same on any number of threads.
 
 ## Shaders at the window's size
 

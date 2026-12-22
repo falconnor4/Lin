@@ -663,7 +663,32 @@ static int gl_draw_map(GLuint p, const Draw *dr, float *det_out) {
   return 1;
 }
 
-/* the splats seen, far to near: their numbers in G.ord (the CPU's sort, read backwards) */
+/* the splats seen, far to near: their numbers in G.ord (the CPU's sort, read backwards).  A job a chunk in view:
+   each counts its splats ahead of the camera, then writes their keys where the jobs before it end. */
+typedef struct { int cloud, k0, at; } GJob;
+static GJob *gj; static int ngj, cgj;
+static int gpu_seen(const Splat *s, float *tz) { *tz = vdot(vsub(s->p, cam.c), cam.f); return !(*tz < 0.2f || s->op * 255.0f <= 1.0f); }
+static void gpu_count(void *ctx, int j) {
+  (void)ctx;
+  const Cloud *c = &clouds[gj[j].cloud];
+  int k1 = gj[j].k0 + SCHUNK < c->n ? gj[j].k0 + SCHUNK : c->n, m = 0; float tz;
+  for (int k = gj[j].k0; k < k1; k++) m += gpu_seen(&c->s[k], &tz);
+  gj[j].at = m;
+}
+static void gpu_keys(void *ctx, int j) {
+  (void)ctx;
+  const Cloud *c = &clouds[gj[j].cloud];
+  int k1 = gj[j].k0 + SCHUNK < c->n ? gj[j].k0 + SCHUNK : c->n, at = gj[j].at; float tz;
+  for (int k = gj[j].k0; k < k1; k++) {
+    if (!gpu_seen(&c->s[k], &tz)) continue;
+    uint32_t zb; memcpy(&zb, &tz, 4);
+    sk_a[at++] = (uint64_t)zb << 32 | (uint32_t)(G.sp_off[gj[j].cloud] + k);
+  }
+}
+static void gpu_place(void *ctx, int j) {                         /* (the order backwards, in shares) */
+  int n = *(int *)ctx, share = 1 << 14;
+  for (int i = j * share; i < n && i < (j + 1) * share; i++) G.ord[i] = (uint32_t)sk_a[n - 1 - i];
+}
 static int gpu_sort_splats(void) {
   size_t cap = 0;
   for (int d = 0; d < nsdraws; d++) { int id = sdraws[d]; if (id >= 0 && id < nclouds && clouds[id].s) cap += (size_t)clouds[id].n; }
@@ -677,30 +702,30 @@ static int gpu_sort_splats(void) {
   }
   if (cap > G.cord) { uint32_t *o = realloc(G.ord, sizeof *o * cap); if (!o) return 0; G.ord = o; G.cord = cap; }
   float tx_ = cam.cx / cam.focal, ty_ = cam.cy / cam.focal, kx = sqrtf(1 + tx_ * tx_), ky = sqrtf(1 + ty_ * ty_);
-  int n = 0; nsplat_culled = 0;
+  ngj = 0; nsplat_culled = 0;
   for (int d = 0; d < nsdraws; d++) {
     int id = sdraws[d];
     if (id < 0 || id >= nclouds || !clouds[id].s || id >= G.nsp_off) continue;
     const Cloud *c = &clouds[id];
     int nj = (c->n + SCHUNK - 1) / SCHUNK;
+    if (!grow((void **)&gj, &cgj, ngj + nj, sizeof *gj)) return 0;
     for (int j = 0; j < nj; j++) {
       if (c->jb) {                                      /* (a chunk wholly out of view: none of it) */
         const float *b = c->jb + j * 4; V3 q = vsub(v3(b[0], b[1], b[2]), cam.c); float r = b[3];
         float tz = vdot(q, cam.f), tx = vdot(q, cam.r), ty = vdot(q, cam.u);
         if (tz < 0.2f - r || fabsf(tx) - tz * tx_ > r * kx || fabsf(ty) - tz * ty_ > r * ky) { nsplat_culled++; continue; }
       }
-      int k1 = (j + 1) * SCHUNK < c->n ? (j + 1) * SCHUNK : c->n;
-      for (int k = j * SCHUNK; k < k1; k++) {
-        const Splat *s = &c->s[k];
-        float tz = vdot(vsub(s->p, cam.c), cam.f);
-        if (tz < 0.2f || s->op * 255.0f <= 1.0f) continue;
-        uint32_t zb; memcpy(&zb, &tz, 4);
-        sk_a[n++] = (uint64_t)zb << 32 | (uint32_t)(G.sp_off[id] + k);
-      }
+      gj[ngj++] = (GJob){ id, j * SCHUNK, 0 };
     }
   }
-  for (int s_ = 32; s_ < 64; s_ += 16) { radix8(sk_a, sk_b, n, s_); radix8(sk_b, sk_a, n, s_ + 8); }
-  for (int i = 0; i < n; i++) G.ord[i] = (uint32_t)sk_a[n - 1 - i];
+  par_for(ngj, gpu_count, NULL);
+  int n = 0;
+  for (int j = 0; j < ngj; j++) { int m = gj[j].at; gj[j].at = n; n += m; }
+  par_for(ngj, gpu_keys, NULL);
+  uint64_t *order = sort_keys(sk_a, sk_b, n);
+  if (!order) return 0;
+  if (order != sk_a) { sk_b = sk_a; sk_a = order; }
+  par_for((n + (1 << 14) - 1) >> 14, gpu_place, &n);
   nsplat_vis = n; nsplat_ent = 0;
   return n;
 }
