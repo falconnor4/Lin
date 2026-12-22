@@ -154,6 +154,8 @@ DECLARED = {
     ("src/lin.h", "#define LIN_DRV_SLOTS 8"): "driver state slots in the Net ABI; the core's own table derives from this array (N_OF(((Net *)0)->drv))",
     ("src/lin.h", "exits[LIN_MAX_CLAIM_EXITS]"): "the storage that LIN_MAX_CLAIM_EXITS sizes -- bounds derive from it, never from the macro",
     ("src/lin.h", "nodes[LIN_CLAIM_NODES]"): "the storage that LIN_CLAIM_NODES sizes -- bounds derive from it, never from the macro",
+    ("src/main.c", "<< 24"): "how far past the stack's limit a faulting address still counts as the stack running out (a frame's jump), for the message only",
+    ("std/drivers/fn.c", "> 64"): "how deep two layouts are compared: a datatype's own arguments repeat, and past this they are taken as agreeing",
     ("src/main.c", "#define PATH_MAX 4096"): "POSIX path length, restated for hosts without limits.h",
     ("src/main.c", "<< 30"): "rlimit request: a 1 GB stack, capped at whatever the OS allows",
     ("src/io.c", "> 20000"): "net_reify_data's recursion depth: the C stack it walks on; deeper data is left as it is, not rebuilt",

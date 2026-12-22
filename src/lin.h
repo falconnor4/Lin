@@ -21,6 +21,7 @@ typedef struct Term {
   Type *annot;
   unsigned char nl;   /* (shrinking: this lambda's binder is known to occur more than once) */
   unsigned char occ;  /* (shrinking: 1 + how often this binder occurs free in its scope, 255 = many; 0 = not counted) */
+  unsigned char closed;  /* (shrinking: nothing in here names anything outside it -- intrinsic to the subterm) */
   const char *file; int line, col;   /* where the reader found it (line 0: made by a rewrite, not read) -- for errors */
 } Term;
 /* A type scheme, declared here because the driver ABI hands a pass the inferred types and that hook

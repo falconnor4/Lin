@@ -1,4 +1,5 @@
 #include "lin.h"
+#include <limits.h>
 #include <ctype.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -60,7 +61,7 @@ Term *term_copy(Term *t) {
   if (!t) return NULL;
   Term *c = term_new(t->type, t->name, term_copy(t->l), term_copy(t->r));
   c->annot = t->annot;            /* a stated type (a literal's, a field's) is part of the term */
-  c->nl = t->nl; c->occ = t->occ;   /* (a copy's binders bind the same occurrences in the copy) */
+  c->nl = t->nl; c->occ = t->occ; c->closed = t->closed;   /* (a copy's binders bind the same occurrences in the copy) */
   return c;
 }
 Term *term_fix(const char *name, Term *body) {
@@ -566,12 +567,15 @@ static Term *list_value(Term *h, Term *t) {
 /* WHERE A TERM WAS READ: its line and column, counted from the form's own start (parse_forms sets it), so an
    error can name the expression and not only the form.  The count resumes from the last position asked for,
    which only grows while one form is read. */
-static int pos_line0, pos_off0, pos_off, pos_line;
+static int pos_line0, pos_off0, pos_off, pos_line, pos_bol;   /* (bol: where pos_off's line starts -- looked for
+   again at each term it made a form written on one long line quadratic to read) */
 static void pos_at(int off, int *line, int *col) {
-  if (off < pos_off || pos_off < pos_off0) { pos_off = pos_off0; pos_line = pos_line0; }
-  for (; pos_off < off; pos_off++) pos_line += S[pos_off] == '\n';
-  int b = off; while (b > 0 && S[b - 1] != '\n') b--;
-  *line = pos_line; *col = off - b + 1;
+  if (off < pos_off || pos_off < pos_off0 || pos_bol > pos_off) {
+    pos_off = pos_off0; pos_line = pos_line0;
+    for (pos_bol = pos_off; pos_bol > 0 && S[pos_bol - 1] != '\n';) pos_bol--;
+  }
+  for (; pos_off < off; pos_off++) if (S[pos_off] == '\n') { pos_line++; pos_bol = pos_off + 1; }
+  *line = pos_line; *col = off - pos_bol + 1;
 }
 static Term *parse_term_at(void);
 static Term *parse_term(void) {
@@ -585,7 +589,7 @@ static Term *parse_term_at(void) {
   if (!S[P]) pfail("unexpected end of input");
   if (S[P] == ')') pfail("unexpected ')'");
   if (S[P] == '"') {
-    P++; unsigned char dec[4096]; int dlen = 0;
+    P++; unsigned char *dec = NULL; size_t dlen = 0, dcap = 0;   /* (the literal's bytes, however many) */
     while (S[P] && S[P] != '"') {
       unsigned char c = (unsigned char)S[P++];
       if (c == '\\' && S[P]) {
@@ -599,7 +603,8 @@ static Term *parse_term_at(void) {
           char h[3] = {S[P], S[P + 1], 0}; c = (unsigned char)strtoll(h, NULL, 16); P += 2;
         }
       }
-      if (dlen < (int)sizeof(dec)) dec[dlen++] = c;
+      if (dlen == dcap) { dec = realloc(dec, dcap = dcap ? dcap * 2 : 64); if (!dec) { fprintf(stderr, "Error: out of memory\n"); exit(1); } }
+      dec[dlen++] = c;
     }
     if (S[P] != '"') pfail("unterminated string literal");
     P++;
@@ -608,10 +613,11 @@ static Term *parse_term_at(void) {
        needs no library.  Its type, `list num`, is stated on the term (the
        checker trusts an annotated lambda), and the binder names contain a space so nothing can capture them. */
     Term *body = list_value(NULL, NULL);
-    for (int i = dlen - 1; i >= 0; i--) {
+    for (size_t i = dlen; i-- > 0;) {
       char cb[8]; snprintf(cb, sizeof cb, "%d", dec[i]);
       body = list_value(term_new(TNUM, lin_intern(cb, strlen(cb)), NULL, NULL), body);
     }
+    free(dec);
     Type *ty = type_nominal("list"); ty->a = type_arg(type_nominal("num"));
     body->annot = ty;
     return body;
@@ -820,9 +826,9 @@ void parse_forms(const char *src, FormFn fn, void *ud) {
       continue;
     }
     int sl0 = pos_line0, so0 = pos_off0, so = pos_off, sl = pos_line;
-    pos_line0 = line; pos_off0 = start; pos_off = start; pos_line = line;
+    pos_line0 = line; pos_off0 = start; pos_off = start; pos_line = line; pos_bol = INT_MAX;   /* (another source: find the line again) */
     Term *t = parse_term();
-    pos_line0 = sl0; pos_off0 = so0; pos_off = so; pos_line = sl;
+    pos_line0 = sl0; pos_off0 = so0; pos_off = so; pos_line = sl; pos_bol = INT_MAX;   /* (another source: find the line again) */
     const char *file = lin_parse_file;
     lin_form_line = line;
     fn(t, NULL, ud);
