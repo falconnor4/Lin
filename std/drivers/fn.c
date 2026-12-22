@@ -2773,6 +2773,69 @@ static int emit_ixu(Buf *b, Buf *pre, const Expr *e, const Expr *K, const Expr *
   put(b, "; if (!_r || _n != v%d) _o[v%d + %d] = _n; %s(int64_t)_o%s; })", ov, kv, off, tp ? "LIN_PUT(dst, " : "", tp ? ")" : ""); return 1;
 }
 static int emit_fn_body(Buf *fb, Buf *pre, const Expr *body) { put(fb, "return "); return emit_region(fb, pre, body, 0, 4096); }
+
+/* A FLOAT FOLD OVER A VECTOR, COUNTED.  `f .. v i a = if i >= len v then a else f .. v (i+1) (a + term)` (a list's
+   sum, its list made a vector).  As the recursion it reads, the accumulator is an int64 holding a float's bits and
+   each element is read behind a bounds check, and the C compiler vectorises neither.  Written as a loop whose test
+   is the check and whose accumulator is a double, the terms are computed several at a time and still added one at a
+   time, in the list's order: the same bits (measured: bench/spectralnorm.lin -t 1, 112 ms to 89 ms).  Only where the
+   step is arithmetic and reads -- no call, no count, no allocation. */
+#define FF_NODES 200   /* (the step is written out as a tree: a step whose shared parts would blow it up is left as it was) */
+static int uc_v = -1, uc_i = -1;   /* in such a loop: the vector and index parameters whose read needs no check */
+static int ff_pure(const Expr *e, int f, int acc, int *budget) {
+  if (--*budget < 0 || e->drops) return 0;
+  switch (e->op) {
+    case E_CONST: return !e->box;
+    case E_VAR: return e->bind && e->bind->op == E_LET;   /* (a name of the step: its value is checked where it is bound) */
+    case E_PARAM: return e->nargs == f && e->k != acc;
+    case E_BIN: return ff_pure(e->a, f, acc, budget) && ff_pure(e->b, f, acc, budget);
+    case E_VOP: if (e->k != LIN_VOP_GET && e->k != LIN_VOP_LEN) return 0;
+      for (int i = 0; i < e->nargs; i++) if (!ff_pure(e->args[i], f, acc, budget)) return 0;
+      return 1;
+    default: return 0;
+  }
+}
+static int ff_param(const Expr *e, int f, int k) { return e->op == E_PARAM && e->nargs == f && e->k == k && !e->drops; }
+/* the loop, ahead of the function's own body (which still takes a negative index); nothing where f is not such a fold */
+static int emit_float_fold(Buf *fb, Buf *pre, int f) {
+  const Expr *B = funs[f].body; int na = funs[f].arity;
+  if (nfv[f] || B->op != E_IF || B->drops || B->a->op != E_BIN || B->a->k != LIN_OP_GEQ) return 1;
+  const Expr *ix = B->a->a, *len = B->a->b, *base = B->b, *step = B->c;
+  if (ix->op != E_PARAM || ix->nargs != f || len->op != E_VOP || len->k != LIN_VOP_LEN || len->args[0]->op != E_PARAM || len->args[0]->nargs != f) return 1;
+  int i = (int)ix->k, v = (int)len->args[0]->k;
+  const Expr *lets = step; int nl = 0;                 /* (the step's bindings, then its call) */
+  while (step->op == E_LET && !step->drops && nl < FF_NODES) { step = step->b; nl++; }
+  if (base->op != E_PARAM || base->nargs != f || base->drops || step->op != E_CALL || step->k != f || step->nargs != na || step->drops) return 1;
+  int acc = (int)base->k, budget = FF_NODES;
+  if (acc == i || acc == v || i == v) return 1;
+  const Expr *u = step->args[acc], *nx = step->args[i];
+  if (u->op != E_BIN || u->k != LIN_OP_FADD || u->drops || !ff_param(u->a, f, acc) || !ff_pure(u->b, f, acc, &budget)) return 1;
+  if (nx->op != E_BIN || nx->k != LIN_OP_ADD || !ff_param(nx->a, f, i) || nx->b->op != E_CONST || nx->b->box || nx->b->k != 1) return 1;
+  if (!ff_param(step->args[v], f, v)) return 1;
+  for (int j = 0; j < na; j++) if (j != acc && !ff_pure(step->args[j], f, acc, &budget)) return 1;
+  for (const Expr *l = lets; l != step; l = l->b) if (!ff_pure(l->a, f, acc, &budget)) return 1;
+  int ok = 1;
+  put(fb, "if (p%d >= 0) { double a_ = lin_d(p%d); for (int64_t n_ = ((int64_t *)p%d)[0]; p%d < n_; ) { ", i, acc, v, i);
+  uc_v = v; uc_i = i;
+  for (const Expr *l = lets; l != step && ok; l = l->b) {
+    int k = nvar++; put(fb, "int64_t v%d = ", k); ok = emitx(fb, pre, l->a, 0, 4096); put(fb, "; ");
+    l->bind->var = k; l->bind->vscope = fscope;
+  }
+  for (int j = 0; j < na && ok; j++) {             /* every argument is read before any parameter moves */
+    if (j == v || (j != acc && j != i && ff_param(step->args[j], f, j))) continue;
+    if (j == acc) put(fb, "double t%d_ = a_ + lin_d(", j); else put(fb, "int64_t t%d_ = (", j);
+    ok = emitx(fb, pre, j == acc ? u->b : step->args[j], 0, 4096); put(fb, "); ");
+  }
+  uc_v = uc_i = -1;
+  for (const Expr *l = lets; l != step; l = l->b) l->bind->var = -1;
+  for (int j = 0; j < na; j++) {
+    if (j == v || (j != acc && j != i && ff_param(step->args[j], f, j))) continue;
+    if (j == acc) put(fb, "a_ = t%d_; ", j); else put(fb, "p%d = t%d_; ", j, j);
+  }
+  put(fb, "} return lin_l(a_); } ");
+  if (dbg) DBG("f%d folds floats over a vector: a counted loop\n", f);
+  return ok;
+}
 /* A VECTOR'S WORDS, HANDED OVER AS THEY ARE.  A turn's call is made with a list of words (a game's frame), and a
    picture goes into that list a pixel a cell: the library walks its vector from the end, consing each element onto
    the rest -- `f v i r = if i == 0 then r else f v (i-1) (cons (aget v (i-1)) r)` -- and the driver walks the cells
@@ -3073,6 +3136,8 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
       put(b, "(int64_t)_o; })"); return 1;
     case LIN_VOP_LEN: put(b, "(((int64_t *)("); ARG(0); put(b, "))[0])"); return 1;
     case LIN_VOP_GET:
+      if (uc_v >= 0 && e->args[0]->op == E_PARAM && e->args[0]->k == uc_v && e->args[1]->op == E_PARAM && e->args[1]->k == uc_i) {
+        put(b, "(((int64_t *)p%d)[p%d + 2])", uc_v, uc_i); return 1; }
       put(b, "({ int64_t *_v = (int64_t *)("); ARG(0); put(b, "); uint64_t _i = (uint64_t)("); ARG(1);
       put(b, "); _i < (uint64_t)_v[0] ? _v[_i + 2] : 0L; })"); return 1;
     case LIN_VOP_SET:
@@ -5975,7 +6040,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
           put(&fb, "static int64_t f%d_d(int64_t *dst", i); for (int j = 0; j < funs[i].arity; j++) put(&fb, ", int64_t p%d", j); fv_params(&fb, i, 1, 1); put(&fb, ") { LIN_ENTER; ");
           tailpos = 1; ok = emit_fn_body(&fb, &pre, funs[i].body); tailpos = 0; put(&fb, "; }\n");
           }
-        } else { put(&fb, ") { LIN_ENTER; "); ok = emit_fn_body(&fb, &pre, funs[i].body); put(&fb, "; }\n"); }
+        } else { put(&fb, ") { LIN_ENTER; "); ok = emit_float_fold(&fb, &pre, i) && emit_fn_body(&fb, &pre, funs[i].body); put(&fb, "; }\n"); }
       }
       Buf eb = nbuf(1024);                             /* the entry's call, as an expression of its parameters */
       emitting = -1; fscope++; ok = ok && emit_region(&eb, &pre, entry, 0, 4096);

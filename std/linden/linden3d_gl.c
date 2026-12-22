@@ -333,6 +333,17 @@ static const char *VS_SPLAT = GLSL_HEAD GLSL_COMMON
   "layout(location = 0) in vec2 a_c; layout(location = 1) in uint a_i;\n"
   "uniform sampler2D t_sp; uniform int u_sprow; uniform float u_cx, u_cy;\n"
   "uniform sampler2D t_un;\n"
+  "uniform sampler2D t_li; uniform int u_nli, u_litw;\n"
+  "vec3 lamps(vec3 p, vec3 n, bool two) {\n"   /* (splat_lamps) */
+  "  vec3 e = vec3(0.0);\n"
+  "  for (int i = 0; i < u_nli; i++) {\n"
+  "    vec4 a = texelFetch(t_li, ivec2((i * 2) % u_litw, (i * 2) / u_litw), 0), c = texelFetch(t_li, ivec2((i * 2 + 1) % u_litw, (i * 2 + 1) / u_litw), 0);\n"
+  "    vec3 d = a.xyz - p; float d2 = dot(d, d), r2 = a.w * a.w; if (d2 >= r2) continue;\n"
+  "    float nl = dot(n, d) / max(sqrt(d2), 1e-4); if (two) nl = abs(nl); if (nl <= 0.0) continue;\n"
+  "    float f = 1.0 - (d2 * d2) / (r2 * r2); e += c.rgb * (nl * f * f / (d2 + 1.0));\n"
+  "  }\n"
+  "  return e;\n"
+  "}\n"
   "flat out vec3 v_conic; flat out vec2 v_ctr; flat out vec4 v_col;\n"
   "float untone(float c) { float k = c * 1024.0; if (!(k > 0.0)) return 0.0; if (k >= 1024.0) return texelFetch(t_un, ivec2(1024, 0), 0).r;\n"
   "  int i = int(k); float t = k - float(i); float a = texelFetch(t_un, ivec2(i, 0), 0).r; return a + (texelFetch(t_un, ivec2(i + 1, 0), 0).r - a) * t; }\n"
@@ -360,10 +371,13 @@ static const char *VS_SPLAT = GLSL_HEAD GLSL_COMMON
   "  vec3 col;\n"
   "  if (t2.z > 0.5) {\n"   /* (baked: the light it was seen in, from where it is seen) */
   "    vec4 t6 = texelFetch(t_sp, b + ivec2(6, 0), 0), t7 = texelFetch(t_sp, b + ivec2(7, 0), 0); vec3 vd = q / sqrt(max(dot(q, q), 1e-12));\n"
-  "    col = vec3(untone(t4.x + dot(t5.xyz, vd)), untone(t4.y + dot(vec3(t5.w, t6.xy), vd)), untone(t4.z + dot(vec3(t6.zw, t7.x), vd)));\n"
+  "    vec3 seen = vec3(t4.x + dot(t5.xyz, vd), t4.y + dot(vec3(t5.w, t6.xy), vd), t4.z + dot(vec3(t6.zw, t7.x), vd));\n"
+  "    col = vec3(untone(seen.x), untone(seen.y), untone(seen.z));\n"
+  "    if (u_nli > 0) col += max(seen, vec3(0.0)) * lamps(p, t3.xyz, true);\n"
   "  } else {\n"
   "    vec3 n = t3.xyz, irr = u_lf == 1 ? t5.xyz : hemi(n);\n"
   "    float ndl = dot(n, u_sun); if (ndl > 0.0) irr += u_sunc * (ndl * shadow_at(p, n));\n"
+  "    irr += lamps(p, n, false);\n"
   "    col = fog_over(t4.xyz * irr, q);\n"
   "  }\n"
   "  v_col = vec4(col, op);\n"
@@ -828,6 +842,8 @@ static int gpu_render(uint32_t *fb, int W, int H, int x, int y, int w, int h) {
     gl.Uniform1f(U(G.p_splat, "u_cx"), cam.cx); gl.Uniform1f(U(G.p_splat, "u_cy"), cam.cy); gl.Uniform1i(U(G.p_splat, "u_sprow"), G.sp_row);
     gl.ActiveTexture(GL_TEXTURE0 + 4); gl.BindTexture(GL_TEXTURE_2D, G.sp_tex); gl.Uniform1i(U(G.p_splat, "t_sp"), 4);
     gl.ActiveTexture(GL_TEXTURE0 + 5); gl.BindTexture(GL_TEXTURE_2D, G.untone_tex); gl.Uniform1i(U(G.p_splat, "t_un"), 5);
+    gl.ActiveTexture(GL_TEXTURE0 + 3); gl.BindTexture(GL_TEXTURE_2D, nlights ? G.li_tex : 0);
+    gl.Uniform1i(U(G.p_splat, "t_li"), 3); gl.Uniform1i(U(G.p_splat, "u_nli"), nlights); gl.Uniform1i(U(G.p_splat, "u_litw"), G.li_tw);
     gl.BindVertexArray(G.vao_quad); gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, nsp);
     gl.Disable(GL_BLEND); gl.DepthMask(GL_TRUE);
   }

@@ -5,6 +5,7 @@
 #     counts the splats seen;
 #   * the picture is the same whatever the threads (the splats are sorted stably, a tile blended by one thread);
 #   * A MESH SHADOWS THE SPLATS: the cube drawn so only the sun sees it (l3.shadow) darkens splats and nothing else;
+#   * A LAMP LIGHTS THE SPLATS: without the cube's point light pixels are darker, and none brighter;
 #   * THE SPLATS HIDE A MESH: the cube behind the far wall, where its shadow falls behind it too, changes nothing.
 set -u
 LIN_BIN=${LIN_BIN:-./lin}
@@ -52,7 +53,22 @@ EOF
 [ "$darker" -gt 50 ] || fail "the cube's shadow darkened $darker pixels of the splats"
 [ "$brighter" -eq 0 ] || fail "a shadow made $brighter pixels brighter"
 
-# 3. the splats in front of a mesh: the cube behind the far wall (z 8, 5 high) changes no pixel
+# 3. a lamp's light on the splats: the scene with no cube, with the lamp and with it turned off
+LAMP='40.0 6.0 0.5 5.0'
+grep -qF "$LAMP" examples/linden/.splatyard_none.lin || fail "splatyard.lin's lamp is not written as this test expects"
+sed "s/$LAMP/0.0 0.0 0.0 5.0/" examples/linden/.splatyard_none.lin > examples/linden/.splatyard_dark.lin
+run examples/linden/.splatyard_dark.lin "$TMP/dark.ppm" >/dev/null
+read -r lit dimmed <<< "$(python3 -c '
+import sys
+def px(f): return open(f, "rb").read().split(b"\n", 3)[3]
+a, b = px(sys.argv[1]), px(sys.argv[2])
+print(sum(1 for i in range(0, len(a), 3) if sum(b[i:i + 3]) > sum(a[i:i + 3]) + 6),
+      sum(1 for i in range(0, len(a), 3) if sum(b[i:i + 3]) + 3 < sum(a[i:i + 3])))
+' "$TMP/dark.ppm" "$TMP/none.ppm")"
+[ "${lit:-0}" -gt 100 ] || fail "the lamp lit ${lit:-no} pixels"
+[ "${dimmed:-1}" -eq 0 ] || fail "a lamp made ${dimmed:-some} pixels darker"
+
+# 4. the splats in front of a mesh: the cube behind the far wall (z 8, 5 high) changes no pixel
 variant hidden '(l3.draw 0 -1 0.0 1.0 11.0 a 0.3 0.0 1.0'
 run examples/linden/.splatyard_hidden.lin "$TMP/hidden.ppm" >/dev/null
 # (a pixel counts as covered once under 1/255 of it shows: what is left behind can move it by a level, no more)

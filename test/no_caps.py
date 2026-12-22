@@ -70,6 +70,7 @@ DECLARED = {
     ("std/linden/splatpack_load.h", "#define UNTONE_N 1024"): "the inverse tone curve's table: its resolution, interpolated",
     ("std/linden/splatpack_load.h", "> 65535"): "a cloud id, as linden3d.c's ids: a number a game chooses",
     ("std/linden/splatpack_load.h", "> 4000000"): "probes in a pack: a corrupt count is refused before it is allocated (the converter makes at most half a million)",
+    ("std/drivers/fn.c", "#define FF_NODES 200"): "a counted float fold writes its step out as a tree: a bigger step keeps the loop it had, same answer",
     ("std/linden/linden3d.c", "#define RBITS 11"): "a radix sort's digit width: three passes over a depth's 31 bits, buckets that fit a cache",
     ("std/linden/linden3d.c", "< 63"): "the radix sort's passes: the key's bits 32..62, a positive float's (its sign bit is never set)",
     ("std/linden/linden3d.c", "#define M_PI 3"): "pi, for hosts whose math.h leaves it out",

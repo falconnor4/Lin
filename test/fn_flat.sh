@@ -63,5 +63,19 @@ if [ "$v" -lt 4 ]; then echo "fn_flat: spectralnorm: its rows were not made vect
 got=$(LIN_NATIVE_CACHE="$TMP/nb" LIN_FN_DEBUG=1 timeout 300 "$LIN_BIN" bench/nbody.lin 2>&1)
 if ! printf '%s\n' "$got" | grep -q '^=> -169267133$'; then echo "fn_flat: nbody: wrong answer"; fail=1; else pass=$((pass+1)); fi
 if printf '%s\n' "$got" | grep -q '^fn: declined: '; then echo "fn_flat: nbody: a unit was declined"; printf '%s\n' "$got" | grep '^fn: declined: '; fail=1; else pass=$((pass+1)); fi
+# A FLOAT FOLD OVER A VECTOR is a counted loop (see emit_float_fold): the same bits, added in the same order -- with
+# terms that do not add up associatively, an empty list, a second index moving beside the cursor, and a rest handed on.
+floats='(load "std/std.lin")
+(define upto (\i (\n (if (eq i n) nil (cons (fdiv 1.0 (i2f (add i 3))) (upto (add i 1) n))))))
+(define big (\n (\v (if (eq n 0) v (big (sub n 1) (cons (fmul 10000000000.0 (i2f n)) v))))))
+(define fsum (\l (\j (\acc (match l (nil acc) ((cons h t) (fsum t (add j 1) (fadd acc (fdiv h (i2f j))))))))))
+(define skip (\l (match l (nil nil) ((cons h t) t))))
+(let ((u (big 40 (upto 0 1000))))
+  (f2i (fmul 1000.0 (fadd (fsum u 1 0.0) (fadd (fsum (skip (skip u)) 7 0.5) (fsum (upto 0 0) 1 2.5))))))'
+printf '%s\n' "$floats" > "$TMP/fl.lin"
+want=$(LIN_FN_OFF=1 timeout 300 "$LIN_BIN" "$TMP/fl.lin" 2>&1 | tail -1)
+got=$(LIN_NATIVE_CACHE="$TMP/fl" LIN_FN_DEBUG=1 timeout 300 "$LIN_BIN" "$TMP/fl.lin" 2>&1)
+if [ "$(printf '%s\n' "$got" | tail -1)" != "$want" ]; then echo "fn_flat: float fold: got '$(printf '%s\n' "$got" | tail -1)', the net '$want'"; fail=1; else pass=$((pass+1)); fi
+if ! printf '%s\n' "$got" | grep -q 'a counted loop'; then echo "fn_flat: float fold: no counted loop"; fail=1; else pass=$((pass+1)); fi
 echo "fn_flat: $pass checks passed"
 exit $fail
