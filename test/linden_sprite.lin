@@ -1,0 +1,16 @@
+; SPRITES TRANSFORMED, AND LOOPING SOUND (test/linden_sprite.sh): a sprite half opaque, one turned a quarter, a
+; rectangle of one stretched; a short loop that plays on until it is faded out on the fifth frame.
+(load "std/std.lin")
+(load "std/linden/linden.lin")
+
+(define wave (\i (\a (if (eq i (alen a)) a (wave (add i 1) (aset a i 8000))))))
+(define tone (wave 0 (array 100 0)))
+(define sounds (\s (\r (if (eq s 1) (linden.loop_samples 7 tone 22050 100 r) (if (eq s 5) (linden.fade 7 0 0 r) r)))))
+(define draw (\s (linden.frame 64 36 (linden.clear 0
+  (linden.sprite_ex 0 0 0 0 8 8 0 128
+  (linden.sprite_ex 20 10 1 0 20 10 90 255
+  (linden.sprite_part 40 20 8 8 1 1 0 1 1
+  (linden.sprite 56 0 1
+  (sounds s nil)))))))))
+(define update (\s (\keys (add s 1))))
+(linden.game_with (list2 (linden.art "11/11") (linden.art "4b")) draw update 0)

@@ -138,7 +138,11 @@ static void unify(Type *x, Type *y) {
        for polymorphic values -- EXCEPT structured containers `list`/`string`,
        which must reject a raw numeral/arrow ((head 5), (cons 1 2) stay errors). */
     if (x->kind == TARROW || y->kind == TARROW) {
-      Type *nom = (x->kind == TNOM) ? x : y;
+      Type *nom = (x->kind == TNOM) ? x : y, *arr = (x->kind == TNOM) ? y : x;
+      if (arr->name && nom->name && (!strcmp(nom->name, "num") || !strcmp(nom->name, "float") || !strcmp(nom->name, "bool")
+                                     || !strcmp(nom->name, "list") || !strcmp(nom->name, "string"))) {   /* (see A WRONG ARGUMENT COUNT) */
+        terr = tctx; tfail("`%s` takes %d arguments, given %d: a function where a %s is needed", arr->name, arr->id >> 16, arr->id & 0xffff, nom->name);
+      }
       if (nom->name && (!strcmp(nom->name, "list") || !strcmp(nom->name, "string"))) tmismatch(x, y);
       return;
     }
@@ -162,6 +166,7 @@ static void env_push(const char *name, Scheme s) {
 }
 
 static void def_type(Def *d);
+static int env_local(const char *name) { for (int i = envn - 1; i >= 0; i--) if (!strcmp(env[i].name, name)) return 1; return 0; }
 static Scheme *env_find(const char *name) {
   for (int i = envn - 1; i >= 0; i--) if (!strcmp(env[i].name, name)) return &env[i].s;
   Def *d = def_find(name);
@@ -302,7 +307,26 @@ static Type *infer(Term *t) {
       Type *b = infer(t->l->l); envn--; return b;
     }
     Type *f = infer(t->l), *x = infer(t->r), *r = tvar();
-    tctx = t; unify(f, tarrow(x, r)); return r;
+    /* A WRONG ARGUMENT COUNT.  Application is curried, and a number may be applied or a function stand for one (a
+       numeral IS a function), so the types alone let `(add s (f 1))` through, `f` taking two, and the program prints a
+       page of lambdas.  A call of a definition with fewer arguments than it has lambdas is marked on its type, and a
+       number, boolean, list or string needed there is an error that says so; more arguments than it takes, where what
+       it returns is a number, is one too. */
+    int given = 1; const Term *h = t->l; while (h && h->type == TAPP && h->l && h->l->type != TLAM) { given++; h = h->l; }
+    Def *d = h && h->type == TVAR && !env_local(h->name) ? def_find(h->name) : NULL;
+    int arity = 0; if (d) for (const Term *b = d->term; b && b->type == TLAM && arity < 0x7fff; b = b->l) arity++;
+    if (arity && given == arity + 1) {
+      Type *ft = find(f);
+      if (ft->kind == TNOM && ft->name && (!strcmp(ft->name, "num") || !strcmp(ft->name, "float"))) {
+        terr = t; tfail("`%s` takes %d argument%s, given more", h->name, arity, arity == 1 ? "" : "s");
+      }
+    }
+    tctx = t; unify(f, tarrow(x, r));
+    if (given < arity && given <= 0xffff) {
+      Type *rt = find(r);
+      if (rt->kind == TARROW) { Type *part = tarrow(rt->a, rt->b); part->name = h->name; part->id = arity << 16 | given; return part; }
+    }
+    return r;
   }
   case TLET: {
     if (env_find(t->name)) {

@@ -37,6 +37,8 @@
 ;     (image x y w h pixels r)     w*h colours (a vector), row by row: a rendered view
 ;     (sprite x y id r)            a sprite (below), at its own size
 ;     (sprite_at x y id flags s r) mirrored (flags: flip_x, flip_y, or both added) and s pixels a pixel
+;     (sprite_ex x y id flags w h angle alpha r), (sprite_part x y w h id sx sy sw sh r)  scaled, turned,
+;                                  blended; a rectangle of one.  (loop_samples n data rate vol r), (fade n vol ms r)
 ;     (sound wave f0 f1 ms vol r)  a sound starts: wave square/triangle/saw/noise, a tone sliding from f0
 ;                                  to f1 Hz over ms milliseconds, vol percent.  coin, jump, hit, boom are ready.
 ;
@@ -114,6 +116,10 @@
 
 (define sprite (\x (\y (\id (\r (cons 9 (cons x (cons y (cons id (cons 0 (cons 1 r)))))))))))
 (define sprite_at (\x (\y (\id (\fl (\s (\r (cons 9 (cons x (cons y (cons id (cons fl (cons s r)))))))))))))
+; a sprite drawn w by h at x y, turned `angle` degrees about its middle, `alpha` of 255 opaque (its own
+; see-through pixels blend too); and a rectangle sx sy sw sh of one, stretched -- a wall's column of its texture
+(define sprite_ex (\x (\y (\id (\fl (\w (\h (\angle (\alpha (\r (cons 13 (cons x (cons y (cons w (cons h (cons id (cons 0 (cons 0 (cons 0 (cons 0 (cons fl (cons angle (cons alpha r)))))))))))))))))))))))
+(define sprite_part (\x (\y (\w (\h (\id (\sx (\sy (\sw (\sh (\r (cons 13 (cons x (cons y (cons w (cons h (cons id (cons sx (cons sy (cons sw (cons sh (cons 0 (cons 0 (cons 255 r))))))))))))))))))))))))
 (define flip_x 1)
 (define flip_y 2)
 
@@ -121,6 +127,10 @@
 (define sound (\wave (\f0 (\f1 (\ms (\vol (\r (cons 10 (cons wave (cons f0 (cons f1 (cons ms (cons vol r)))))))))))))
 ; recorded sound: a vector of samples (mono, -32768..32767), `rate` a second, at vol percent
 (define samples (\data (\rate (\vol (\r (cons 12 (cons rate (cons vol (cons (alen data) (linden.pixels data (alen data) r))))))))))
+; music: samples played round as loop number n (the same samples again only set its volume), and its volume taken
+; to vol over ms milliseconds, 0 stopping it
+(define loop_samples (\n (\data (\rate (\vol (\r (cons 14 (cons n (cons rate (cons vol (cons (alen data) (linden.pixels data (alen data) r))))))))))))
+(define fade (\n (\vol (\ms (\r (cons 15 (cons n (cons vol (cons ms r)))))))))
 (define square 0)
 (define triangle 1)
 (define saw 2)

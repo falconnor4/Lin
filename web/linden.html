@@ -118,7 +118,15 @@ cv.addEventListener('pointermove', (e) => {   // the mouse, in the picture's own
   mouse[0] = Math.max(0, Math.min(fw - 1, ((e.clientX - r.left) * sx - view.x) * fw / view.w | 0));
   mouse[1] = Math.max(0, Math.min(fh - 1, ((e.clientY - r.top) * sy - view.y) * fh / view.h | 0));
 });
-cv.addEventListener('pointerdown', () => { mouse[2] = 1; cv.focus(); }); cv.addEventListener('pointerup', () => { mouse[2] = 0; });
+// buttons as the desktop window numbers them (1 left, 2 middle, 4 right; 8 and 16 the wheel, up and down); one pressed
+// and let go between frames is kept for the next
+let hit = 0;
+const bit = (b) => [1, 2, 4][b] || 0;
+cv.addEventListener('pointerdown', (e) => { mouse[2] |= bit(e.button); hit |= bit(e.button); cv.focus(); });
+cv.addEventListener('pointerup', (e) => { mouse[2] &= ~bit(e.button); });
+cv.addEventListener('pointercancel', () => { mouse[2] = 0; });
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+cv.addEventListener('wheel', (e) => { if (e.deltaY) hit |= e.deltaY < 0 ? 8 : 16; e.preventDefault(); }, { passive: false });
 function fullscreen() {
   if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen?.().catch(() => {});
 }
@@ -247,7 +255,7 @@ async function start() {
     // shows its next picture, draw that.
     let n = 0, ms = 0, last = performance.now();
     const tick = () => {
-      lin._linden_input(held | touch | pad(), mouse[0], mouse[1], mouse[2]);
+      lin._linden_input(held | touch | pad(), mouse[0], mouse[1], mouse[2] | hit); hit = 0;
       const t0 = performance.now(), alive = lin._lin_resume(); ms += performance.now() - t0; n++;
       blit(); sound();
       const now = performance.now();

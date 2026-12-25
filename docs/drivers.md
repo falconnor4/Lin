@@ -427,7 +427,7 @@ being compiled, a shared value is remembered by the variables it reads rather
 than by every binder it sits under. The core's reduction can leave a `let`'s
 value inside lambdas that it never reads (an inlined operator's operand list),
 and keyed by those, a value nested `k` lets deep was evaluated `2^k` times. A
-compile attempt also stops at 256 MB of its own memory (`LIN_FN_MEM_MB`), as it
+compile attempt also stops at 1024 MB of its own memory (`LIN_FN_MEM_MB`, and says so when a call is left to the net), as it
 stops when it runs out of fuel: an attempt that unrolls a loop on known values
 until it gives up used to hold everything it made until then. Working out what
 a value reads is bounded over a run by the evaluation it serves (eight visits
@@ -546,7 +546,8 @@ whole new one. `LIN_FN_TIER=0` compiles `-O3` at once.
 | `LIN_FN_NO_KT=1` | Always write a call's constants as literals, building a unit per value (for comparison) |
 | `LIN_FN_NOFUSE=1` | Do not fuse loops (for comparison) |
 | `LIN_FN_NOFLAT=1` | Keep every list as cells instead of making lists a unit only walks [vectors](#lists-as-vectors) (for comparison) |
-| `LIN_FN_MEM_MB` | The memory one compile attempt may use before it declines, in MB (default 256) |
+| `LIN_FN_MEM_MB` | The memory one compile attempt may use before it declines, in MB (default 1024); a decline for it prints a warning |
+| `LIN_FN_NOSHARE` | `1` compiles every use of a helper where it is used, instead of once as a function of its own |
 | `LIN_PL_ROWS=1` | Store every input of a parallel loop's elements per element (for comparison) |
 | `LIN_PL_FOLD=1` | Fold a parallel loop's elements one push at a time instead of writing them into the vector (for comparison) |
 | `LIN_FLAT_VEC_OFF=1` | Build the list cells of a vector handed to a turn's call (for comparison) |

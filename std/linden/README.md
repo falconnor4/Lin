@@ -249,13 +249,16 @@ Sprites are pictures made once when a game starts and then drawn by number. Give
 In pixel art, `0`-`9` and `a`-`f` are the palette (black, white, dark grey, light
 grey, red, orange, yellow, light green, green, dark green, sky blue, blue, navy,
 purple, pink, brown) and `.` or a space is see-through. PNGs may be grey, RGB,
-RGBA or palette, 8 bits a channel or palette 1 to 8 bits, not interlaced; a pixel
-less than half opaque is see-through.
+RGBA or palette, 8 bits a channel or palette 1 to 8 bits, not interlaced.  `sprite`
+and `sprite_at` draw a pixel solid if it is at least half opaque and not at all
+otherwise; `sprite_ex` and `sprite_part` blend each pixel by its opacity.
 
 | Command | Draws |
 |---------|-------|
 | `(sprite x y id r)` | Sprite `id` with its top left at `x y` |
 | `(sprite_at x y id flags s r)` | The same, `flip_x` and/or `flip_y` (added), `s` pixels per pixel |
+| `(sprite_ex x y id flags w h angle alpha r)` | Sprite `id` drawn `w` by `h`, turned `angle` degrees clockwise about its middle, `alpha` of 255 opaque |
+| `(sprite_part x y w h id sx sy sw sh r)` | The rectangle `sx sy sw sh` of sprite `id` stretched to `w` by `h` (a column of a wall's texture, a frame of a sheet) |
 
 ## Sound
 
@@ -265,6 +268,8 @@ A sound is a command in the frame it starts in:
 |---------|-------|
 | `(sound wave f0 f1 ms vol r)` | `wave` (`square`, `triangle`, `saw`, `noise`) sliding from `f0` to `f1` Hz over `ms` milliseconds, `vol` percent loud |
 | `(samples data rate vol r)` | Recorded sound: a vector of mono samples (-32768..32767), `rate` a second, `vol` percent loud |
+| `(loop_samples n data rate vol r)` | Music: the samples played round and round as loop `n`.  The same samples again only set the volume; others start over |
+| `(fade n vol ms r)` | Loop `n`'s volume taken to `vol` over `ms` milliseconds; 0 stops it |
 | `(coin r)`, `(jump r)`, `(hit r)`, `(boom r)` | Ready-made effects |
 
 Any number of sounds mix. In a window they play through ALSA, in the browser
@@ -284,7 +289,10 @@ last frame: `(down keys key_left)`, `(pressed keys key_start)`.
 | `key_quit` | Escape, closing the window, or the end of a headless run |
 | `key_rewind` | Backspace or R (what `LINDEN_REWIND` steps back with; a game may read it too) |
 
-`(mouse)` and `(ticks)` are effects too, read with `io_wait`.
+`(mouse)` and `(ticks)` are effects too, read with `io_wait`.  The mouse's buttons
+(1 left, 2 middle, 4 right, 8 wheel up, 16 wheel down) are those down now and
+those pressed since the last frame, so a click or a wheel notch shorter than a
+frame is not lost.
 
 ## More than one effect a frame
 

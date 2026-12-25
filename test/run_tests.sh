@@ -223,6 +223,14 @@ fi
 rm -f "$LN_LOG"
 # Tier 2.7961: per-pixel Lin shaders (std/linden/shader.lin): three examples at two window sizes, each picture the
 # window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
+FS_LOG=$(mktemp)
+if bash test/fn_share.sh "$LIN_BIN" "$STD_DIR" >"$FS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
+  rm -f "$FS_LOG"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_share.sh"; cat "$FS_LOG"; rm -f "$FS_LOG"
+fi
+
 LS_LOG=$(mktemp)
 if bash test/linden_shader.sh "$LIN_BIN" >"$LS_LOG" 2>&1; then
   pass=$((pass+1)); total_checks=$((total_checks + 26)); echo "PASS test/linden_shader.sh ($(tail -1 "$LS_LOG"))"
@@ -250,6 +258,14 @@ fi
 rm -f "$LC_LOG"
 # Linden's splats: the world that stands still as 3D Gaussians, what moves as meshes -- the same picture on any
 # number of threads, a mesh's shadow on the splats, a mesh hidden behind them (test/linden_splats.sh).
+FS_LOG=$(mktemp)
+if bash test/fn_share.sh "$LIN_BIN" "$STD_DIR" >"$FS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
+  rm -f "$FS_LOG"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_share.sh"; cat "$FS_LOG"; rm -f "$FS_LOG"
+fi
+
 LS_LOG=$(mktemp)
 if LIN_BIN="$LIN_BIN" bash test/linden_splats.sh >"$LS_LOG" 2>&1; then
   pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/linden_splats.sh ($(tail -1 "$LS_LOG"))"
@@ -726,6 +742,22 @@ if bash test/linden_media.sh "$LIN_BIN" "$STD_DIR" >"$LM_LOG" 2>&1; then
   rm -f "$LM_LOG"
 else
   fail=$((fail+1)); echo "FAIL test/linden_media.sh"; cat "$LM_LOG"; rm -f "$LM_LOG"
+fi
+
+FS_LOG=$(mktemp)
+if bash test/fn_share.sh "$LIN_BIN" "$STD_DIR" >"$FS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
+  rm -f "$FS_LOG"
+else
+  fail=$((fail+1)); echo "FAIL test/fn_share.sh"; cat "$FS_LOG"; rm -f "$FS_LOG"
+fi
+
+LS_LOG=$(mktemp)
+if bash test/linden_sprite.sh "$LIN_BIN" "$STD_DIR" >"$LS_LOG" 2>&1; then
+  pass=$((pass+1)); total_checks=$((total_checks + 2)); echo "PASS test/linden_sprite.sh ($(tail -1 "$LS_LOG"))"
+  rm -f "$LS_LOG"
+else
+  fail=$((fail+1)); echo "FAIL test/linden_sprite.sh"; cat "$LS_LOG"; rm -f "$LS_LOG"
 fi
 
 # ----------------------------------------------------------------------------
