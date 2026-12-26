@@ -90,6 +90,7 @@ void open_namespace(const char *name) {
    latest definition, grown with the table (a prelude makes thousands of lookups; a scan per lookup was a third
    of startup). */
 static int *def_ix; static size_t def_ixcap;
+static int parse_std;                              /* the file being read is the standard library's (load_file) */
 static size_t def_hash(const char *s) { uint64_t h = 1469598103934665603ull; for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull; return (size_t)h; }
 static void def_index(int i) {
   if ((size_t)ndefs * 2 >= def_ixcap) {
@@ -1177,6 +1178,48 @@ static Term *strict_entry(const char *self, Term *def) {
   return def;
 }
 
+/* LIBRARY NAMES.  Definitions share one table and are looked up when used, so a program naming something `snd`
+   took the standard library's `snd` from under the library's own code.  Where a program and the library both define
+   a name, the library's is renamed " std:<name>" and so is every use of it in the library; the program's keeps the
+   name. */
+static const char **shadowed; static int nshadowed, cshadowed;
+static const char *std_name(const char *n) { return lin_internf(" std:%s", n); }
+static void rename_free(Term *t, const char *from, const char *to, Guard *b) {
+  int pushed = 0;
+  for (; t; t = t->r) {
+    if (t->type == TVAR) { if (!strcmp(t->name, from) && !guard_has(b, from)) t->name = to; break; }
+    if (t->type == TLAM || t->type == TLET) { guard_push(b, t->name); pushed++; }
+    rename_free(t->l, from, to, b);
+  }
+  b->count -= pushed;
+}
+static void rename_uses(Def *d, const char *from) {
+  Guard b = {0}; const char *to = std_name(from);
+  rename_free(d->term, from, to, &b);
+  if (d->raw) rename_free(d->raw, from, to, &b);
+  free(b.names);
+}
+static void keep_library_names(int me) {
+  Def *d = &defs[me], *old = lookup_raw(d->name);
+  if (old && old != d && old->std != d->std) {       /* a clash: the library's takes its private name */
+    Def *lib = d->std ? d : old; const char *name = d->name;
+    lib->name = std_name(name);
+    if (nshadowed == cshadowed) shadowed = realloc(shadowed, sizeof *shadowed * (size_t)(cshadowed = cshadowed ? cshadowed * 2 : 8));
+    shadowed[nshadowed++] = name;
+    for (int i = 0; i < ndefs; i++) if (defs[i].std) rename_uses(&defs[i], name);
+    memset(def_ix, -1, def_ixcap * sizeof *def_ix);  /* (a name changed: indexed again, in order) */
+    for (int i = 0; i < ndefs; i++) def_index(i);
+    return;
+  }
+  if (d->std) {                                      /* a later library definition: clashes and uses as above */
+    for (int k = 0; k < nshadowed; k++) {
+      if (!strcmp(d->name, shadowed[k])) d->name = std_name(d->name);
+      rename_uses(d, shadowed[k]);
+    }
+  }
+  def_index(me);
+}
+
 static void process_def(Term *t) {
   if (ndefs >= defcap) defs = realloc(defs, (size_t)(defcap = defcap ? defcap * 2 : 128) * sizeof(Def));
   Scheme sch; sch.nq = 0; sch.t = NULL;   /* TDEF's scheme is inferred on first reference; TDEFX's IS the annotation */
@@ -1202,7 +1245,7 @@ static void process_def(Term *t) {
       term_free(defs[i].expanded); defs[i].expanded = NULL;
       term_free(defs[i].expanded_sh); defs[i].expanded_sh = NULL;
     }
-  def_index((int)(d - defs));
+  d->std = parse_std;
   d->sch = sch; d->typed = (t->type == TDEFX); d->rec = rec; d->raw = NULL;
   /* A self-referential body becomes the standard fixpoint `Y (\name. body)`.  The binder carries
      `t->name` and NOT the namespace-qualified `d->name`: qualify_free runs before this def exists,
@@ -1211,6 +1254,7 @@ static void process_def(Term *t) {
   else d->term = t->l;
   t->l = NULL;
   d->expanded = NULL; d->expanded_sh = NULL; d->compiled = NULL; d->comp_tried = 0; d->typing = 0;
+  if (!dsn) keep_library_names((int)(d - defs)); else def_index((int)(d - defs));
 }
 
 #include <unistd.h>
@@ -1403,7 +1447,7 @@ static void lazy_demand(const char *name) {
   if (!nlzm || !name || !*name) return;
   if (strchr(name, '.')) { lazy_try(name); return; }
   if (curr_ns[0] && lazy_try(dotted(curr_ns, name))) return;
-  { Def *d = lookup_raw(name); if (d && d->prog) return; }   /* (the program's own: def_find takes it first) */
+  { Def *d = lookup_raw(name); if (d && d->prog && !(parse_std && !d->std)) return; }   /* (the program's own: def_find takes it first) */
   for (int o = n_open_ns - 1; o >= 0; o--) if (lazy_try(dotted(open_ns[o], name))) return;
   lazy_try(name);
 }
@@ -1472,7 +1516,6 @@ static void annot_flush(int from, int final) {
   nannq = keep;
 }
 static void export_namespace(const char *name);   /* (export <ns>) re-export */
-static int parse_std;                              /* the file being read is the standard library's (load_file) */
 static void form_cb(Term *t, const char *perr, void *ud) {
   (void)ud;
   if (io_suspended) { term_free(t); return; }   /* (a suspended form has not finished: nothing after it runs yet) */
@@ -1524,7 +1567,7 @@ static void export_namespace(const char *name) {
        (measured: a program's own `(datatype List (nil) (cons ..))` read as the core's list after a later form
        made std load list.lin). */
     Def *prev = quiet_forms ? lookup_raw(out[k]) : NULL;
-    if (prev && prev->prog) continue;
+    if (prev && prev->prog && !(parse_std && !prev->std)) continue;
     const char *fullname = lin_internf("%s.%s", name, out[k]);
     process_def(term_new(TDEF, out[k], term_new(TVAR, fullname, NULL, NULL), NULL));
   }

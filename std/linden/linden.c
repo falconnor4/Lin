@@ -76,6 +76,7 @@
 #include "../../src/lin.h"
 #include "linden3d.h"
 #include "collide.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,9 @@ static int W, H;                 /* the current frame's size (the program states
 static uint32_t *fb;             /* W*H, 0xRRGGBB */
 static int held, prev_held;      /* buttons */
 static int mouse_x, mouse_y, mouse_b;
+/* A CLICK SHORTER THAN A FRAME is still a click -- a wheel's notch is nothing else: the buttons pressed since the
+   last frame are kept (mouse_hit) and the frame's answer is what is down or was (mouse_now, what `mouse` reads). */
+static int mouse_hit, mouse_now;
 /* the other players (THE OTHER PLAYERS, above): what the game sent last, and what the host received from the
    others -- npeer records of `stride` words, each the player's number and then its words (0 past what it sent) */
 static int64_t *net_out; static int net_nout, net_cout, net_seq;
@@ -251,7 +255,7 @@ static int sprite_art(const char *s) {
     if (c == '/' || c == '\n') { y++; x = 0; continue; }
     if (c == '\r' || c == '\t') continue;
     int k = c >= '0' && c <= '9' ? (int)(c - '0') : c >= 'a' && c <= 'f' ? (int)(c - 'a' + 10) : c >= 'A' && c <= 'F' ? (int)(c - 'A' + 10) : -1;
-    if (k >= 0 && y < h) px[(size_t)y * w + x] = 0x01000000u | palette[k];
+    if (k >= 0 && y < h) px[(size_t)y * w + x] = 0xff000000u | palette[k];
     x++;
   }
   return sprite_add(w, h, px);
@@ -399,7 +403,7 @@ static int sprite_png(const char *path) {
       else { const unsigned char *p = row + x * chans;
         argb = ctype == 0 ? 0xff000000u | p[0] * 0x010101u : ctype == 4 ? (uint32_t)p[1] << 24 | p[0] * 0x010101u
              : ctype == 2 ? 0xff000000u | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2] : (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]; }
-      px[(size_t)y * w + x] = (argb >> 24) >= 128 ? 0x01000000u | (argb & 0xffffff) : 0;
+      px[(size_t)y * w + x] = argb >> 24 ? argb : 0;   /* (its opacity kept: `sprite_ex` blends it) */
     }
     memcpy(prev, row, stride);
   }
@@ -418,7 +422,43 @@ static void draw_sprite(int64_t x, int64_t y, int64_t id, int64_t flags, int64_t
   const Sprite *sp = &sprites[id];
   for (int j = 0; j < sp->h; j++) for (int i = 0; i < sp->w; i++) {
     uint32_t c = sp->px[(size_t)((flags & 2) ? sp->h - 1 - j : j) * sp->w + ((flags & 1) ? sp->w - 1 - i : i)];
-    if (c) fill_rect(x + i * s, y + j * s, s, s, c & 0xffffff);
+    if (c >> 24 >= 128) fill_rect(x + i * s, y + j * s, s, s, c & 0xffffff);
+  }
+}
+/* `13 x y w h id sx sy sw sh flags angle alpha`: the sprite's rectangle sx sy sw sh (sw or sh 0: all of it) drawn
+   w by h at x y, turned `angle` degrees clockwise about its middle, and blended: each pixel by its own opacity times
+   alpha/255.  Nearest pixel; flags as for a sprite. */
+static void draw_sprite_ex(const int64_t *p) {
+  int64_t id = p[4], flags = p[9], alpha = p[11] > 255 ? 255 : p[11];
+  if (id < 0 || id >= nsprites || !sprites[id].px || alpha <= 0) return;
+  for (int k = 0; k < 4; k++) if (p[k] < -(1 << 24) || p[k] > (1 << 24)) return;   /* (far past any screen) */
+  const Sprite *sp = &sprites[id];
+  int64_t sx = p[5], sy = p[6], sw = p[7], sh = p[8];
+  if (sw == 0 || sh == 0) { sx = sy = 0; sw = sp->w; sh = sp->h; }
+  if (sx < 0 || sy < 0 || sw < 0 || sh < 0 || sx >= sp->w || sy >= sp->h) return;
+  if (sw > sp->w - sx) sw = sp->w - sx;
+  if (sh > sp->h - sy) sh = sp->h - sy;
+  double w = (double)p[2], h = (double)p[3];
+  if (w <= 0 || h <= 0) return;
+  double turn = (double)(p[10] % 360) * 3.14159265358979323846 / 180.0, co = cos(turn), si = sin(turn);
+  double cx = (double)p[0] + w / 2, cy = (double)p[1] + h / 2;
+  double ex = (fabs(co) * w + fabs(si) * h) / 2, ey = (fabs(si) * w + fabs(co) * h) / 2;
+  int x0 = cx - ex > 0 ? (int)(cx - ex) : 0, y0 = cy - ey > 0 ? (int)(cy - ey) : 0;
+  int x1 = cx + ex < W ? (int)ceil(cx + ex) : W, y1 = cy + ey < H ? (int)ceil(cy + ey) : H;
+  for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+    double dx = x + 0.5 - cx, dy = y + 0.5 - cy, u = co * dx + si * dy + w / 2, v = -si * dx + co * dy + h / 2;
+    if (!(u >= 0 && u < w && v >= 0 && v < h)) continue;
+    int64_t i = (int64_t)(u * (double)sw / w), j = (int64_t)(v * (double)sh / h);
+    if (i >= sw) i = sw - 1;
+    if (j >= sh) j = sh - 1;
+    if (flags & 1) i = sw - 1 - i;
+    if (flags & 2) j = sh - 1 - j;
+    uint32_t c = sp->px[(size_t)(sy + j) * sp->w + (sx + i)];
+    uint32_t a = (c >> 24) * (uint32_t)alpha / 255;
+    if (!a) continue;
+    uint32_t *d = &fb[(size_t)y * W + x], o = *d, out = 0;
+    for (int b = 0; b < 24; b += 8) out |= ((((c >> b) & 255) * a + ((o >> b) & 255) * (255 - a) + 127) / 255) << b;
+    *d = out;
   }
 }
 
@@ -431,13 +471,13 @@ static void draw_sprite(int64_t x, int64_t y, int64_t id, int64_t flags, int64_t
  * played; LINDEN_AUDIO=0 keeps it closed), the page's Web Audio in the browser, and headless a WAV file
  * (LINDEN_WAV=path) -- a frame's worth of samples a frame, so a scripted run sounds the same every time. */
 #define RATE 22050                       /* samples a second: enough for a beep's harmonics, and half the work */
-typedef struct { int wave; double f0, f1, ph; int64_t n, len; double vol; uint32_t lfsr; int16_t *pcm; int64_t npcm; } Voice;   /* (wave 4: recorded samples, ph the place in them, f0 the step) */
+typedef struct { int wave; double f0, f1, ph; int64_t n, len; double vol; uint32_t lfsr; int16_t *pcm; int64_t npcm, loop; double to, dvol; } Voice;   /* (wave 4: recorded samples, ph the place in them, f0 the step; loop: its number + 1, played round; to, dvol: a fade) */
 static Voice *voices; static int nvoices, cvoices;
 static int sound_used;
 static void sound_start(int64_t wave, int64_t f0, int64_t f1, int64_t ms, int64_t vol) {
   if (ms <= 0 || vol <= 0 || wave < 0 || wave > 3) return;
   if (nvoices == cvoices) { int c = cvoices ? cvoices * 2 : 8; Voice *t = realloc(voices, sizeof *t * (size_t)c); if (!t) return; voices = t; cvoices = c; }
-  voices[nvoices++] = (Voice){ (int)wave, (double)f0, (double)f1, 0, 0, ms * RATE / 1000, (vol > 100 ? 100 : vol) / 100.0, 0xACE1u, NULL, 0 };
+  voices[nvoices++] = (Voice){ (int)wave, (double)f0, (double)f1, 0, 0, ms * RATE / 1000, (vol > 100 ? 100 : vol) / 100.0, 0xACE1u, NULL, 0, 0, 0, 0 };
   sound_used = 1;
 }
 /* `12 rate vol n s0..sn-1` plays recorded samples: mono, -32768..32767, `rate` a second */
@@ -446,8 +486,33 @@ static void sound_samples(int64_t rate, int64_t vol, const int64_t *s, int64_t n
   if (nvoices == cvoices) { int c = cvoices ? cvoices * 2 : 8; Voice *t = realloc(voices, sizeof *t * (size_t)c); if (!t) return; voices = t; cvoices = c; }
   int16_t *pcm = malloc(sizeof *pcm * (size_t)n); if (!pcm) return;
   for (int64_t i = 0; i < n; i++) pcm[i] = (int16_t)(s[i] > 32767 ? 32767 : s[i] < -32768 ? -32768 : s[i]);
-  voices[nvoices++] = (Voice){ 4, (double)rate / RATE, 0, 0, 0, (int64_t)((double)n * RATE / (double)rate), (vol > 100 ? 100 : vol) / 100.0, 0, pcm, n };
+  voices[nvoices++] = (Voice){ 4, (double)rate / RATE, 0, 0, 0, (int64_t)((double)n * RATE / (double)rate), (vol > 100 ? 100 : vol) / 100.0, 0, pcm, n, 0, 0, 0 };
   sound_used = 1;
+}
+/* MUSIC.  `14 n rate vol count s..` plays samples round and round as loop number n -- given again with the same
+   samples it plays on (only the volume is set), with others it starts over -- and `15 n vol ms` takes its volume to
+   vol over ms milliseconds, stopping it if that is 0. */
+static void sound_loop(int64_t id, int64_t rate, int64_t vol, const int64_t *s, int64_t n) {
+  if (id < 0 || id == INT64_MAX || rate <= 0 || n <= 0) return;
+  double v = (vol > 100 ? 100 : vol < 0 ? 0 : vol) / 100.0;
+  for (int k = 0; k < nvoices; k++) if (voices[k].loop == id + 1) {
+    Voice *o = &voices[k];
+    int same = o->npcm == n && o->f0 == (double)rate / RATE;
+    for (int64_t i = 0; same && i < n; i++) same = o->pcm[i] == (int16_t)(s[i] > 32767 ? 32767 : s[i] < -32768 ? -32768 : s[i]);
+    if (same) { o->vol = o->to = v; o->dvol = 0; return; }
+    free(o->pcm); voices[k] = voices[--nvoices]; break;
+  }
+  int was = nvoices; sound_samples(rate, 100, s, n);
+  if (nvoices > was) { Voice *o = &voices[was]; o->loop = id + 1; o->vol = o->to = v; }
+}
+static void sound_fade(int64_t id, int64_t vol, int64_t ms) {
+  for (int k = 0; k < nvoices; k++) if (id >= 0 && id < INT64_MAX && voices[k].loop == id + 1) {
+    Voice *o = &voices[k];
+    o->to = (vol > 100 ? 100 : vol < 0 ? 0 : vol) / 100.0;
+    double len = ms > 0 ? (double)ms * RATE / 1000 : 1;
+    o->dvol = (o->to - o->vol) / len;
+    if (o->dvol == 0 && o->to == 0) o->len = o->n;
+  }
 }
 static void sound_mix(int16_t *out, int n) {
   for (int k = 0; k < n; k++) {
@@ -458,7 +523,17 @@ static void sound_mix(int16_t *out, int n) {
       if (o->wave == 4) {                            /* recorded: between the two samples around the place */
         int64_t i = (int64_t)o->ph; double u = o->ph - (double)i;
         double a = i < o->npcm ? o->pcm[i] : 0, b = i + 1 < o->npcm ? o->pcm[i + 1] : a;
-        s += (a + (b - a) * u) / 32768.0 * o->vol; o->ph += o->f0; o->n++; continue;
+        if (o->loop && i + 1 >= o->npcm) b = o->pcm[0];
+        s += (a + (b - a) * u) / 32768.0 * o->vol; o->ph += o->f0; o->n++;
+        if (o->loop) {
+          while (o->ph >= (double)o->npcm) o->ph -= (double)o->npcm;
+          o->n = 0;                                  /* (never done, until faded out) */
+          if (o->dvol != 0) {
+            o->vol += o->dvol;
+            if (o->dvol > 0 ? o->vol >= o->to : o->vol <= o->to) { o->vol = o->to; o->dvol = 0; if (o->to == 0) { o->loop = 0; o->len = 0; } }
+          }
+        }
+        continue;
       }
       double t = (double)o->n / (double)o->len, f = o->f0 + (o->f1 - o->f0) * t, ph = o->ph, w;
       switch (o->wave) {
@@ -492,7 +567,7 @@ static int render(int argc, const int64_t *a) {
     fb = nb; W = (int)fw; H = (int)fh;
     memset(fb, 0, (size_t)W * H * sizeof *fb);
   }
-  static const int len[] = { 1, 5, 5, 4, 7, 5, 5, 5, 0, 5, 5 };
+  static const int len[] = { 1, 5, 5, 4, 7, 5, 5, 5, 0, 5, 5, 0, 0, 12, 0, 3 };
   int i = 2;
   while (i < argc) {
     int64_t op = a[i++];
@@ -523,6 +598,12 @@ static int render(int argc, const int64_t *a) {
       if (n < 0 || n > argc - i) break;
       sound_samples(rate, vol, a + i, n); i += (int)n; continue;
     }
+    if (op == 14) {                                 /* (a loop: its number, then as `12`) */
+      if (i + 4 > argc) break;
+      int64_t id = a[i], rate = a[i + 1], vol = a[i + 2], n = a[i + 3]; i += 4;
+      if (n < 0 || n > argc - i) break;
+      sound_loop(id, rate, vol, a + i, n); i += (int)n; continue;
+    }
     if (op >= 16) {                                 /* the 3D view (linden3d.c) */
       int n3 = r3d_len(op);
       if (n3 < 0 || i + n3 > argc) break;
@@ -543,6 +624,8 @@ static int render(int argc, const int64_t *a) {
               fill_rect(p[0], p[1], 1, p[3], (uint32_t)p[4]); fill_rect(p[0] + p[2] - 1, p[1], 1, p[3], (uint32_t)p[4]); break;
       case 9: draw_sprite(p[0], p[1], p[2], p[3], p[4]); break;
       case 10: sound_start(p[0], p[1], p[2], p[3], p[4]); break;
+      case 13: draw_sprite_ex(p); break;
+      case 15: sound_fade(p[0], p[1], p[2]); break;
     }
   }
   return 1;
@@ -573,6 +656,7 @@ static int watch_changed(void) {
 }
 #endif
 static void tape(void) {
+  mouse_now = mouse_b | mouse_hit; mouse_hit = 0;
   if (tape_open < 0) {
     const char *r = getenv("LINDEN_RECORD"), *p = getenv("LINDEN_REPLAY");
     if (p && *p && !(tape_in = fopen(p, "r"))) fprintf(stderr, "linden: cannot read the tape %s\n", p);
@@ -588,7 +672,7 @@ static void tape(void) {
   if (tape_in) {
     long long k, x, y, b, ms;
     if (fscanf(tape_in, "%lld %lld %lld %lld %lld", &k, &x, &y, &b, &ms) == 5) {
-      held = (int)k | (held & K_QUIT); mouse_x = (int)x; mouse_y = (int)y; mouse_b = (int)b; frame_ms = ms;
+      held = (int)k | (held & K_QUIT); mouse_x = (int)x; mouse_y = (int)y; mouse_now = (int)b; mouse_hit = 0; frame_ms = ms;
       t_begin = now_ms() - (double)ms;                      /* (live time goes on from the tape's) */
     } else {
       fclose(tape_in); tape_in = NULL;                       /* the tape is over: the player's turn */
@@ -596,7 +680,7 @@ static void tape(void) {
       else fprintf(stderr, "linden: the tape is over at frame %lld: playing live\n", (long long)nframes);
     }
   }
-  if (tape_out) { fprintf(tape_out, "%d %d %d %d %lld\n", held, mouse_x, mouse_y, mouse_b, (long long)frame_ms); fflush(tape_out); }
+  if (tape_out) { fprintf(tape_out, "%d %d %d %d %lld\n", held, mouse_x, mouse_y, mouse_now, (long long)frame_ms); fflush(tape_out); }
 #ifndef __EMSCRIPTEN__
   if (watch_changed()) {
     if (tape_out) fclose(tape_out);
@@ -619,7 +703,7 @@ static int64_t answer(void) {
 LD_EXPORT uint32_t *linden_fb(void) { return fb; }
 LD_EXPORT int linden_w(void) { return W; }
 LD_EXPORT int linden_h(void) { return H; }
-LD_EXPORT void linden_input(int keys, int mx, int my, int mb) { held = keys; mouse_x = mx; mouse_y = my; mouse_b = mb; }
+LD_EXPORT void linden_input(int keys, int mx, int my, int mb) { held = keys; mouse_x = mx; mouse_y = my; mouse_b = mb; mouse_hit |= mb; }
 /* the other players: the page reads the words the game sent (a new send counts up linden_net_seq), and between
    frames hands over what it received -- linden_net_in(n, stride) gives it n records of stride words to fill, each
    the player's number and then its words; the game's queries answer from them from the next frame */
@@ -785,7 +869,7 @@ static void x_present(void) {
       case KeyPress: held |= key_bit(XLookupKeysym(&ev.xkey, 0)); break;
       case KeyRelease: held &= ~key_bit(XLookupKeysym(&ev.xkey, 0)); break;
       case MotionNotify: mouse_x = ev.xmotion.x / scale; mouse_y = ev.xmotion.y / scale; break;
-      case ButtonPress: mouse_b |= 1 << (ev.xbutton.button - 1); break;
+      case ButtonPress: mouse_b |= 1 << (ev.xbutton.button - 1); mouse_hit |= 1 << (ev.xbutton.button - 1); break;
       case ButtonRelease: mouse_b &= ~(1 << (ev.xbutton.button - 1)); break;
       case ClientMessage: if ((Atom)ev.xclient.data.l[0] == wm_delete) held |= K_QUIT; break;
       case DestroyNotify: held |= K_QUIT; break;
@@ -865,7 +949,7 @@ static int linden_ops(const char *fn, int argc, const int64_t *args, int64_t *ou
   if (!strcmp(fn, "size")) { native_size(); *out = (int64_t)native_w + 65536 * (int64_t)native_h; return 1; }
   if (r3d_call(fn, argc, args, out)) return 1;
   if (col_call(fn, argc, args, out, outkind)) return 1;
-  if (!strcmp(fn, "mouse")) { *out = (int64_t)mouse_x + 65536 * (int64_t)mouse_y + ((int64_t)mouse_b << 32); return 1; }
+  if (!strcmp(fn, "mouse")) { *out = (int64_t)mouse_x + 65536 * (int64_t)mouse_y + ((int64_t)mouse_now << 32); return 1; }
   if (!strcmp(fn, "sprite")) {
     /* kind, string, kind, string, ...: every sprite of the game in one call (a string reaches a call as one C
        string).  The answer is how many there are now; the first of these is numbered the count before. */

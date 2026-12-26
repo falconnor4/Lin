@@ -296,6 +296,19 @@ static char **ach; static size_t *achsz; static int nach, achcap, ach_cur = -1;
    fuel ran out and it was declined anyway.  So an attempt that has been handed FN_MEM_MB (LIN_FN_MEM_MB) declines
    as one out of fuel does. */
 static size_t ar_used, ar_budget;
+#define FN_INLINE_MB 256                             /* past this, helpers are compiled once and called (SHARED HELPERS) */
+static size_t ar_full(void) { const char *b = getenv("LIN_FN_MEM_MB"); return (size_t)(b && atoi(b) > 0 ? atoi(b) : 1024) << 20; }
+static int mem_hit;                                  /* the attempt passed its budget: said aloud if nothing compiles */
+/* (A decline is not an error and is not reported -- but this one can turn a two-second build into one that takes the
+   machine's memory, the net doing what the unit would have, so it says so, once a place.) */
+static void mem_warn(void) {
+  static int said_line = -1; static const char *said_file;
+  if (said_line == lin_form_line && said_file == lin_parse_file) return;
+  said_line = lin_form_line; said_file = lin_parse_file;
+  char at[512];
+  fprintf(stderr, "lin: warning: %s: the function compiler passed its memory limit (LIN_FN_MEM_MB, %zu) and left a call to the net, "
+                  "which can take far more time and memory; raise the limit\n", lin_where(at, sizeof at, lin_form_line), ar_budget >> 20);
+}
 static void *ar_keep(void *p) {
   if (narena >= arcap) arena = realloc(arena, (size_t)(arcap = arcap ? arcap * 2 : 1024) * sizeof *arena);
   if (!p) { fputs("Error: out of memory compiling a function (LIN_FN_OFF=1 runs without the compiler)\n", stderr); exit(1); }
@@ -334,7 +347,7 @@ static Net *N; static int64_t fuel; static int failed;
 static int64_t ctx_fails;   /* failures that depend on where a value is read, not on the value (see markers) */
 /* THE UNIT: every function this compilation reaches.  funs[0] is the one being called; a call to another
    recursive function (a `Y G` met while evaluating) compiles G as funs[k], once per node. */
-typedef struct { int lam, arity; Expr *body; unsigned strict; Expr **pnode; struct V **known; struct Env *outer; unsigned bools; } Fun;   /* pnode: each parameter's node */
+typedef struct { int lam, arity; Expr *body; unsigned strict; Expr **pnode; struct V **known; struct Env *outer; unsigned bools; uint64_t sa, sb; } Fun;   /* sa,sb: a closed function's structural hash (0: none) */   /* pnode: each parameter's node */
 /* known: a FUNCTION-VALUED parameter this copy is specialised to (NULL: a parameter like any other) -- see spec_call */
 static Fun *funs; static int nfun, funcap;
 /* A SPECULATIVE read that fails leaves the functions it began half-built.  They are not handed their numbers
@@ -373,11 +386,12 @@ static void declined(const char *fmt, ...) __attribute__((format(printf, 1, 2)))
 /* (LISTS AS VECTORS is a guess the rest of the compiler may refuse -- a vector's words read back as numbers where
    the program takes a record apart, bench/nbody.lin's bodies.  An attempt that made lists vectors and declined is
    made again with them cells, and only that attempt's declines are the unit's: the first is said at level 3) */
-static int fl_did, fl_noflat;
+static int fl_did, fl_noflat, hp_did;
 static void declined(const char *fmt, ...) {
   va_list ap; va_start(ap, fmt); int len = vsnprintf(NULL, 0, fmt, ap); va_end(ap);
   char *why = malloc((size_t)len + 1); if (!why) return;
   va_start(ap, fmt); vsnprintf(why, (size_t)len + 1, fmt, ap); va_end(ap);
+  if (hp_did) { if (dbg > 2) DBG("[share: with helpers called the unit declines (%s): again with them inline]\n", why); free(why); return; }
   if (fl_did && !fl_noflat) { if (dbg > 2) DBG("[flat: with lists as vectors the unit declines (%s): again with cells]\n", why); free(why); return; }
   DBG("declined: %s\n", why);
   if (rep < 0) { const char *r = getenv("LIN_FN_REPORT"); rep = r && r[0] && r[0] != '0'; if (rep) atexit(decline_report); }
@@ -728,6 +742,8 @@ static Expr *ctor_expr(V *v) {
   return hc(e);
 }
 
+static int helper_take(int lam);
+static void helpers_reset(void);
 static V *apply(V *f, Lz *x) {
   if (failed || !f) return NULL;
   if (--fuel < 0) { ctx_fails++; fail("out of fuel"); return NULL; }
@@ -745,6 +761,9 @@ static V *apply(V *f, Lz *x) {
       Expr *fe = ffi_expr(f);
       if (failed) return NULL;
       if (fe) { V *s = mkv(V_SYM); s->e = fe; return apply(s, x); }
+    }
+    if (!(x->state == 2 && x->v && x->v->k >= V_MCONS) && helper_take(f->lam)) {   /* (see SHARED HELPERS) */
+      V *v = mkv(V_FIX); v->lam = f->lam; v->env = NULL; v->nargs = 0; return apply(v, x);
     }
     if (is_y(N, f->lam)) {                          /* another recursive function: compiled into the unit when called */
       V *g = force(x);
@@ -906,8 +925,8 @@ static V *eval(Port p, Env *env) {
   if (failed) return NULL;
   if (--fuel < 0) { ctx_fails++; fail("out of fuel"); return NULL; }
   ev_steps++;
-  if (!ar_budget) { const char *b = getenv("LIN_FN_MEM_MB"); ar_budget = (size_t)(b && atoi(b) > 0 ? atoi(b) : 256) << 20; }
-  if (ar_used > ar_budget) { ctx_fails++; fuel = -1; fail("out of fuel (its memory)"); return NULL; }
+  if (!ar_budget) ar_budget = ar_full();
+  if (ar_used > ar_budget) { mem_hit = 1; ctx_fails++; fuel = -1; fail("out of fuel (its memory)"); return NULL; }
   Port q = dhop(N, p);
   if (q.node == p.node && q.port == p.port) return eval_at(q, env);   /* not shared: nothing to remember */
   env = fv_trim(q, env);
@@ -3537,9 +3556,87 @@ static void red_combine(Buf *b, const Red *r, const char *x, const char *y) {
 }
 
 /* G = \self.\p1..\pk. body: its parameters (at most `cap`) and the body's port; the count, or -1. */
+/* SHARED HELPERS.  A definition is expanded into every place that names it, so a function that names another twice
+   holds two copies of everything under it, and helpers naming helpers double at every level: thirteen small ones
+   were evaluated 8,192 times over, past the compiler's memory, and a game's build reached gigabytes of C.  Two
+   copies of a closed function are the same net, so they are known by a structural hash of it (binders counted
+   outwards, fans followed to what they share).  A large one met a SECOND time is compiled as a function of the
+   unit and called, as a recursive function is -- its first parameter being its own first lambda, not `self` --
+   and so is every later copy; a recursive function's copies are one function likewise.  It is done only to a unit too large to compile
+   inline, and one that declines this way is compiled again inline. */
+#define HELPER_NODES 400                             /* smaller than this is left where it is: the C compiler's to inline */
+typedef struct { uint64_t a, b; int low, size, bad; } NSig;   /* low: the outermost binder level named (INT_MAX: none, closed) */
+typedef struct { NSig s; int depth, lvl; unsigned char have, open; Port to; } NMemo;
+static NMemo *nsg; static int nsg_cap; static unsigned char *is_help; static uint64_t *hp_seen; static int hp_n, hp_cap;
+static int hp_on, hp_off;
+static void helpers_reset(void) {
+  if (N->nn > nsg_cap) { nsg_cap = N->nn; nsg = realloc(nsg, sizeof *nsg * (size_t)nsg_cap); is_help = realloc(is_help, (size_t)nsg_cap); }
+  memset(nsg, 0, sizeof *nsg * (size_t)N->nn); memset(is_help, 0, (size_t)N->nn); hp_n = 0; hp_did = 0;
+  hp_on = !hp_off && !getenv("LIN_FN_NOSHARE");
+}
+static uint64_t nmix(uint64_t h, uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); h *= 0xFF51AFD7ED558CCDull; return h ^ (h >> 29); }
+static NSig nsig(Port p, int depth) {                /* the value read at port p, `depth` binders in */
+  NSig r = { 0, 0, INT_MAX, 1, 1 };
+  if (p.node < 0 || !live(N, p)) return r;
+  int t = N->tag[p.node];
+  if (t == DUP && p.port != 0) {                     /* (what the fans share, remembered: a chain of them is walked once) */
+    Port q = p;
+    while (q.port != 0 && live(N, q) && N->tag[q.node] == DUP && !nsg[q.node].have) { nsg[q.node].have = 3; q = W(N, (Port){q.node, 0}); if (q.node < 0) return r; }
+    if (live(N, q) && N->tag[q.node] == DUP && q.port != 0) { if (nsg[q.node].have != 1) return r; q = nsg[q.node].to; }
+    for (Port c = p; c.port != 0 && N->tag[c.node] == DUP && nsg[c.node].have == 3; c = W(N, (Port){c.node, 0})) { nsg[c.node].have = 1; nsg[c.node].to = q; }
+    return nsig(q, depth);
+  }
+  if (t == ERA) { r.a = 0x45; r.b = 0x54; r.bad = 0; return r; }
+  NMemo *m = &nsg[p.node];
+  if (t == LAM && p.port == 1) {                     /* a variable: how far out its binder is */
+    if (!m->open) return r;                          /* (bound outside what is being hashed) */
+    r.a = nmix(0x56, (uint64_t)(depth - m->lvl)); r.b = nmix(0x57, (uint64_t)(depth - m->lvl)); r.low = m->lvl; r.bad = 0; return r;
+  }
+  if (!((t == LAM && p.port == 0) || (t == APP && p.port == 1))) return r;
+  if (m->have && (m->s.low == INT_MAX || m->depth == depth)) return m->s;
+  if (m->open || m->have == 2) return r;             /* (a cycle) */
+  if (t == LAM) {
+    m->open = 1; m->lvl = depth;
+    NSig c = nsig(W(N, (Port){p.node, 2}), depth + 1);
+    m->open = 0;
+    r.a = nmix(0x4C, c.a); r.b = nmix(0x6C, c.b); r.low = c.low >= depth ? INT_MAX : c.low; r.size = c.size + 1; r.bad = c.bad;
+  } else {
+    m->have = 2;
+    NSig f = nsig(W(N, (Port){p.node, 0}), depth), x = nsig(W(N, (Port){p.node, 2}), depth);
+    r.a = nmix(nmix(0x41, f.a), x.a); r.b = nmix(nmix(0x61, f.b), x.b); r.low = f.low < x.low ? f.low : x.low;
+    r.size = f.size + x.size > (1 << 28) ? 1 << 28 : f.size + x.size; r.bad = f.bad | x.bad;
+  }
+  if (!r.a) r.a = 1;
+  m->have = 1; m->depth = depth; m->s = r;
+  return r;
+}
+static int op_wrapper(int lam) {                     /* `\a.. ((\_op ..) operands)`: an operator's definition */
+  Port q = (Port){lam, 0};
+  for (int i = 0; i < N->nn && is(N, q, LAM, 0); i++) q = dhop(N, W(N, (Port){q.node, 2}));
+  if (!is(N, q, APP, 1)) return 0;
+  Port f = dhop(N, W(N, (Port){q.node, 0}));
+  return is(N, f, LAM, 0) && op_head(f.node);
+}
+static int helper_take(int lam) {                    /* is this closure to be called, not expanded? */
+  if (!hp_on) return 0;
+  if (is_help[lam]) return 1;
+  if (op_head(lam) || is_y(N, lam) || numeral_shape(N, (Port){lam, 0})) return 0;
+  if (op_wrapper(lam)) return 0;                    /* (`add`'s own meaning: what recognises an operator has to see it) */
+  { int nl = 0; Port q = (Port){lam, 0}, mb, mid; int ml;          /* (a constructor's value is data) */
+    while (nl < N->nn && is(N, q, LAM, 0)) { nl++; q = dhop(N, W(N, (Port){q.node, 2})); }
+    if (nl >= (int)(sizeof(unsigned) * 8) - 1 || marker_app(q, &mb, &ml, &mid)) return 0; }
+  NSig s = nsig((Port){lam, 0}, 0);
+  if (s.bad || s.low != INT_MAX || s.size < HELPER_NODES) return 0;
+  for (int i = 0; i < hp_n; i++) if (hp_seen[2 * i] == s.a && hp_seen[2 * i + 1] == s.b) { is_help[lam] = 1; hp_did = 1; return 1; }
+  if (hp_n == hp_cap) hp_seen = realloc(hp_seen, sizeof *hp_seen * 2 * (size_t)(hp_cap = hp_cap ? hp_cap * 2 : 16));
+  hp_seen[2 * hp_n] = s.a; hp_seen[2 * hp_n + 1] = s.b; hp_n++;
+  return 0;
+}
 static int fun_params(int G, int *params, int cap, Port *bodyp) {
   int ar = 0; Port body = W(N, (Port){G, 2});
-  for (Port q = dhop(N, body); is(N, q, LAM, 0) && ar < cap; q = dhop(N, W(N, (Port){q.node, 2}))) {
+  Port q0 = dhop(N, body);
+  if (hp_on && G < nsg_cap && is_help[G]) { q0 = (Port){G, 0}; body = q0; }   /* (a helper: no `self` above its parameters) */
+  for (Port q = q0; is(N, q, LAM, 0) && ar < cap; q = dhop(N, W(N, (Port){q.node, 2}))) {
     params[ar++] = q.node; body = W(N, (Port){q.node, 2});
   }
   /* A function RETURNING a constructor value has that value's dispatch binders right under its own (shrinking
@@ -3702,18 +3799,23 @@ static int bool_const_port(const Net *n, Port p);
 static int compile_body_spec(int G, Env *outer, V **known, unsigned bools) {
   int params[sizeof(unsigned) * 8]; Port body;
   int ar = fun_params(G, params, N_OF(params), &body);
-  for (int i = 0; i < nfun; i++) if (funs[i].lam == G && funs[i].bools == bools && known_eq(funs[i].known, known, ar)) return i;
+  NSig sg = { 0, 0, 0, 0, 1 }; int help = hp_on && is_help[G];
+  if (hp_on) { sg = nsig((Port){G, 0}, 0); if (sg.bad || sg.low != INT_MAX) sg.a = sg.b = 0; }
+  for (int i = 0; i < nfun; i++) if (funs[i].bools == bools && known_eq(funs[i].known, known, ar)) {
+    if (funs[i].lam == G) return i;
+    if (sg.a && funs[i].lam >= 0 && funs[i].sa == sg.a && funs[i].sb == sg.b) { hp_did = 1; return i; }
+  }
   /* (the net holds one copy of a definition per use, so a program applying a library function in five places
      reaches five copies of everything under it -- the copies are merged once all are compiled (dedup_funs), so a
      big program passes hundreds of them; the bound is against mutual recursion re-copying for ever) */
   if (nfun >= 64 * LIN_INT_BITS) { fail("too many functions in one unit"); return -1; }
   if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
   int fid = nfun++; funs[fid].lam = G; funs[fid].body = NULL; funs[fid].strict = ~0u; funs[fid].pnode = NULL;
-  funs[fid].outer = outer; funs[fid].known = NULL; funs[fid].bools = bools;
+  funs[fid].outer = outer; funs[fid].known = NULL; funs[fid].bools = bools; funs[fid].sa = sg.a; funs[fid].sb = sg.b;
   if (known) { funs[fid].known = A(sizeof(V *) * (size_t)(ar ? ar : 1)); memcpy(funs[fid].known, known, sizeof(V *) * (size_t)ar); }
   funs[fid].arity = ar;
   if (ar == 0) { fail("a function with no parameters"); return -1; }
-  Env *env = A(sizeof *env); env->lam = G; V *self = mkv(V_SELF); self->lam = fid; env->t = ready(self); env->next = outer; env->bar = 1;
+  Env *env = A(sizeof *env); env->lam = help ? -1 : G; V *self = mkv(V_SELF); self->lam = fid; env->t = ready(self); env->next = outer; env->bar = 1;
   funs[fid].pnode = A(sizeof(Expr *) * (size_t)ar);
   for (int i = 0; i < ar; i++) {
     Env *e = A(sizeof *e); e->lam = params[i]; V *s = mkv(V_SYM); s->e = mke(E_PARAM, bools >> i & 1 ? 3 : 1); s->e->k = i; s->e->nargs = fid;
@@ -5068,7 +5170,7 @@ static Expr *hoist_captured(Expr *entry) {
     if (!x) break;
     ho_f = f;
     /* (each round rebuilds what it changes: the attempt's memory budget holds here as it does in eval) */
-    if (ar_budget && ar_used > ar_budget) { ctx_fails++; fail("out of fuel (its memory)"); break; }
+    if (ar_budget && ar_used > ar_budget) { mem_hit = 1; ctx_fails++; fail("out of fuel (its memory)"); break; }
     Expr *p = mke(E_PARAM, x->kind); p->k = funs[f].arity; p->nargs = f; p = hc(p);
     Expr **pn = A(sizeof *pn * (size_t)(funs[f].arity + 1));
     for (int k = 0; k < funs[f].arity; k++) pn[k] = funs[f].pnode ? funs[f].pnode[k] : NULL;
@@ -5463,7 +5565,7 @@ static void fuse_lists(Expr **entry) {
     /* the fused function */
     if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
     int F = u.F = nfun++, ar = u.ap + u.ac - 1;
-    funs[F].lam = -1; funs[F].bools = 0; funs[F].arity = ar; funs[F].strict = ~0u; funs[F].known = NULL; funs[F].outer = NULL; funs[F].body = NULL;
+    funs[F].lam = -1; funs[F].sa = 0; funs[F].bools = 0; funs[F].arity = ar; funs[F].strict = ~0u; funs[F].known = NULL; funs[F].outer = NULL; funs[F].body = NULL;
     funs[F].pnode = A(sizeof(Expr *) * (size_t)(ar ? ar : 1));
     for (int i = 0; i < ar; i++) { Expr *q = mke(E_PARAM, 1); q->k = i; q->nargs = F; funs[F].pnode[i] = q; }
     fu_mp = calloc((size_t)fu_n + 1, sizeof *fu_mp); fu_mr = calloc((size_t)fu_n + 1, sizeof *fu_mr); fu_mc = calloc((size_t)fu_n + 1, sizeof *fu_mc);
@@ -5616,7 +5718,7 @@ static Expr *fl_to_vec(Expr *cells) {
   if (fl_conv < 0) {
     if (nfun >= funcap) funs = realloc(funs, (size_t)(funcap = funcap ? funcap * 2 : 8) * sizeof *funs);
     int C = fl_conv = nfun++;
-    funs[C].lam = -1; funs[C].bools = 0; funs[C].arity = 2; funs[C].strict = 3u; funs[C].known = NULL; funs[C].outer = NULL;
+    funs[C].lam = -1; funs[C].sa = 0; funs[C].bools = 0; funs[C].arity = 2; funs[C].strict = 3u; funs[C].known = NULL; funs[C].outer = NULL;
     funs[C].pnode = A(sizeof(Expr *) * 2);
     for (int i = 0; i < 2; i++) { Expr *q = mke(E_PARAM, i ? 5 : 5); q->k = i; q->nargs = C; funs[C].pnode[i] = hc(q); }
     Expr *l = funs[C].pnode[0], *acc = funs[C].pnode[1];
@@ -5888,16 +5990,31 @@ static int gen_defer(uint64_t g) {                  /* 1: a unit like this one w
 }
 static Compiled *compile_fn_ex2(Net *n, int F, const Port *aports, const int *anum) {
   vop_used = 0;
+  /* Everything inline first, the code a unit has always been; only one too large for that shares its helpers. */
+  size_t full = ar_full(), first = (size_t)FN_INLINE_MB << 20;
+  ar_budget = full < first ? full : first; hp_off = 1;
   Compiled *r = compile_fn_ex1(n, F, aports, anum);
+  if (!r && mem_hit && !gen_deferred) {
+    ar_budget = full; hp_off = 0; mem_hit = 0; vop_used = 0;
+    r = compile_fn_ex1(n, F, aports, anum);
+    if (!r && hp_did && !gen_deferred) { hp_off = 1; vop_used = 0; r = compile_fn_ex1(n, F, aports, anum); }   /* (the retries below are inline too) */
+  }
   if (!r && fl_did && !gen_deferred) { fl_noflat = 1; vop_used = 0; r = compile_fn_ex1(n, F, aports, anum); fl_noflat = 0; }   /* (see declined) */
   fl_did = 0;
   if (!r && vop_used && !vop_off && !gen_deferred) { vop_off = 1; r = compile_fn_ex1(n, F, aports, anum); vop_off = 0; }   /* (see OWNED VECTORS) */
-  kt_on = 0;
+  kt_on = 0; hp_off = 0; hp_on = 0; hp_did = 0;
   if (!r) kt_n = 0;                                  /* (the table is the unit's that compiled: its call reads it) */
   return r;
 }
 static int gen_ok(void) { const char *ed = getenv("LIN_FN_EMIT_DIR"); return !lin_io_looping && !getenv("LIN_FN_NO_KT") && !(ed && ed[0]); }   /* (a build for another target makes the literal choice throughout) */
+static Compiled *compile_fn_kt(Net *n, int F, const Port *aports, const int *anum);
 static Compiled *compile_fn_ex(Net *n, int F, const Port *aports, const int *anum) {
+  mem_hit = 0;
+  Compiled *r = compile_fn_kt(n, F, aports, anum);
+  if (!r && mem_hit) mem_warn();
+  return r;
+}
+static Compiled *compile_fn_kt(Net *n, int F, const Port *aports, const int *anum) {
   if (aports && !kt_force && gen_ok()) {
     gen_probe = 1; gen_deferred = 0;
     Compiled *r = compile_fn_ex2(n, F, aports, anum);
@@ -5912,8 +6029,9 @@ static Compiled *compile_fn_ex(Net *n, int F, const Port *aports, const int *anu
   return compile_fn_ex2(n, F, aports, anum);
 }
 static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *anum) {
-  fl_did = 0;
+  fl_did = 0; hp_did = 0;
   N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
+  helpers_reset();
   kt_on = aports && (lin_io_looping || kt_force) && !getenv("LIN_FN_NO_KT"); kt_n = 0;
   /* a one-time compile: the budget only stops an evaluation that does not end */
   DBG("compile F=%d (net %d nodes)%s%s\n", F, n->nn, aports ? " with its arguments" : "", kt_on ? " (in a loop: its constants a table)" : "");
@@ -5926,7 +6044,11 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         V *av = eval(aports[k], NULL);
         if (av && is_fun_value(av)) { if (!known) known = A(sizeof(V *) * (size_t)ar); known[k] = av; DBG("argument %d is a function: the callee is specialised to it\n", k); }
       }
+    /* The unit starts afresh, funs[0] being F -- so what the read above remembered goes too: a value there may name a
+       function by a number about to be another's (`r8 g (r1 7 8)` called r8 where it says r1: see fun_rollback). */
     failed = 0; nfun = 0;
+    if (memocap) memset(memo, 0, (size_t)memocap * sizeof *memo);
+    memon = 0;
   }
   nesh = 0; esh_data = 0; n_inp = 0; inp_on = aports != NULL;
   int *rt_of = NULL;
@@ -6933,7 +7055,7 @@ static int const_tree(const Expr *e, int depth) {   /* constructors and numbers 
   return 1;
 }
 static int const_data(Net *n, Port p) {             /* does this value read as pure data? (a speculative read) */
-  N = n; failed = 0; fuel = 1000000; nfun = 0; eid = 0; sh_g++; hc_reset(); inp_on = 0;
+  N = n; failed = 0; fuel = 1000000; nfun = 0; eid = 0; sh_g++; hc_reset(); inp_on = 0; hp_on = 0; hp_did = 0;
   fail_quiet++; V *v = eval(p, NULL); Expr *x = v && !failed ? to_expr(v) : NULL; fail_quiet--;
   int ok = x && !failed && const_tree(x, 0);
   failed = 0; nfun = 0; arena_free(); hc_reset();

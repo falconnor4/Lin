@@ -618,7 +618,8 @@ typedef struct { const char *name; Term *term, *expanded, *raw; Scheme sch; int 
                  int typing; Scheme hole;           /* typing: its type is being inferred (mutual recursion reaches it) */
                  Term *expanded_sh;
                  const char *file; int line;        /* where it was defined, for its errors */
-                 int prog; } Def;                   /* made by the program, not the library (a lazy module's export never shadows it) */          /* its expansion inside an operator's MEANING (main.c: in_meaning) */
+                int std;                           /* the standard library's own (see LIBRARY NAMES) */
+                int prog; } Def;                   /* made by the program, not the library (a lazy module's export never shadows it) */          /* its expansion inside an operator's MEANING (main.c: in_meaning) */
 extern Def *defs;
 extern int ndefs, lin_threads;
 Def *def_find(const char *name);

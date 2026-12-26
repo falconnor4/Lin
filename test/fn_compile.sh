@@ -403,5 +403,15 @@ for c in "bp 150" "bl 7700"; do
   got=$(LIN_FN_REPORT=1 timeout 120 "$LIN_BIN" "$TMP/$1.lin" 2>"$TMP/$1.err")
   [ "$got" = "=> $2" ] && ! grep -q "declined" "$TMP/$1.err" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $1: '$got', want '=> $2' with nothing declined: $(grep -v '^ *$' "$TMP/$1.err" | tail -3)"; }
 done
+# AN ARGUMENT THAT CALLS ANOTHER FUNCTION, beside an argument that IS a function: the function argument is read
+# first, to specialise the callee to it, and what that read remembered named the other function by the number the
+# callee then took -- `r8 g (r1 7 8)` called r8 for r1 (8 for 0), or itself without end (test/fuzz_net.py, seed 4).
+printf '%s\n' '(define r1 (\n (\a (if (leq 0 0) 0 (r1 0 0)))))' '(define r8 (\f (\n (if (leq n 0) 0 (bor n (r8 f 0))))))' \
+  '(let ((v14 (r1 7 8))) (r8 (\x23 v14) v14))' > "$TMP/ac.lin"
+printf '%s\n' '(define r1 (\f (\n (if (eq 0 0) (f 0) (r1 f 0)))))' '(r1 (let ((v7 (r1 (\x8 0) 3))) (\x10 (div v7 v7))) 3)' > "$TMP/as.lin"
+for c in ac as; do
+  got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/$c.lin" 2>&1 | head -c 200)
+  [ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $c: '$got', want '=> 0'"; }
+done
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail
