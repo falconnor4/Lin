@@ -6056,9 +6056,11 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
   if (aports) {
     int ar = fun_arity(F);
     for (int k = 0; k < ar && !failed; k++)
-      if (!anum[k] && is(n, dhop(n, aports[k]), LAM, 0)) {
+      if (!anum[k]) {                                /* (written as a lambda, or computed: `(pick 1)`) */
+        int lit = is(n, dhop(n, aports[k]), LAM, 0);
         V *av = eval(aports[k], NULL);
         if (av && is_fun_value(av)) { if (!known) known = A(sizeof(V *) * (size_t)ar); known[k] = av; DBG("argument %d is a function: the callee is specialised to it\n", k); }
+        if (!lit) failed = 0;                        /* (an argument that cannot be read is no function, not the unit's end) */
       }
     /* The unit starts afresh, funs[0] being F -- so what the read above remembered goes too: a value there may name a
        function by a number about to be another's (`r8 g (r1 7 8)` called r8 where it says r1: see fun_rollback). */

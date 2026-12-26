@@ -432,5 +432,10 @@ for c in d1:0 d2:12 d3:5 d4:3; do
   got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-$n" timeout 120 "$LIN_BIN" "$TMP/$n.lin" 2>&1 | head -c 200)
   [ "$got" = "=> ${c#*:}" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $n: '$got', want '=> ${c#*:}'"; }
 done
+# A FUNCTION ARGUMENT THAT IS COMPUTED -- `(pick 1)` choosing between two lambdas -- is specialised to like one
+# written there.  Declined, the loop ran on the net, whose closure arithmetic is soft: 100,000 steps ran out of memory.
+printf '%s\n' '(define loop (\n (\f (\a (if (eq n 0) a (loop (sub n 1) f (f a)))))))' '(define pick (\k (if (eq k 0) (\x (add x 1)) (\x (mul x 3)))))' '(loop 100000 (pick 1) 1)' > "$TMP/pick.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/pick.lin" 2>&1 | head -c 200)
+[ "$got" = "=> -3665183052406099839" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL pick: '$got'"; }
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail
