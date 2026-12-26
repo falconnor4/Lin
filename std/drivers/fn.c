@@ -808,7 +808,9 @@ static V *apply(V *f, Lz *x) {
 
 /* A SHARED value is one value: reaching a producer through a fan (a `let`, a variable used twice) yields the
    same V every time in the same environment, so the expression it builds is one DAG node, kept shared in C. */
-typedef struct Memo { Port p; Env *env; V *v; struct Memo *next; } Memo;
+/* (v NULL: being read in unit function `fid` -- or, fid -1, a read that failed, to be tried again) */
+typedef struct Memo { Port p; Env *env; V *v; int fid; struct Memo *next; } Memo;
+static int cur_fid;   /* the unit function being evaluated: a float operand that is one of ITS parameters marks it */
 /* THE TABLE GROWS WITH WHAT IT HOLDS: a fixed one made every lookup a walk of a chain as long as the entries over the
    buckets -- measured, examples/linden/courtyard.lin's bake evaluated millions of shared values, and its compile took
    39 s, nearly all of it in these walks.  (Entries live in the arena; only the buckets are the table's.) */
@@ -932,14 +934,21 @@ static V *eval(Port p, Env *env) {
   env = fv_trim(q, env);
   if (!memocap) { memocap = 4096; memo = calloc((size_t)memocap, sizeof *memo); }
   unsigned h = memo_hash(q, env) & (unsigned)(memocap - 1);
-  for (Memo *m = memo[h]; m; m = m->next) if (m->p.node == q.node && m->p.port == q.port && m->env == env) return m->v;
-  V *v = eval_at(q, env);
-  if (v) {
-    Memo *m = A(sizeof *m); m->p = q; m->env = env; m->v = v;
-    h = memo_hash(q, env) & (unsigned)(memocap - 1);   /* (the evaluation may have grown the table) */
-    m->next = memo[h]; memo[h] = m;
+  Memo *m = memo[h];
+  while (m && !(m->p.node == q.node && m->p.port == q.port && m->env == env && (m->v || m->fid == cur_fid || m->fid < 0))) m = m->next;
+  if (m && m->v) return m->v;
+  /* A VALUE THAT NEEDS ITSELF declines, as a thunk's does (force).  A fan the net has not yet opened against
+     another fan leads a read back to where it started, and the walk round it ran the stack out long before the
+     fuel (test/fuzz_net.py, seed 8).  Another function's body reading the same value is not that. */
+  if (m && m->fid == cur_fid) { ctx_fails++; fail("a value that needs itself"); return NULL; }
+  if (!m) {
+    m = A(sizeof *m); m->p = q; m->env = env; m->v = NULL;
+    m->next = memo[h]; memo[h] = m;                    /* (entries are the arena's: growing the table moves none) */
     if (++memon > 2 * memocap) memo_grow();
   }
+  m->fid = cur_fid;
+  V *v = eval_at(q, env);
+  if (v) m->v = v; else m->fid = -1;
   return v;
 }
 static V *eval_at(Port p, Env *env) {
@@ -1068,7 +1077,6 @@ static const struct { const char *name, *c; int arity, kind, in; } FROW[] = {
 static int ffi_unread;   /* set by ffi_expr: the closure is a call nobody here makes -- not a number, nor a boolean */
 /* The QUERIES units ask (src/lin.h, LIN_OPS_QUERY): an E_FOP numbered past FROW is QROW's, by name. */
 static const char **QROW; static int nqrow, cqrow;
-static int cur_fid;   /* the unit function being evaluated: a float operand that is one of ITS parameters marks it */
 /* A string constant (a list of character codes) into `buf`; 0 if the value is not one. */
 static int const_str(V *v, char *buf, int cap) {
   int n = 0;

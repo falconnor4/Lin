@@ -413,5 +413,10 @@ for c in ac as; do
   got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/$c.lin" 2>&1 | head -c 200)
   [ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $c: '$got', want '=> 0'"; }
 done
+# A VALUE THAT NEEDS ITSELF: a function that keeps wrapping the function it is handed leaves fans the compiler's read
+# goes round through for ever.  It declines and the net computes it; it ran the stack out (test/fuzz_net.py, seed 8).
+printf '%s\n' '(define r5 (\n (\g (if (eq n 0) g (r5 (sub n 1) (\x6 (g x6)))))))' '(r5 5 (\x26 (r5 7 (\x27 x26) 0)) 0)' > "$TMP/wr.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/wr.lin" 2>&1 | head -c 200)
+[ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL wr: '$got', want '=> 0'"; }
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail
