@@ -6044,7 +6044,11 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         V *av = eval(aports[k], NULL);
         if (av && is_fun_value(av)) { if (!known) known = A(sizeof(V *) * (size_t)ar); known[k] = av; DBG("argument %d is a function: the callee is specialised to it\n", k); }
       }
+    /* The unit starts afresh, funs[0] being F -- so what the read above remembered goes too: a value there may name a
+       function by a number about to be another's (`r8 g (r1 7 8)` called r8 where it says r1: see fun_rollback). */
     failed = 0; nfun = 0;
+    if (memocap) memset(memo, 0, (size_t)memocap * sizeof *memo);
+    memon = 0;
   }
   nesh = 0; esh_data = 0; n_inp = 0; inp_on = aports != NULL;
   int *rt_of = NULL;
