@@ -437,5 +437,29 @@ done
 printf '%s\n' '(define loop (\n (\f (\a (if (eq n 0) a (loop (sub n 1) f (f a)))))))' '(define pick (\k (if (eq k 0) (\x (add x 1)) (\x (mul x 3)))))' '(loop 100000 (pick 1) 1)' > "$TMP/pick.lin"
 got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/pick.lin" 2>&1 | head -c 200)
 [ "$got" = "=> -3665183052406099839" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL pick: '$got'"; }
+# A LIST A CLOSURE CAPTURES is a vector like any other: `u`, read by the function mapped over the range, was left as
+# cells, and every row walked it cell by cell (bench/spectralnorm.lin).  The answer, and that it is the vector now.
+printf '%s\n' '(define row (\i (\j (\u (\acc (match u (snil acc) ((scons h t) (row i (add j 1) t (add acc (mul (add i j) h))))))))))' '(define av (\n (\u (smap (\i (row i 0 u 0)) (srange 0 n)))))' '(define power (\k (\n (\u (if (eq k 0) u (power (sub k 1) n (av n u)))))))' '(ssum (power 3 100 (srange 0 100)))' > "$TMP/capt.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/capt.lin" 2>&1 | head -c 200); net=$(LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/capt.lin" 2>&1 | head -c 200)
+[ "$got" = "$net" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL capt: compiled '$got', net '$net'"; }
+# A CALL READ IN WHILE ANOTHER COMPILES: reading a data argument reduced the net, a call met there compiled a unit of
+# its own, and the first call's argument array -- sized from counts that unit had reset -- was written past its end.
+cat > "$TMP/reent.lin" <<'LIN'
+(datatype (Tr a) (tleaf) (tnode (v a) (l Tr a) (r Tr a)))
+(datatype Sh (sa (x num)) (sb (x num) (y num)) (sc))
+(define sumlist (\l (\a 0)))
+(define sumtree (\t (match t (tleaf 1) ((tnode v a b) (sumtree a)))))
+(define sumarr (\v (\i (\a 0))))
+(define r1 (\n (\k (if (leq n 0) tleaf (tnode k tleaf (r1 0 k))))))
+(define r8 (\n (\k tleaf)))
+(sumtree (tnode 0 (r1 (band 1 7) (match sc ((sa x15) 0) ((sb y16 z17) 12) (sc 0))) (r1 (band -2 7) (match sc ((sa x22) 0) ((sb y23 z24) 0) (sc 0)))))
+LIN
+got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-reent" timeout 120 "$LIN_BIN" "$TMP/reent.lin" 2>&1 | head -c 200)
+[ "$got" = "=> 1" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL reent: '$got', want '=> 1'"; }
+# A VECTOR LEAVING THROUGH A BRANCH: a call under a `match` kept returning a vector where cells were read, and the
+# program printed a function.  (`r1` builds a list; one arm of the match is it, and the match is a cell's rest.)
+printf '%s\n' '(define sl (\l (\a (match l (nil a) ((cons h t) (sl t (add (mul a 31) h)))))))' '(define r1 (\f (\l (match l (nil nil) ((cons h t) (cons (f h) (r1 f t)))))))' '(sl (cons 1 (match (r1 (\x x) (cons -3 nil)) ((cons h u) (r1 (\x 0) nil)) (nil nil))) 0)' > "$TMP/branch.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/branch.lin" 2>&1 | head -c 200)
+[ "$got" = "=> 1" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL branch: '$got', want '=> 1'"; }
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail
