@@ -2072,7 +2072,7 @@ static int ix_update(const Expr *e, const Expr **K, const Expr **x0) {
     int64_t cv = a->a->b->op == E_CONST ? a->a->b->k : a->a->a->k;
     if (!kk || cv != j || (j && kk != k)) return 0;
     k = kk;
-    if (a->c->op != E_FIELD || a->c->k != j || !mr_same_base(a->c->a, base)) return 0;
+    if (a->c->op != E_FIELD || a->c->k != j || a->c->untag != e->untag || !mr_same_base(a->c->a, base)) return 0;
     if (j && !eq_ix(e->args[0]->b, a->b, base, j, 0)) return 0;
   }
   int64_t hi; if (!key_hi(k, &hi) || hi != e->nargs - 1) return 0;
@@ -3115,7 +3115,9 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
         if (e->ci && !field_live(e->ci, i)) continue;
         const Expr *a = e->args[i];
         if (a == dp_hole) continue;                   /* (the hole of a destination-passing cell: its call writes it) */
-        int same = a->op == E_FIELD && a->k == i && mr_same_base(a->a, mr_tokb[t]);   /* (moved back to its own slot) */
+        /* (moved back to its own slot: the same field of the same layout -- a cell without a tag word rebuilt as
+           one with it puts field i a word further on, and skipping it left that word as it was: test/fuzz_data.py) */
+        int same = a->op == E_FIELD && a->k == i && a->untag == e->untag && mr_same_base(a->a, mr_tokb[t]);
         if (same) put(b, "if (!_r) ");
         put(b, "_o[%d] = (", i + !e->untag); if (!emitx(b, pre, a, par, budget - 1)) return 0; put(b, "); ");
       }
@@ -4997,6 +4999,10 @@ static const char *DATA_RT =
   "  if (lin_npool == lin_cpool) lin_pool = realloc(lin_pool, sizeof *lin_pool * (size_t)(lin_cpool = lin_cpool ? lin_cpool * 2 : 16));\n"
   "  lin_pool[lin_npool++] = (LinRest){ lin_hp, lin_he }; pthread_mutex_unlock(&lin_chm); } lin_hp = lin_he = 0; }\n"
   "#ifdef __linux__\nextern int madvise(void *, size_t, int);\n#define LIN_HUGE(p, n) madvise((p), (n), 14)\n#else\n#define LIN_HUGE(p, n) ((void)0)\n#endif\n"
+  /* (the stack is looked at here only, and a recursion goes down far between two looks -- a chunk's worth of calls,
+     each twice the last's -- so it is asked for room for twice what it took since the last: a margin of its own
+     size, fixed, was run through, and the thread faulted instead of handing the call back) */
+  "static LIN_TLS char *lin_last_sp;\n"
   "static __attribute__((noinline, cold)) void lin_refill(int64_t n) {\n"
   "  /* (the arena grows by doubling chunks; a large one is asked for in huge pages, where the OS has them: a fresh\n"
   "     page is the dearest thing a list costs, and a 2 MB page is one fault where 4 KB pages are 512) */\n"
@@ -5006,7 +5012,8 @@ static const char *DATA_RT =
   "  int64_t g = lin_nch < 6 ? lin_nch : 6, sz = (int64_t)65536 << g; if (sz < n) sz = n; int64_t *c;\n"
   "  if (sz >= ((int64_t)1 << 18) && !(sz & (((int64_t)1 << 18) - 1))) { c = aligned_alloc((size_t)1 << 21, (size_t)sz * 8); if (c) LIN_HUGE(c, (size_t)sz * 8); }\n"
   "  else c = malloc((size_t)sz * 8);\n"
-  "  if (!c || lin_fn_aborted || lin_used > ((int64_t)1 << 28) || (char *)__builtin_frame_address(0) < lin_stack_lo) { free(c); lin_fn_aborted = 1; longjmp(lin_jb, 1); }\n"
+  "  char *sp = (char *)__builtin_frame_address(0); long took = lin_last_sp > sp ? lin_last_sp - sp : 0; lin_last_sp = sp;\n"
+  "  if (!c || lin_fn_aborted || lin_used > ((int64_t)1 << 28) || sp - lin_stack_lo < 3 * took) { free(c); lin_fn_aborted = 1; longjmp(lin_jb, 1); }\n"
   "  pthread_mutex_lock(&lin_chm);\n"
   "  if (lin_nch >= lin_cch) { lin_cch = lin_cch ? lin_cch * 2 : 64; lin_ch = realloc(lin_ch, (size_t)lin_cch * sizeof *lin_ch); }\n"
   "  lin_ch[lin_nch++] = c; lin_used += sz; pthread_mutex_unlock(&lin_chm); lin_hp = c; lin_he = c + sz; }\n"
@@ -5058,6 +5065,7 @@ static const char *DATA_RT =
      whose runaway recursion builds nothing is not caught -- the exposure numeric units have always had.  A task on
      another thread has its own buffer and bound; abandoning anywhere marks the call, and a join that finds it marked
      abandons the joiner too, so a half-computed value is never used. */
+  "#define LIN_SP_START lin_last_sp = (char *)__builtin_frame_address(0)\n"
   "#define LIN_ENTER\n#define LIN_LEAVE\n"
   "static pthread_key_t lin_tkey; static pthread_once_t lin_tonce = PTHREAD_ONCE_INIT;\n"   /* (a task's end, however it returns: lin_task_end) */
   "static void lin_tend(void *u) { (void)u; lin_task_end(); }\nstatic void lin_tkinit(void) { pthread_key_create(&lin_tkey, lin_tend); }\n"
@@ -5069,7 +5077,7 @@ static const char *DATA_RT =
      deep for it gives up, and the net computes) */
   "#ifdef __EMSCRIPTEN_PTHREADS__\nstatic int lin_stacksize(pthread_attr_t *a, size_t s) { return pthread_attr_setstacksize(a, s > ((size_t)8 << 20) ? ((size_t)8 << 20) : s); }\n#define pthread_attr_setstacksize lin_stacksize\n#endif\n"
   "#else\n#define LIN_STACK_LO(ss) ((char *)__builtin_frame_address(0) - (ss) + ((size_t)1 << 24))\n#define LIN_NO_THREAD lin_fn_aborted = 1; return 0\n#endif\n"
-  "#define LIN_TASK_START(ss) pthread_once(&lin_tonce, lin_tkinit); pthread_setspecific(lin_tkey, (void *)1); if (setjmp(lin_jb)) { lin_fn_aborted = 1; return 0; } lin_stack_lo = LIN_STACK_LO(ss)\n"
+  "#define LIN_TASK_START(ss) pthread_once(&lin_tonce, lin_tkinit); pthread_setspecific(lin_tkey, (void *)1); if (setjmp(lin_jb)) { lin_fn_aborted = 1; return 0; } lin_stack_lo = LIN_STACK_LO(ss); LIN_SP_START\n"
   "#define LIN_JOINED (lin_fn_aborted ? (longjmp(lin_jb, 1), 0) : 0)\n"
   /* a result through its destination: LIN_PUT stores it only if it is not there already (a block rebuilt in place
      is, and storing it again would hold up the next load of that slot); LIN_SET is for a value that is new */
@@ -5624,6 +5632,9 @@ static int fl_isdt(const LinCtor *ci) {             /* a constructor of the one 
 }
 static int fl_parm(const Expr *e, int g) { return e && e->op == E_PARAM && e->nargs == g && e->nargs >= 0 && e->k < fl_ar0[g] && fl_p[g][e->k]; }
 static int fl_tail(const Expr *e, int g) { return e && e->op == E_FIELD && e->k == 1 && fl_parm(e->a, g); }   /* (field 1: the rest) */
+/* a list parameter of ANOTHER function, read by the closure that captured it: the same vector, when the owner
+   only ever has it from the start (a captured cursor would need its index captured with it) */
+static int fl_capt(const Expr *e, int g) { return e && e->op == E_PARAM && e->nargs >= 0 && e->nargs < nfun && e->nargs != g && e->k < fl_ar0[e->nargs] && fl_p[e->nargs][e->k] && !fl_off[e->nargs][e->k]; }
 static int fl_nilc(const Expr *e) { return e && e->op == E_CTOR && e->nargs == 0 && fl_isdt(e->ci) && e->ci->k == 0; }
 /* a value that is a vector, whole (index 0) */
 static int fl_whole(const Expr *e, int g) {
@@ -5631,17 +5642,28 @@ static int fl_whole(const Expr *e, int g) {
   if (fl_nilc(e)) return 1;
   if (e->op == E_CALL && e->k >= 0 && e->k < nfun && fl_r[e->k]) return 1;
   if (fl_parm(e, g) && !fl_off[g][e->k]) return 1;
+  if (fl_capt(e, g)) return 1;
   return 0;
 }
 static int fl_value(const Expr *e, int g) { return fl_whole(e, g) || fl_parm(e, g) || fl_tail(e, g); }   /* a cursor of some kind */
 /* the sources of a vector-valued node used where cells are: they are cells */
+static unsigned char *fl_cseen;                  /* (branches already walked this round: the terms are shared) */
 static void fl_cells(const Expr *e, int g, const char *why) {
   if (!e) return;
+  if (e->op == E_IF || e->op == E_MATCH) {          /* a choice between vectors is each of them */
+    if (fl_cseen[e->id]) return;
+    fl_cseen[e->id] = 1;
+    if (e->op == E_IF) { fl_cells(e->b, g, why); fl_cells(e->c, g, why); }
+    else for (int i = 0; i < e->nargs; i++) fl_cells(e->args[i], g, why);
+    return;
+  }
   if (e->op == E_CALL && e->k >= 0 && e->k < nfun) fl_no_r((int)e->k, why);
   if (e->op == E_PARAM && e->nargs >= 0 && e->nargs < nfun) fl_no_p(e->nargs, (int)e->k, why);
   if (e->op == E_FIELD && e->k == 1 && e->a && e->a->op == E_PARAM && e->a->nargs >= 0) fl_no_p(e->a->nargs, (int)e->a->k, why);
   (void)g;
 }
+/* a value put somewhere that reads cells */
+static void fl_escape(const Expr *e, int g, const char *why) { if (e && (e->op == E_IF || e->op == E_MATCH || (fl_value(e, g) && !fl_nilc(e)))) fl_cells(e, g, why); }
 static void fl_walk(const Expr *e, int g, int res, unsigned char *seen);
 /* a result position of g */
 static void fl_res(const Expr *e, int g, unsigned char *seen) {
@@ -5667,7 +5689,7 @@ static void fl_walk(const Expr *e, int g, int res, unsigned char *seen) {
   if (!e) return;
   if (e->op == E_CONST) return;
   if (!res) { if (seen[e->id]) return; seen[e->id] = 1; }
-  if (e->op == E_PARAM) { if (fl_parm(e, g) || (e->nargs >= 0 && e->nargs != g)) fl_cells(e, g, "used whole"); return; }
+  if (e->op == E_PARAM) { if (fl_parm(e, g) || (e->nargs >= 0 && e->nargs != g && !fl_capt(e, g))) fl_cells(e, g, "used whole"); return; }   /* (a captured vector: what its user makes of it decides, as for a call's result) */
   if (e->op == E_FIELD) {
     if (e->a && e->a->op == E_PARAM) {
       if (e->a->nargs != g) { fl_cells(e->a, g, "a field read in another function"); return; }
@@ -5696,7 +5718,7 @@ static void fl_walk(const Expr *e, int g, int res, unsigned char *seen) {
         continue;
       }
       fl_walk(a, g, 0, seen);
-      if (fl_value(a, g) && !fl_nilc(a)) fl_cells(a, g, "handed to a parameter that is cells");
+      fl_escape(a, g, "handed to a parameter that is cells");
     }
     return;
   }
@@ -5705,11 +5727,10 @@ static void fl_walk(const Expr *e, int g, int res, unsigned char *seen) {
   fl_walk(e->a, g, 0, seen); fl_walk(e->b, g, 0, seen); if (e->op != E_CTOR) fl_walk(e->c, g, 0, seen);
   for (int i = 0; i < e->nargs && e->args; i++) {
     fl_walk(e->args[i], g, 0, seen);
-    if (fl_value(e->args[i], g) && !fl_nilc(e->args[i])) fl_cells(e->args[i], g, "held by another node");
+    fl_escape(e->args[i], g, "held by another node");
   }
-  if (fl_value(e->a, g)) fl_cells(e->a, g, "held by another node");
-  if (fl_value(e->b, g)) fl_cells(e->b, g, "held by another node");
-  if (e->op != E_CTOR && fl_value(e->c, g)) fl_cells(e->c, g, "held by another node");
+  if (e->op == E_IF) { if (fl_value(e->b, g)) fl_cells(e->b, g, "held by another node"); if (fl_value(e->c, g)) fl_cells(e->c, g, "held by another node"); }
+  else { fl_escape(e->a, g, "held by another node"); fl_escape(e->b, g, "held by another node"); if (e->op != E_CTOR) fl_escape(e->c, g, "held by another node"); }
 }
 /* --- the rewrite --- */
 static Expr **fl_idx, **fl_acc; static int *fl_ix0;   /* each cursor's index parameter (by g: fl_ix0[g] + rank); each builder's accumulator */
@@ -5754,7 +5775,7 @@ static Expr *fl_call(const Expr *e, int g, Expr *acc) {   /* a call: each cursor
     Expr *v, *ix;
     if (fl_tail(a, g)) { v = funs[g].pnode[a->a->k]; ix = fl_bin(LIN_OP_ADD, fl_ixp(g, (int)a->a->k), fl_num(1)); }
     else if (fl_parm(a, g)) { v = (Expr *)a; ix = fl_ixp(g, (int)a->k); }
-    else { v = fl_rv((Expr *)a, g); ix = fl_num(0); if (g < 0 && !fl_whole(a, g)) v = fl_to_vec(v); }
+    else { v = fl_nilc(a) ? fl_empty() : fl_rv((Expr *)a, g); ix = fl_num(0); if (g < 0 && !fl_whole(a, g)) v = fl_to_vec(v); }   /* (an end handed to a vector is an empty one, not the cells' tag) */
     x->args[i] = v; x->args[fl_ar0[h] + r++] = ix;
   }
   if (fl_b[h]) x->args[na - 1] = acc ? acc : fl_empty();
@@ -5779,7 +5800,7 @@ static Expr *fl_rv(Expr *e, int g) {
   if (res && e->op == E_IF) { x = fu_clone(e); x->a = fl_rv(e->a, f); x->b = fl_rv(e->b, g); x->c = fl_rv(e->c, g); x = hc(x); }
   else if (e->op == E_MATCH && e->a->op == E_PARAM && f >= 0 && fl_parm(e->a, f)) x = fl_match(e, f, res);
   else if (res && e->op == E_MATCH) { x = fu_clone(e); x->a = fl_rv(e->a, f); x->args = A(sizeof(Expr *) * (size_t)e->nargs); for (int i = 0; i < e->nargs; i++) x->args[i] = fl_rv(e->args[i], g); x = hc(x); }
-  else if (res && fl_nilc(e)) x = fl_acc[f];
+  else if (res && fl_nilc(e)) x = fl_b[f] ? fl_acc[f] : fl_empty();   /* (a result that is a vector but builds none: its end) */
   else if (res && e->op == E_CTOR && e->nargs == 2 && fl_isdt(e->ci)) x = fl_call(e->args[1], f, fl_vop(LIN_VOP_PUSH, 5, 2, fl_acc[f], fl_rv(e->args[0], f)));
   else if (res && e->op == E_CALL && e->k == f) x = fl_call(e, f, fl_acc[f]);
   else if (e->op == E_CALL) x = fl_call(e, f, NULL);
@@ -5818,9 +5839,10 @@ static void flat_lists(Expr **entry) {
       const Expr *b = g < 0 ? *entry : funs[g].body; if (!b) continue;
       if (g >= 0) fl_b[g] = 0;
       unsigned char *seen = calloc((size_t)eid + 1, 1);
+      fl_cseen = calloc((size_t)eid + 1, 1);
       if (g < 0) { fl_walk(b, -1, 0, seen); fl_cells(b, -1, "the unit's result"); } else fl_res(b, g, seen);
       if (g == 0 && fl_b[0] && fl_r[0]) { fl_no_r(0, "a builder's result, and f0's parameters are the unit's"); fl_b[0] = 0; }
-      free(seen);
+      free(seen); free(fl_cseen);
     }
   } while (fl_ch);
   if (!fl_dt) { if (dbg > 2) DBG("[flat: no list datatype met]\n"); return; }
@@ -5859,7 +5881,7 @@ static void flat_lists(Expr **entry) {
   for (int g = 0; g < nfun; g++) {
     if (!funs[g].body) continue;
     fl_mv = calloc((size_t)fl_mn + 1, sizeof *fl_mv); fl_mr = calloc((size_t)fl_mn + 1, sizeof *fl_mr);
-    funs[g].body = fl_rv(funs[g].body, fl_b[g] ? -2 - g : g);
+    funs[g].body = fl_rv(funs[g].body, fl_r[g] ? -2 - g : g);
     free(fl_mv); free(fl_mr);
   }
   fl_mv = calloc((size_t)fl_mn + 1, sizeof *fl_mv); fl_mr = calloc((size_t)fl_mn + 1, sizeof *fl_mr);
@@ -6048,9 +6070,11 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
   if (aports) {
     int ar = fun_arity(F);
     for (int k = 0; k < ar && !failed; k++)
-      if (!anum[k] && is(n, dhop(n, aports[k]), LAM, 0)) {
+      if (!anum[k]) {                                /* (written as a lambda, or computed: `(pick 1)`) */
+        int lit = is(n, dhop(n, aports[k]), LAM, 0);
         V *av = eval(aports[k], NULL);
         if (av && is_fun_value(av)) { if (!known) known = A(sizeof(V *) * (size_t)ar); known[k] = av; DBG("argument %d is a function: the callee is specialised to it\n", k); }
+        if (!lit) failed = 0;                        /* (an argument that cannot be read is no function, not the unit's end) */
       }
     /* The unit starts afresh, funs[0] being F -- so what the read above remembered goes too: a value there may name a
        function by a number about to be another's (`r8 g (r1 7 8)` called r8 where it says r1: see fun_rollback). */
@@ -7461,7 +7485,13 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
         double t_c1 = now_ms();
         if (c2) {
           int nn = 0, pi = 0;
-          int64_t *xa = malloc(sizeof *xa * (size_t)(car + n_inp + c2->npsh + kt_n + 1));   /* (the arguments, inputs included) */
+          /* (THIS CALL'S inputs and constants, copied: reading an argument in may reduce the net, and a call met there
+             compiles a unit of its own over these -- the array was then written past its end) */
+          int ni = n_inp, nk = kt_n;
+          Port *ip = malloc(sizeof *ip * (size_t)(ni + 1)); int64_t *kv = malloc(sizeof *kv * (size_t)(nk + 1));
+          if (ni) memcpy(ip, inp_port, sizeof *ip * (size_t)ni);
+          if (nk) memcpy(kv, kt_val, sizeof *kv * (size_t)nk);
+          int64_t *xa = malloc(sizeof *xa * (size_t)(car + ni + c2->npsh + nk + 1));   /* (the arguments, inputs included) */
           Marsh M; memset(&M, 0, sizeof M); M.n = n; M.c = c2; M.steps0 = n->steps;
           for (int k = 0; k < car && !M.bad; k++) {
             if (an[k] == 1) { net_read_i64(n, ap[k], &xa[nn++]); pi++; }
@@ -7474,30 +7504,31 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
               if (dbg > 1) { DBG("[argument %d passed in as ", k); sh_print(c2->psh[pi - 1]); fprintf(stderr, ": %" PRIx64 "]\n", (uint64_t)xa[nn - 1]); }
             }
           }
-          for (int i = 0; i < n_inp && !M.bad; i++, pi++) {   /* the inputs met inside the arguments */
+          for (int i = 0; i < ni && !M.bad; i++, pi++) {   /* the inputs met inside the arguments */
             if (pi >= c2->npsh) { M.bad = 1; break; }
-            xa[nn++] = marshal(&M, inp_port[i], c2->psh[pi]);
+            xa[nn++] = marshal(&M, ip[i], c2->psh[pi]);
             if (dbg > 1) { DBG("[input %d passed in as ", i); sh_print(c2->psh[pi]); fprintf(stderr, ": %" PRIx64 " bad %d]\n", (uint64_t)xa[nn - 1], M.bad); }
           }
-          if (M.bad) { DBG("an argument could not be read in: the net computes the call\n"); ms_free(&M); free(xa); goto decline_ex; }
-          for (int i = 0; i < kt_n; i++) xa[nn++] = kt_val[i];   /* (THE ENTRY'S CONSTANTS, after the arguments) */
+          if (!M.bad) for (int i = 0; i < nk; i++) xa[nn++] = kv[i];
+          free(ip); free(kv);
+          if (M.bad) { DBG("an argument could not be read in: the net computes the call\n"); ms_free(&M); free(xa); goto decline_ex; }   /* (THE ENTRY'S CONSTANTS, after the arguments) */
           extern int lin_threads;
           double t_m = now_ms();
           int64_t r = c2->fn(xa, lin_threads > 0 ? lin_threads : (int)sysconf(_SC_NPROCESSORS_ONLN));
           double t_r = now_ms();
           if (dbg) DBG("[time: compile %.2f ms, read in %.2f ms, run %.2f ms]\n", t_c1 - t_c0, t_m - t_c1, t_r - t_m);
-          free(xa);
-          if (c2->aborted && *c2->aborted) { DBG("the data unit's guard fired: the net computes it\n"); ms_free(&M); }
+          if (c2->aborted && *c2->aborted) { DBG("the data unit's guard fired: the net computes it\n"); ms_free(&M); free(xa); }
           else {
             Port val; if (!fn_flat(n, c2, r, W(n, (Port){cl, 1}), &val)) val = result_port(n, c2, r);
             ms_free(&M);                                 /* (after the result is read: it may hold blocks passed in) */
-            if (val.node < 0) goto decline_ex;
+            if (val.node < 0) { free(xa); goto decline_ex; }
             Port out = W(n, (Port){cl, 1});
-            { int plain = n_inp == 0; for (int k = 0; plain && k < car; k++) plain = an[k] != 2;   /* (nothing read in at run time) */
-              if (plain && n->tag[out.node] == ROOT) { int64_t *ka = malloc(sizeof *ka * (size_t)(car + kt_n + 1)); int kn = 0;
+            { int plain = ni == 0; for (int k = 0; plain && k < car; k++) plain = an[k] != 2;   /* (nothing read in at run time) */
+              if (plain && n->tag[out.node] == ROOT) { int64_t *ka = malloc(sizeof *ka * (size_t)(car + nk + 1)); int kn = 0;
                 for (int k = 0; k < car; k++) if (an[k] == 1) net_read_i64(n, ap[k], &ka[kn++]);
-                for (int i = 0; i < kt_n; i++) ka[kn++] = kt_val[i];   /* (the entry's constants follow, as above) */
+                for (int i = 0; i < nk; i++) ka[kn++] = xa[nn - nk + i];   /* (the entry's constants follow, as above) */
                 form_note(n, c2, ka, kn); free(ka); } }
+            free(xa);
             net_link(n, val, out, 1);
             net_drop(n, cl);
             DBG("folded a call with %d expression argument%s -> %s\n", nexpr, nexpr == 1 ? "" : "s", c2->kind == 5 ? "a structure" : "a word");
