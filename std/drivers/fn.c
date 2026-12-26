@@ -2072,7 +2072,7 @@ static int ix_update(const Expr *e, const Expr **K, const Expr **x0) {
     int64_t cv = a->a->b->op == E_CONST ? a->a->b->k : a->a->a->k;
     if (!kk || cv != j || (j && kk != k)) return 0;
     k = kk;
-    if (a->c->op != E_FIELD || a->c->k != j || !mr_same_base(a->c->a, base)) return 0;
+    if (a->c->op != E_FIELD || a->c->k != j || a->c->untag != e->untag || !mr_same_base(a->c->a, base)) return 0;
     if (j && !eq_ix(e->args[0]->b, a->b, base, j, 0)) return 0;
   }
   int64_t hi; if (!key_hi(k, &hi) || hi != e->nargs - 1) return 0;
@@ -3115,7 +3115,9 @@ static int emitx(Buf *b, Buf *pre, const Expr *e, int par, int budget) {
         if (e->ci && !field_live(e->ci, i)) continue;
         const Expr *a = e->args[i];
         if (a == dp_hole) continue;                   /* (the hole of a destination-passing cell: its call writes it) */
-        int same = a->op == E_FIELD && a->k == i && mr_same_base(a->a, mr_tokb[t]);   /* (moved back to its own slot) */
+        /* (moved back to its own slot: the same field of the same layout -- a cell without a tag word rebuilt as
+           one with it puts field i a word further on, and skipping it left that word as it was: test/fuzz_data.py) */
+        int same = a->op == E_FIELD && a->k == i && a->untag == e->untag && mr_same_base(a->a, mr_tokb[t]);
         if (same) put(b, "if (!_r) ");
         put(b, "_o[%d] = (", i + !e->untag); if (!emitx(b, pre, a, par, budget - 1)) return 0; put(b, "); ");
       }
@@ -4997,6 +4999,10 @@ static const char *DATA_RT =
   "  if (lin_npool == lin_cpool) lin_pool = realloc(lin_pool, sizeof *lin_pool * (size_t)(lin_cpool = lin_cpool ? lin_cpool * 2 : 16));\n"
   "  lin_pool[lin_npool++] = (LinRest){ lin_hp, lin_he }; pthread_mutex_unlock(&lin_chm); } lin_hp = lin_he = 0; }\n"
   "#ifdef __linux__\nextern int madvise(void *, size_t, int);\n#define LIN_HUGE(p, n) madvise((p), (n), 14)\n#else\n#define LIN_HUGE(p, n) ((void)0)\n#endif\n"
+  /* (the stack is looked at here only, and a recursion goes down far between two looks -- a chunk's worth of calls,
+     each twice the last's -- so it is asked for room for twice what it took since the last: a margin of its own
+     size, fixed, was run through, and the thread faulted instead of handing the call back) */
+  "static LIN_TLS char *lin_last_sp;\n"
   "static __attribute__((noinline, cold)) void lin_refill(int64_t n) {\n"
   "  /* (the arena grows by doubling chunks; a large one is asked for in huge pages, where the OS has them: a fresh\n"
   "     page is the dearest thing a list costs, and a 2 MB page is one fault where 4 KB pages are 512) */\n"
@@ -5006,7 +5012,8 @@ static const char *DATA_RT =
   "  int64_t g = lin_nch < 6 ? lin_nch : 6, sz = (int64_t)65536 << g; if (sz < n) sz = n; int64_t *c;\n"
   "  if (sz >= ((int64_t)1 << 18) && !(sz & (((int64_t)1 << 18) - 1))) { c = aligned_alloc((size_t)1 << 21, (size_t)sz * 8); if (c) LIN_HUGE(c, (size_t)sz * 8); }\n"
   "  else c = malloc((size_t)sz * 8);\n"
-  "  if (!c || lin_fn_aborted || lin_used > ((int64_t)1 << 28) || (char *)__builtin_frame_address(0) < lin_stack_lo) { free(c); lin_fn_aborted = 1; longjmp(lin_jb, 1); }\n"
+  "  char *sp = (char *)__builtin_frame_address(0); long took = lin_last_sp > sp ? lin_last_sp - sp : 0; lin_last_sp = sp;\n"
+  "  if (!c || lin_fn_aborted || lin_used > ((int64_t)1 << 28) || sp - lin_stack_lo < 3 * took) { free(c); lin_fn_aborted = 1; longjmp(lin_jb, 1); }\n"
   "  pthread_mutex_lock(&lin_chm);\n"
   "  if (lin_nch >= lin_cch) { lin_cch = lin_cch ? lin_cch * 2 : 64; lin_ch = realloc(lin_ch, (size_t)lin_cch * sizeof *lin_ch); }\n"
   "  lin_ch[lin_nch++] = c; lin_used += sz; pthread_mutex_unlock(&lin_chm); lin_hp = c; lin_he = c + sz; }\n"
@@ -5058,6 +5065,7 @@ static const char *DATA_RT =
      whose runaway recursion builds nothing is not caught -- the exposure numeric units have always had.  A task on
      another thread has its own buffer and bound; abandoning anywhere marks the call, and a join that finds it marked
      abandons the joiner too, so a half-computed value is never used. */
+  "#define LIN_SP_START lin_last_sp = (char *)__builtin_frame_address(0)\n"
   "#define LIN_ENTER\n#define LIN_LEAVE\n"
   "static pthread_key_t lin_tkey; static pthread_once_t lin_tonce = PTHREAD_ONCE_INIT;\n"   /* (a task's end, however it returns: lin_task_end) */
   "static void lin_tend(void *u) { (void)u; lin_task_end(); }\nstatic void lin_tkinit(void) { pthread_key_create(&lin_tkey, lin_tend); }\n"
@@ -5069,7 +5077,7 @@ static const char *DATA_RT =
      deep for it gives up, and the net computes) */
   "#ifdef __EMSCRIPTEN_PTHREADS__\nstatic int lin_stacksize(pthread_attr_t *a, size_t s) { return pthread_attr_setstacksize(a, s > ((size_t)8 << 20) ? ((size_t)8 << 20) : s); }\n#define pthread_attr_setstacksize lin_stacksize\n#endif\n"
   "#else\n#define LIN_STACK_LO(ss) ((char *)__builtin_frame_address(0) - (ss) + ((size_t)1 << 24))\n#define LIN_NO_THREAD lin_fn_aborted = 1; return 0\n#endif\n"
-  "#define LIN_TASK_START(ss) pthread_once(&lin_tonce, lin_tkinit); pthread_setspecific(lin_tkey, (void *)1); if (setjmp(lin_jb)) { lin_fn_aborted = 1; return 0; } lin_stack_lo = LIN_STACK_LO(ss)\n"
+  "#define LIN_TASK_START(ss) pthread_once(&lin_tonce, lin_tkinit); pthread_setspecific(lin_tkey, (void *)1); if (setjmp(lin_jb)) { lin_fn_aborted = 1; return 0; } lin_stack_lo = LIN_STACK_LO(ss); LIN_SP_START\n"
   "#define LIN_JOINED (lin_fn_aborted ? (longjmp(lin_jb, 1), 0) : 0)\n"
   /* a result through its destination: LIN_PUT stores it only if it is not there already (a block rebuilt in place
      is, and storing it again would hold up the next load of that slot); LIN_SET is for a value that is new */
@@ -5754,7 +5762,7 @@ static Expr *fl_call(const Expr *e, int g, Expr *acc) {   /* a call: each cursor
     Expr *v, *ix;
     if (fl_tail(a, g)) { v = funs[g].pnode[a->a->k]; ix = fl_bin(LIN_OP_ADD, fl_ixp(g, (int)a->a->k), fl_num(1)); }
     else if (fl_parm(a, g)) { v = (Expr *)a; ix = fl_ixp(g, (int)a->k); }
-    else { v = fl_rv((Expr *)a, g); ix = fl_num(0); if (g < 0 && !fl_whole(a, g)) v = fl_to_vec(v); }
+    else { v = fl_nilc(a) ? fl_empty() : fl_rv((Expr *)a, g); ix = fl_num(0); if (g < 0 && !fl_whole(a, g)) v = fl_to_vec(v); }   /* (an end handed to a vector is an empty one, not the cells' tag) */
     x->args[i] = v; x->args[fl_ar0[h] + r++] = ix;
   }
   if (fl_b[h]) x->args[na - 1] = acc ? acc : fl_empty();
@@ -5779,7 +5787,7 @@ static Expr *fl_rv(Expr *e, int g) {
   if (res && e->op == E_IF) { x = fu_clone(e); x->a = fl_rv(e->a, f); x->b = fl_rv(e->b, g); x->c = fl_rv(e->c, g); x = hc(x); }
   else if (e->op == E_MATCH && e->a->op == E_PARAM && f >= 0 && fl_parm(e->a, f)) x = fl_match(e, f, res);
   else if (res && e->op == E_MATCH) { x = fu_clone(e); x->a = fl_rv(e->a, f); x->args = A(sizeof(Expr *) * (size_t)e->nargs); for (int i = 0; i < e->nargs; i++) x->args[i] = fl_rv(e->args[i], g); x = hc(x); }
-  else if (res && fl_nilc(e)) x = fl_acc[f];
+  else if (res && fl_nilc(e)) x = fl_b[f] ? fl_acc[f] : fl_empty();   /* (a result that is a vector but builds none: its end) */
   else if (res && e->op == E_CTOR && e->nargs == 2 && fl_isdt(e->ci)) x = fl_call(e->args[1], f, fl_vop(LIN_VOP_PUSH, 5, 2, fl_acc[f], fl_rv(e->args[0], f)));
   else if (res && e->op == E_CALL && e->k == f) x = fl_call(e, f, fl_acc[f]);
   else if (e->op == E_CALL) x = fl_call(e, f, NULL);
@@ -5859,7 +5867,7 @@ static void flat_lists(Expr **entry) {
   for (int g = 0; g < nfun; g++) {
     if (!funs[g].body) continue;
     fl_mv = calloc((size_t)fl_mn + 1, sizeof *fl_mv); fl_mr = calloc((size_t)fl_mn + 1, sizeof *fl_mr);
-    funs[g].body = fl_rv(funs[g].body, fl_b[g] ? -2 - g : g);
+    funs[g].body = fl_rv(funs[g].body, fl_r[g] ? -2 - g : g);
     free(fl_mv); free(fl_mr);
   }
   fl_mv = calloc((size_t)fl_mn + 1, sizeof *fl_mv); fl_mr = calloc((size_t)fl_mn + 1, sizeof *fl_mr);

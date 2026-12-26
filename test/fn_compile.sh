@@ -418,5 +418,19 @@ done
 printf '%s\n' '(define r5 (\n (\g (if (eq n 0) g (r5 (sub n 1) (\x6 (g x6)))))))' '(r5 5 (\x26 (r5 7 (\x27 x26) 0)) 0)' > "$TMP/wr.lin"
 got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/wr.lin" 2>&1 | head -c 200)
 [ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL wr: '$got', want '=> 0'"; }
+# FOUND BY test/fuzz_data.py, each with a cold native cache so the unit is built:
+#   an empty list handed to a list the compiler made a vector was its tag, not a vector (a segfault);
+#   a cons cell rebuilt as a constructor with a tag word kept one field where the other layout had it (a wrong answer);
+#   a list without end ran the stack out between the runtime's looks at it (a segfault, where the net answers);
+#   a program's constructor taking a library constructor's name took over the library's patterns (an error).
+printf '%s\n' '(define r1 (\f (\l (match l (nil nil) ((cons h t) (r1 f t))))))' '(define sl (\l (\a (match l (nil a) ((cons h t) (sl t 0))))))' '(sl (r1 (\x -3) nil) 0)' > "$TMP/d1.lin"
+printf '%s\n' '(datatype Sh (sa (x num)) (sb (x num) (y num)) (sc))' '(define r6 (\n (cons n (r6 0))))' '(match (match (r6 12) ((cons h t) (sa h)) (nil (sa 0))) ((sa x) x) ((sb y z) 0) (sc -1))' > "$TMP/d2.lin"
+printf '%s\n' '(define first (\l (match l (nil 0) ((cons h t) h))))' '(define r1 (\n (cons n (r1 (add n 1)))))' '(first (r1 5))' > "$TMP/d3.lin"
+printf '%s\n' '(datatype (Tr a) (tleaf) (tnode (v a) (l Tr a) (r Tr a)))' '(aget (array 40 (match (tnode 3 tleaf tleaf) (tleaf 0) ((tnode v l r) v))) 39)' > "$TMP/d4.lin"
+for c in d1:0 d2:12 d3:5 d4:3; do
+  n=${c%:*}
+  got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-$n" timeout 120 "$LIN_BIN" "$TMP/$n.lin" 2>&1 | head -c 200)
+  [ "$got" = "=> ${c#*:}" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $n: '$got', want '=> ${c#*:}'"; }
+done
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail

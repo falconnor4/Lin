@@ -1,0 +1,43 @@
+# Every night: the differential fuzzers over seeds no one has run.  CI's suite runs one fixed seed of each, which
+# holds what was found before; this looks for what has not been.  A failure names its seed and writes the program
+# shrunk: `python3 test/<fuzzer>.py ./lin <count> <seed>` repeats it.
+name: fuzz
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: the first seed (by default, this run's own)
+        required: false
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fuzzer: [fuzz_net, fuzz_data, fuzz_compile]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev
+      - name: Build
+        run: make all
+      - name: Fuzz
+        env:
+          FIRST: ${{ github.event.inputs.seed }}
+          RUN: ${{ github.run_number }}
+          FUZZER: ${{ matrix.fuzzer }}
+        run: |
+          first=${FIRST:-$((RUN * 20))}
+          failed=0
+          for seed in $(seq "$first" $((first + 9))); do
+            echo "== seed $seed"
+            python3 "test/$FUZZER.py" ./lin 200 "$seed" || failed=1
+          done
+          exit $failed

@@ -51,7 +51,7 @@ int64_t lin_ctor_register(const char *dt, const char *name, int m, int i, int k)
   ctors[nctors] = (LinCtor){ lin_intern(dt, strlen(dt)), lin_intern(name, strlen(name)), m, i, k, NULL, lin_ctor_prog };
   return ++nctors;
 }
-int lin_ctor_prog;
+int lin_ctor_prog, lin_ctor_std;
 void lin_ctor_set_fdesc(int64_t id, const char *fdesc) { if (id >= 1 && id <= nctors && fdesc) ctors[id - 1].fdesc = lin_intern(fdesc, strlen(fdesc)); }
 const char *lin_result_desc;
 const LinCtor *lin_ctor_info(int64_t id) { return id >= 1 && id <= nctors ? &ctors[id - 1] : NULL; }
@@ -60,6 +60,13 @@ const LinCtor *lin_ctor_info(int64_t id) { return id >= 1 && id <= nctors ? &cto
    it (main.c, def_find, says the same of definitions). */
 int64_t lin_ctor_lookup(const char *name) {
   const char *dot = strrchr(name, '.');
+  if (lin_ctor_std) {                                  /* the library's own code means the library's */
+    for (int64_t j = nctors; j-- > 0; ) {
+      const char *cn = ctors[j].name, *cd = strrchr(cn, '.');
+      if (!ctors[j].prog && (!strcmp(cn, name) || (cd && !strcmp(cd + 1, name)) || (dot && !strcmp(dot + 1, cd ? cd + 1 : cn)))) return j + 1;
+    }
+    return 0;                                          /* (not loaded yet: ctor_find asks for it) */
+  }
   if (dot) for (int64_t j = nctors; j-- > 0; ) if (!strcmp(ctors[j].name, name)) return j + 1;   /* a qualified name means that one */
   for (int pass = 1; pass >= 0; pass--)
     for (int64_t j = nctors; j-- > 0; ) {

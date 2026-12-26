@@ -992,7 +992,7 @@ static Type *resolve_dt_type(Type *ty, Type **params) {
   return ty;                                        /* TVR / TLINK */
 }
 static void process_datatype(Term *t) {
-  lin_ctor_prog = !quiet_forms;
+  lin_ctor_prog = !quiet_forms && !parse_std;
   int arity = (t->annot) ? (int)(intptr_t)t->annot : 0;    /* (datatype (Name p..) ..) arity; default 0 */
   nominal_register(t->name, arity);                         /* declare `Name` nominal with arity */
   int m = 0; for (Term *c = t->l; c; c = c->r) m++;
@@ -1432,7 +1432,7 @@ static int lazy_register(const char *full, const char *src) {
 /* Load what a name, as a program spells it here, would resolve to -- if a pending module supplies the first
    candidate in lookup order. */
 static int lazy_try(const char *cand) {               /* 1: this candidate settles the lookup */
-  if (lookup_raw(cand)) return 1;
+  { Def *d = lookup_raw(cand); if (d && !(parse_std && d->prog && !d->std)) return 1; }   /* (the library's own reads are not the program's) */
   int m = lz_get(cand);
   if (m < 0 || lzm[m].loaded) return 0;
   lzm[m].loaded = 1;
@@ -1597,11 +1597,11 @@ static int load_file(const char *path) {
   snprintf(dir_stack[dir_sp++], PATH_MAX, "%s", dir);
   const char *prev_ns = curr_ns; int prev_n_open = n_open_ns;
   const char *prev_file = lin_parse_file; lin_parse_file = lin_intern(path, strlen(path));
-  int prev_std = parse_std; parse_std = in_std_dir(full);
+  int prev_std = parse_std; lin_ctor_std = parse_std = in_std_dir(full);
   int q0 = nannq;
   parse_forms(src, form_cb, NULL);
   annot_flush(q0, 1);
-  lin_parse_file = prev_file; parse_std = prev_std;
+  lin_parse_file = prev_file; lin_ctor_std = parse_std = prev_std;
   curr_ns = prev_ns; n_open_ns = prev_n_open;
   if (dir_sp > 0) dir_sp--;
   free(src);
