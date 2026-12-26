@@ -89,6 +89,10 @@ refer to itself, and definitions may refer to each other.
 The names `_op`, `_k`, `_c` and `_m` are reserved for the runtime's own
 protocols and cannot be defined.
 
+A program may define a name the standard library also uses (`snd`, `map`): the
+program's code sees its own definition, and the library's code goes on seeing
+the library's.
+
 `(define! name type expr)` also states the definition's type, and the body is
 checked against it once the file is read (so the body may name definitions that
 come later). A concrete contradiction is an error:

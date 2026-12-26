@@ -225,7 +225,7 @@ rm -f "$LN_LOG"
 # window's size and the same from the GPU and the CPU's threads (test/linden_shader.sh).
 FS_LOG=$(mktemp)
 if bash test/fn_share.sh "$LIN_BIN" "$STD_DIR" >"$FS_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
   rm -f "$FS_LOG"
 else
   fail=$((fail+1)); echo "FAIL test/fn_share.sh"; cat "$FS_LOG"; rm -f "$FS_LOG"
@@ -260,7 +260,7 @@ rm -f "$LC_LOG"
 # number of threads, a mesh's shadow on the splats, a mesh hidden behind them (test/linden_splats.sh).
 FS_LOG=$(mktemp)
 if bash test/fn_share.sh "$LIN_BIN" "$STD_DIR" >"$FS_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
   rm -f "$FS_LOG"
 else
   fail=$((fail+1)); echo "FAIL test/fn_share.sh"; cat "$FS_LOG"; rm -f "$FS_LOG"
@@ -746,7 +746,7 @@ fi
 
 FS_LOG=$(mktemp)
 if bash test/fn_share.sh "$LIN_BIN" "$STD_DIR" >"$FS_LOG" 2>&1; then
-  pass=$((pass+1)); total_checks=$((total_checks + 7)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
+  pass=$((pass+1)); total_checks=$((total_checks + 9)); echo "PASS test/fn_share.sh ($(tail -1 "$FS_LOG"))"
   rm -f "$FS_LOG"
 else
   fail=$((fail+1)); echo "FAIL test/fn_share.sh"; cat "$FS_LOG"; rm -f "$FS_LOG"

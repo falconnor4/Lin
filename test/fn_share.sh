@@ -17,7 +17,7 @@ print('(define go (\\i (\\r (if (eq i 0) r (go (sub i 1) (aset r 3 (band (h%d r 
 print('(aget (go 50 (array 80 1)) 3)')
 PY
 }
-run(){ LIN_NATIVE_CACHE="$T/cache" LIN_NO_CACHE=1 timeout 600 "$LIN" "$@" 2>&1; }
+run(){ LIN_NATIVE_CACHE="$T/cache" LIN_NO_CACHE=1 LIN_FN_TIER=1 timeout 600 "$LIN" "$@" 2>&1; }
 helpers 8 > "$T/h8.lin"; helpers 13 > "$T/h13.lin"
 want="$(LIN_FN_OFF=1 run "$T/h8.lin")"; got="$(run "$T/h8.lin")"
 [ "$got" = "$want" ] || fail "shared helpers answer '$got', the net '$want'"
@@ -35,4 +35,10 @@ out="$(run "$T/many.lin")"
 grep -qF '`f` takes 2 arguments, given more' <<<"$out" || fail "too many arguments: $(head -c 200 <<<"$out")"
 printf '(load "std/std.lin")\n(define f (\\a (\\b (add a b))))\n(define twice (\\g (\\x (g (g x)))))\n(twice (f 1) 0)\n' > "$T/part.lin"
 [ "$(run "$T/part.lin")" = "=> 2" ] || fail "a partial application passed on: $(run "$T/part.lin" | head -c 200)"
-echo "fn_share: OK (13 nested helpers compile; the memory limit warns; argument counts are reported)"
+# a program's own `snd` must not become the one the library's code calls (loading sprites reads pairs with it)
+printf '(load "std/std.lin")\n(load "std/linden/linden.lin")\n(define snd (array 100 8000))\n(define draw (\\s (linden.frame 64 36 (linden.samples snd 22050 100 (linden.sprite 0 0 0 nil)))))\n(linden.game_with (list1 (linden.art "11/11")) draw (\\s (\\keys (add s 1))) 0)\n' > "$T/clash.lin"
+out="$(LINDEN_HEADLESS=1 LINDEN_FRAMES=2 run "$T/clash.lin")"
+[ -z "$out" ] || fail "a program's own snd broke the library: $(head -c 200 <<<"$out")"
+printf '(load "std/std.lin")\n(define snd (\\x 7))\n(define fst (\\x (add x 1)))\n(add (snd 1) (fst 1))\n' > "$T/own.lin"
+[ "$(run "$T/own.lin")" = "=> 9" ] || fail "a program's own names: $(run "$T/own.lin" | head -c 200)"
+echo "fn_share: OK (13 nested helpers compile; library names are kept apart; the memory limit warns; argument counts are reported)"

@@ -156,6 +156,7 @@ DECLARED = {
     ("src/lin.h", "nodes[LIN_CLAIM_NODES]"): "the storage that LIN_CLAIM_NODES sizes -- bounds derive from it, never from the macro",
     ("src/main.c", "<< 24"): "how far past the stack's limit a faulting address still counts as the stack running out (a frame's jump), for the message only",
     ("std/drivers/fn.c", "> 64"): "how deep two layouts are compared: a datatype's own arguments repeat, and past this they are taken as agreeing",
+    ("src/main.c", "<< 20"): "where a form's expansion starts sharing large definitions by name: a choice of representation, nothing is refused",
     ("std/drivers/fn.c", "at[512]"): "the text `file:line` in a warning: snprintf cuts it short",
     ("std/drivers/fn.c", "#define FN_INLINE_MB 256"): "where compiling inline gives way to shared helpers: the unit is compiled again with the whole budget, nothing is refused",
     ("std/linden/linden.c", "> 24"): "half of a pixel's alpha byte: what `sprite` counts as solid",
