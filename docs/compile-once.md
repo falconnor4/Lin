@@ -25,11 +25,14 @@ an accumulator, or stored in a datatype's field leaves the call to the net -- wh
 closure body cannot be folded and runs as arithmetic on the number's bits.  Such a loop costs about 130 KB of
 memory a step.
 
-**Declines are retried as the net unfolds.**  A call the compiler declines is remembered by its function and
-argument terms, so a recursion whose arguments differ each time is tried again at every level.  One fuzzer program
-(`test/fuzz_compile.py`, seed 5, program 85) makes about 9,000 attempts in 40 s and does not finish in 200 s; the
-net alone answers it in 4 s.  Proposal 2 removes most of the reasons it declines.  A limit on the time spent in
-declined attempts would bound the rest.
+**Declines are retried as the net unfolds.**  A recursion whose calls differ at every level is tried again at each
+one; one fuzzer program ran past 200 s where the net takes 4 s.  The declines of one expression are now bounded
+(`FN_GIVE_UP`), and it takes 12 s.
+
+**The net itself keeps memory for a passed function.**  With the compiler off (`LIN_FN_OFF=1`), a first-order loop
+stays at 12 MB for any length, a loop that passes a function along grows by about 63 KB a step, and one that
+chooses it per step by about 125 KB.  So a declined higher-order loop runs out of memory however cheap the decline
+is.  This is in the core's copying of the function, and is not yet explained.
 
 ## What was tried
 
