@@ -29,10 +29,24 @@ memory a step.
 one; one fuzzer program ran past 200 s where the net takes 4 s.  The declines of one expression are now bounded
 (`FN_GIVE_UP`), and it takes 12 s.
 
-**The net itself keeps memory for a passed function.**  With the compiler off (`LIN_FN_OFF=1`), a first-order loop
-stays at 12 MB for any length, a loop that passes a function along grows by about 63 KB a step, and one that
-chooses it per step by about 125 KB.  So a declined higher-order loop runs out of memory however cheap the decline
-is.  This is in the core's copying of the function, and is not yet explained.
+**The net itself keeps memory for a value it passes along unread.**  `(define loop (\n (\f (if (eq n 0) 0
+(loop (sub n 1) f)))))` keeps about 185 nodes a step on the net (`LIN_FN_OFF=1`), whether `f` is a number or a
+function; a loop whose every argument is read each step stays flat.  Compiled, which is the default, it is flat too
+(about 900 nodes at 100,000 and at 1,000,000 steps), so this reaches the loops the compiler declines.
+
+What is known:
+
+- Each step stacks one more duplicator on the unread value.  While the chain waits, the duplication it belongs to
+  cannot be retired, so that step's copy of the function body stays wired to the program.  It is not unreachable:
+  `net_sweep` run during the loop frees nothing.
+- When the loop ends and discards the value, most of it is freed.  About 2 duplicators a step stay unreachable
+  until the net itself is freed.
+- Rewriting the recursion (argument order, passing through the branches, returning the value) changes nothing.
+- Firing the waiting pairs early is **not** a fix: out of demand order the reducer prints wrong results, even when
+  restricted to pairs that look like numbers.  Forcing the numbers at the foot of the chains through the ordinary
+  demand walk is safe but frees nothing.
+
+A fix belongs to the reducer's duplication bookkeeping (`src/net.c`), and is not designed yet.
 
 ## What was tried
 
