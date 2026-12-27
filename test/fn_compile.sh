@@ -461,5 +461,27 @@ got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-reent" timeout 120 "$LIN_BIN"
 printf '%s\n' '(define sl (\l (\a (match l (nil a) ((cons h t) (sl t (add (mul a 31) h)))))))' '(define r1 (\f (\l (match l (nil nil) ((cons h t) (cons (f h) (r1 f t)))))))' '(sl (cons 1 (match (r1 (\x x) (cons -3 nil)) ((cons h u) (r1 (\x 0) nil)) (nil nil))) 0)' > "$TMP/branch.lin"
 got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/branch.lin" 2>&1 | head -c 200)
 [ "$got" = "=> 1" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL branch: '$got', want '=> 1'"; }
+# DECLINES WITHOUT END: a recursion whose calls differ at every level was compiled for, and declined, thousands of
+# times -- over 200 s, where the net alone takes 4.  One expression's declines are bounded now.
+cat > "$TMP/declines.lin" <<'LIN'
+(datatype T (leaf (v num)) (node (l T) (r T) (w num)))
+(datatype P (pr (a num) (b num)))
+(datatype L (lnil) (lcons (h num) (t L)))
+(define tree1 (\k (if (lt k 2) (mod k k) (sub (tree1 (sub k 1)) (tree1 (sub k 2))))))
+(define pb2 (\k (if (eq k 0) lnil (lcons (mod k 8) (pb2 (sub k 1))))))
+(define cl3 (\l (match l ((lcons 4 (lcons q rest)) (sub (add q q) (cl3 rest))) ((lcons a (lcons q rest)) (add (band q a) (cl3 rest))) ((lcons a lnil) (bor a a)) (lnil 5))))
+(define nm4 (\k (match k (4 (band 0 11)) (1 (bor -9 21)) (j (if (lt j 2) j (add (nm4 (sub j 1)) (nm4 (sub j 2))))))))
+(define build5 (\k (if (eq k 0) snil (scons (mul (div k 7) (mul k k)) (build5 (sub k 1))))))
+(define map6 (\s (match s (snil snil) ((scons h t) (scons (mod (mod 6 7) 2) (map6 t))))))
+(define filter7 (\s (match s (snil snil) ((scons h t) (if (gt (add 22 5) (bxor h 3)) (scons h (filter7 t)) (filter7 t))))))
+(define fold8 (\s (\a (match s (snil a) ((scons h t) (fold8 t (band (div a 7) h)))))))
+(define build9 (\k (if (eq k 0) snil (scons k (build9 (sub k 1))))))
+(define map10 (\s (match s (snil snil) ((scons h t) (scons (mul (mul h h) (bor h h)) (map10 t))))))
+(define filter11 (\s (match s (snil snil) ((scons h t) (if (eq (bor h h) h) (scons h (filter11 t)) (filter11 t))))))
+(define fold12 (\s (\a (match s (snil a) ((scons h t) (fold12 t (bor h (mul -1 -4))))))))
+(sub (bxor (bxor (add (tree1 2) (cl3 (pb2 6))) (nm4 5)) (let ((l (filter7 (map6 (build5 9))))) (add (fold8 l 0) (fold8 l 1)))) (let ((l (map10 (map10 (build9 5628))))) (add (fold12 l 0) (fold12 l 1))))
+LIN
+got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-declines" timeout 150 "$LIN_BIN" "$TMP/declines.lin" 2>&1 | head -c 200)
+[ "$got" = "=> -31" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL declines: '$got', want '=> -31'"; }
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail

@@ -7409,6 +7409,14 @@ static void dk_add(uint64_t k) {
   }
   for (int64_t i = (int64_t)(k & (uint64_t)(dk_cap - 1));; i = (i + 1) & (dk_cap - 1)) if (!dk_tab[i]) { dk_tab[i] = k; dk_cnt++; return; }
 }
+/* AND BY THE EXPRESSION.  A recursion whose arguments are a different term at every level -- and whose function
+   holds them -- never repeats a key: every level was worked through again, thousands of declines and minutes, where
+   the net alone takes seconds.  So one expression's declines are tallied against what it has had compiled (each
+   fold pays back FN_PAID), and at FN_GIVE_UP the rest of its calls are the net's.  (A bound on effort, not on
+   programs: what it costs one that would have compiled later is speed, never the answer.) */
+enum { FN_GIVE_UP = 256, FN_PAID = 4 };
+static int fn_score, fn_score_form = -1;
+static void fn_paid(void) { fn_score = fn_score > FN_PAID ? fn_score - FN_PAID : 0; }
 static int fn_reduce(Net *n, Port *rx, int nred, int64_t limit, int *changed) {
   int r = fn_reduce_body(n, rx, nred, limit, changed);
   xing_on = 0; nxing = 0;
@@ -7431,6 +7439,8 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
     if (!root_mode && !lin_precompile_depth) {
       N = n; dkey = dk_key(n, F, appy, fun_arity(F));
       if (dk_has(dkey)) { DBG("declined before: the call is the net's\n"); y_decline(n, p1, p2, changed); continue; }
+      if (lin_form_line != fn_score_form) { fn_score_form = lin_form_line; fn_score = 0; }
+      if (fn_score >= FN_GIVE_UP) { y_decline(n, p1, p2, changed); continue; }
     }
     /* (the call WITH its arguments first, when some are not numbers yet: that unit is the one that runs, and a
        function of data or of functions compiles no other way -- the function alone is the fallback) */
@@ -7531,6 +7541,7 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
             free(xa);
             net_link(n, val, out, 1);
             net_drop(n, cl);
+            fn_paid();
             DBG("folded a call with %d expression argument%s -> %s\n", nexpr, nexpr == 1 ? "" : "s", c2->kind == 5 ? "a structure" : "a word");
             lin_fold_bump(); folded++; (*changed)++; n->steps++;
             continue;
@@ -7561,7 +7572,10 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
       if (!y_call(n, p1, p2, &h, &appy, &F)) { ok = 0; break; }   /* forcing rewrote the call itself */
     }
     if (!ok) {
-      if (!c) dk_add(dkey);                            /* (the function itself does not compile: remembered) */
+      if (!c) {                                        /* (the function itself does not compile: remembered) */
+        dk_add(dkey);
+        if (++fn_score == FN_GIVE_UP) DBG("too many declines here: the rest of this expression's calls are the net's\n");
+      }
       y_decline(n, p1, p2, changed);
       continue;
     }
@@ -7581,6 +7595,7 @@ static int fn_reduce_body(Net *n, Port *rx, int nred, int64_t limit, int *change
     if (n->tag[out.node] == ROOT) form_note(n, c, args, c->arity);
     net_link(n, val, out, 1);
     net_drop(n, call);                                  /* erases the call chain, Y and F behind it */
+    fn_paid();
     DBG("folded a call of arity %d -> %s\n", c->arity, c->kind == 5 ? "a structure" : "a word");
     lin_fold_bump(); folded++; (*changed)++; n->steps++;
   }
