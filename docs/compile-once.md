@@ -35,25 +35,17 @@ principal to principal and waited for demand that never came, each step stacked 
 those duplications could be retired.  Such a pair can only annihilate, so the reducer now does it at once
 (`ann_drain`, `src/net.c`; test `test/net_memory.sh`).
 
-**Still growing on the net: a function passed along and applied.**  `(loop (sub n 1) f (f a))` keeps about 100 nodes a
-step and takes quadratically longer on the net alone.  Compiled, which is the default, it is flat.
+**Still growing on the net: a function with an operator in it, passed along and applied.**  With `f` as
+`(\x (add x 1))`, `(loop (sub n 1) f (f a))` keeps about 100 nodes a step on the net alone, and takes quadratically
+longer.  Passed functions without operators (identity, nested lambdas, `if`) are flat, and compiled, which is the
+default, all are flat.  What is known:
 
-## Done so far: large definitions are shared
-
-A definition whose expansion reaches `SHARE_NODES` (20,000 term nodes) is bound once per top-level form and referred to
-by name (`src/main.c`, `LIN_SHARE` to change it, 0 to copy everything).  Smaller ones are still copied.
-
-| helpers returning numbers | copied | shared |
-|---------------------------|--------|--------|
-| 12 levels                 | 794 MB | 166 MB |
-| 20 levels                 | out of memory | 300 MB |
-
-Helpers returning datatypes, 12 levels: about 8 GB on the net, now 267 MB compiled.  Inline, the unit was one function
-making 4,096 calls in a row, past the nesting the code writer takes, and for a unit holding data it gave up without
-saying so.  It now says so under `LIN_FN_DEBUG`, and compiles the unit again with the helpers as functions.
-
-The threshold is high on purpose.  Sharing small definitions breaks compiling `examples/linden/three.lin`: applied at
-run time, a shared function is copied piece by piece, and the compiler cannot read a half-copied one.
+- `f` reaches step k through k duplicators, and its body is copied piece by piece as each application demands it.
+- An operator folded inside a half-copied body discards that copy's lambdas, leaving the duplicator that fed their
+  variables with one input cut.  Those duplicators carry labels the core cannot retire, so each step's stays, with
+  the number it holds (about 19 nodes a step for `(add x 0)`, 96 for `(add x 1)`).
+- Copying a closed function whole when it is passed on, instead of piece by piece, is the likely fix.  It is a change
+  to the reducer and is not designed.
 
 ## What was tried
 
