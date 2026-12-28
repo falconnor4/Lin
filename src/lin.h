@@ -123,6 +123,7 @@ typedef struct {
      so there is no collector: a node is freed by the rule that consumes it, or by the eraser that reaches
      it.  Erasure is not demand-filtered (garbage is never demanded, and must still be reclaimed). */
   int *era; int era_top, era_cap;
+  int *ann; int ann_top, ann_cap;   /* queued pairs that only cancel (src/net.c, ann_drain) */
   /* Slots freed and not yet reusable (see net_flush_free).  A pending node keeps its tag and its wires:
      a reader that held a port into a pair a rule just consumed follows the consumed node's old wire one
      hop to where the value went (net_force_val), so wiping it at once would lose the value. */

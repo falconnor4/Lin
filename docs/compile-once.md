@@ -29,24 +29,14 @@ memory a step.
 one; one fuzzer program ran past 200 s where the net takes 4 s.  The declines of one expression are now bounded
 (`FN_GIVE_UP`), and it takes 12 s.
 
-**The net itself keeps memory for a value it passes along unread.**  `(define loop (\n (\f (if (eq n 0) 0
-(loop (sub n 1) f)))))` keeps about 185 nodes a step on the net (`LIN_FN_OFF=1`), whether `f` is a number or a
-function; a loop whose every argument is read each step stays flat.  Compiled, which is the default, it is flat too
-(about 900 nodes at 100,000 and at 1,000,000 steps), so this reaches the loops the compiler declines.
+**The net kept memory for a value it passed along unread (fixed).**  `(define loop (\n (\f (if (eq n 0) 0
+(loop (sub n 1) f)))))` kept about 185 nodes a step on the net (`LIN_FN_OFF=1`).  The cause: two fans of one label met
+principal to principal and waited for demand that never came, each step stacked one more fan above them, and none of
+those duplications could be retired.  Such a pair can only annihilate, so the reducer now does it at once
+(`ann_drain`, `src/net.c`; test `test/net_memory.sh`).
 
-What is known:
-
-- Each step stacks one more duplicator on the unread value.  While the chain waits, the duplication it belongs to
-  cannot be retired, so that step's copy of the function body stays wired to the program.  It is not unreachable:
-  `net_sweep` run during the loop frees nothing.
-- When the loop ends and discards the value, most of it is freed.  About 2 duplicators a step stay unreachable
-  until the net itself is freed.
-- Rewriting the recursion (argument order, passing through the branches, returning the value) changes nothing.
-- Firing the waiting pairs early is **not** a fix: out of demand order the reducer prints wrong results, even when
-  restricted to pairs that look like numbers.  Forcing the numbers at the foot of the chains through the ordinary
-  demand walk is safe but frees nothing.
-
-A fix belongs to the reducer's duplication bookkeeping (`src/net.c`), and is not designed yet.
+**Still growing on the net: a function passed along and applied.**  `(loop (sub n 1) f (f a))` keeps about 100 nodes a
+step and takes quadratically longer on the net alone.  Compiled, which is the default, it is flat.
 
 ## What was tried
 

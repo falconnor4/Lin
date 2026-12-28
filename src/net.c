@@ -393,6 +393,7 @@ void net_init(Net *n, int cap) {
   memset(n->drv, 0, sizeof n->drv);
   n->nheld = 0;
   n->era = NULL; n->era_top = n->era_cap = 0;
+  n->ann = NULL; n->ann_top = n->ann_cap = 0;
   n->pend = NULL; n->pend_top = n->pend_cap = 0;
   n->fx = NULL;
   net_alloc(n, ROOT, scope_nil());
@@ -413,7 +414,7 @@ void net_free(Net *n) {
   memset(n->drv, 0, sizeof n->drv);
   free(n->tag); free(n->wire); free(n->scope); free(n->act); free(n->dead); free(n->dem); free(n->vport); free(n->rootn); free(n->act_of); free(n->dem_out);
   free(n->lv_parent); free(n->lv_depth); free(n->lv_bit); free(n->lv_hash); free(n->lv_ndup); free(n->lv_jump);
-  free(n->root); free(n->era); free(n->pend);
+  free(n->root); free(n->era); free(n->ann); free(n->pend);
   fx_free(n);
 }
 
@@ -499,6 +500,10 @@ static void act_push(Net *n, Port a, Port b) {
     n->act = realloc(n->act, (size_t)(n->actcap = n->actcap ? n->actcap * 2 : 256) * sizeof(Port));
   n->act[n->atop++] = a; n->act[n->atop++] = b;
   n->act_of[a.node] = n->act_of[b.node] = n->atop - 2;
+  if (n->tag[a.node] == DUP && n->tag[b.node] == DUP && n->scope[a.node] == n->scope[b.node]) {   /* (see ann_drain) */
+    if (n->ann_top >= n->ann_cap) n->ann = realloc(n->ann, (size_t)(n->ann_cap = n->ann_cap ? n->ann_cap * 2 : 256) * sizeof(int));
+    n->ann[n->ann_top++] = a.node;
+  }
 }
 
 /* Take node v's queued pair out of `act` (swap the last pair into the hole).  A pair leaves the queue
@@ -1843,6 +1848,23 @@ int wave_snapshot(Net *n, Port **out, int *cap) {
 
 static int64_t net_reduce_body(Net *n, int64_t limit);
 
+/* PARTNERS THAT MEET are cancelled at once, demanded or not.  Two fans of one label, principal to principal, can
+   only annihilate: nothing else can reach either first, so when it is done changes no result, and it allocates
+   nothing, so it cannot unroll a definition the way firing a copy out of turn would.  Left to demand it was a
+   leak: a value a recursion passes along unread gathered one fan per call above such a pair, and the duplications
+   those fans belong to were never retired (measured: `(loop (sub n 1) f)` kept 185 nodes a step, now none). */
+static void ann_drain(Net *n) {
+  if (in_parallel || n->pins) return;   /* (a pinned reader holds ports into the net: as era_drain) */
+  while (n->ann_top > 0) {
+    int v = n->ann[--n->ann_top], i = v < n->nn && !n->dead[v] ? n->act_of[v] : -1;
+    if (i < 0) continue;
+    Port a = n->act[i], b = n->act[i + 1];
+    if (n->tag[a.node] != DUP || n->tag[b.node] != DUP || n->scope[a.node] != n->scope[b.node] || !redex_live(n, a, b)) continue;
+    act_drop(n, v);
+    if (net_interact(n, a, b)) n->steps++;
+  }
+}
+
 /* Only the OUTERMOST call may reclaim or publish: a nested call is entered from a driver's reducer
    or from net_force, and readback holds ports of its own while net_force runs. */
 
@@ -1871,6 +1893,7 @@ static int64_t net_reduce_body(Net *n, int64_t limit) {
     while (n->atop > 0 && n->steps < limit) {
       int before = changed;
       if (reduce_depth == 1) nested_reduce = 0;
+      ann_drain(n);
       era_drain(n);
       net_mark_demand(n); unsigned int dsnap = n->dem_stamp;   /* the snapshot's stamp: a driver's force bumps the live one */
       int cnt = n->dem_cnt ? wave_snapshot(n, &curr, &curr_cap) : 0;   /* 98% of waves emit nothing: skip the (exported, un-inlinable) call */
@@ -2033,6 +2056,7 @@ Net *net_copy(const Net *n) {
   net_level_set(c, n->nlv, n->lv_parent + 1, n->lv_bit + 1);   /* rebuild the trie: parents precede children, ids reload directly */
   c->act = NULL; c->actcap = c->atop = 0; c->steps = 0; c->dem_out = NULL; c->dem_cnt = c->dem_cap = 0; c->act_of = malloc((size_t)c->cap * sizeof(int)); memset(c->act_of, 0xff, (size_t)c->cap * sizeof(int));
   c->root = NULL; c->nroot = 0; c->rootcap = 0; c->free_head = -1; c->nfree = 0; c->pend_head = -1; c->pins = 0;
+  c->ann = NULL; c->ann_top = c->ann_cap = 0;
   c->era = NULL; c->era_top = c->era_cap = 0; c->pend = NULL; c->pend_top = c->pend_cap = 0;
   for (int i = 0; i < n->era_top; i++) era_note(c, n->era[i]);
   /* The copy starts with its own state: a table keyed by node index belongs to the net it came
