@@ -418,5 +418,70 @@ done
 printf '%s\n' '(define r5 (\n (\g (if (eq n 0) g (r5 (sub n 1) (\x6 (g x6)))))))' '(r5 5 (\x26 (r5 7 (\x27 x26) 0)) 0)' > "$TMP/wr.lin"
 got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/wr.lin" 2>&1 | head -c 200)
 [ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL wr: '$got', want '=> 0'"; }
+# FOUND BY test/fuzz_data.py, each with a cold native cache so the unit is built:
+#   an empty list handed to a list the compiler made a vector was its tag, not a vector (a segfault);
+#   a cons cell rebuilt as a constructor with a tag word kept one field where the other layout had it (a wrong answer);
+#   a list without end ran the stack out between the runtime's looks at it (a segfault, where the net answers);
+#   a program's constructor taking a library constructor's name took over the library's patterns (an error).
+printf '%s\n' '(define r1 (\f (\l (match l (nil nil) ((cons h t) (r1 f t))))))' '(define sl (\l (\a (match l (nil a) ((cons h t) (sl t 0))))))' '(sl (r1 (\x -3) nil) 0)' > "$TMP/d1.lin"
+printf '%s\n' '(datatype Sh (sa (x num)) (sb (x num) (y num)) (sc))' '(define r6 (\n (cons n (r6 0))))' '(match (match (r6 12) ((cons h t) (sa h)) (nil (sa 0))) ((sa x) x) ((sb y z) 0) (sc -1))' > "$TMP/d2.lin"
+printf '%s\n' '(define first (\l (match l (nil 0) ((cons h t) h))))' '(define r1 (\n (cons n (r1 (add n 1)))))' '(first (r1 5))' > "$TMP/d3.lin"
+printf '%s\n' '(datatype (Tr a) (tleaf) (tnode (v a) (l Tr a) (r Tr a)))' '(aget (array 40 (match (tnode 3 tleaf tleaf) (tleaf 0) ((tnode v l r) v))) 39)' > "$TMP/d4.lin"
+for c in d1:0 d2:12 d3:5 d4:3; do
+  n=${c%:*}
+  got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-$n" timeout 120 "$LIN_BIN" "$TMP/$n.lin" 2>&1 | head -c 200)
+  [ "$got" = "=> ${c#*:}" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $n: '$got', want '=> ${c#*:}'"; }
+done
+# A FUNCTION ARGUMENT THAT IS COMPUTED -- `(pick 1)` choosing between two lambdas -- is specialised to like one
+# written there.  Declined, the loop ran on the net, whose closure arithmetic is soft: 100,000 steps ran out of memory.
+printf '%s\n' '(define loop (\n (\f (\a (if (eq n 0) a (loop (sub n 1) f (f a)))))))' '(define pick (\k (if (eq k 0) (\x (add x 1)) (\x (mul x 3)))))' '(loop 100000 (pick 1) 1)' > "$TMP/pick.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/pick.lin" 2>&1 | head -c 200)
+[ "$got" = "=> -3665183052406099839" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL pick: '$got'"; }
+# A LIST A CLOSURE CAPTURES is a vector like any other: `u`, read by the function mapped over the range, was left as
+# cells, and every row walked it cell by cell (bench/spectralnorm.lin).  The answer, and that it is the vector now.
+printf '%s\n' '(define row (\i (\j (\u (\acc (match u (snil acc) ((scons h t) (row i (add j 1) t (add acc (mul (add i j) h))))))))))' '(define av (\n (\u (smap (\i (row i 0 u 0)) (srange 0 n)))))' '(define power (\k (\n (\u (if (eq k 0) u (power (sub k 1) n (av n u)))))))' '(ssum (power 3 100 (srange 0 100)))' > "$TMP/capt.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/capt.lin" 2>&1 | head -c 200); net=$(LIN_FN_OFF=1 timeout 120 "$LIN_BIN" "$TMP/capt.lin" 2>&1 | head -c 200)
+[ "$got" = "$net" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL capt: compiled '$got', net '$net'"; }
+# A CALL READ IN WHILE ANOTHER COMPILES: reading a data argument reduced the net, a call met there compiled a unit of
+# its own, and the first call's argument array -- sized from counts that unit had reset -- was written past its end.
+cat > "$TMP/reent.lin" <<'LIN'
+(datatype (Tr a) (tleaf) (tnode (v a) (l Tr a) (r Tr a)))
+(datatype Sh (sa (x num)) (sb (x num) (y num)) (sc))
+(define sumlist (\l (\a 0)))
+(define sumtree (\t (match t (tleaf 1) ((tnode v a b) (sumtree a)))))
+(define sumarr (\v (\i (\a 0))))
+(define r1 (\n (\k (if (leq n 0) tleaf (tnode k tleaf (r1 0 k))))))
+(define r8 (\n (\k tleaf)))
+(sumtree (tnode 0 (r1 (band 1 7) (match sc ((sa x15) 0) ((sb y16 z17) 12) (sc 0))) (r1 (band -2 7) (match sc ((sa x22) 0) ((sb y23 z24) 0) (sc 0)))))
+LIN
+got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-reent" timeout 120 "$LIN_BIN" "$TMP/reent.lin" 2>&1 | head -c 200)
+[ "$got" = "=> 1" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL reent: '$got', want '=> 1'"; }
+# A VECTOR LEAVING THROUGH A BRANCH: a call under a `match` kept returning a vector where cells were read, and the
+# program printed a function.  (`r1` builds a list; one arm of the match is it, and the match is a cell's rest.)
+printf '%s\n' '(define sl (\l (\a (match l (nil a) ((cons h t) (sl t (add (mul a 31) h)))))))' '(define r1 (\f (\l (match l (nil nil) ((cons h t) (cons (f h) (r1 f t)))))))' '(sl (cons 1 (match (r1 (\x x) (cons -3 nil)) ((cons h u) (r1 (\x 0) nil)) (nil nil))) 0)' > "$TMP/branch.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/branch.lin" 2>&1 | head -c 200)
+[ "$got" = "=> 1" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL branch: '$got', want '=> 1'"; }
+# DECLINES WITHOUT END: a recursion whose calls differ at every level was compiled for, and declined, thousands of
+# times -- over 200 s, where the net alone takes 4.  One expression's declines are bounded now.
+cat > "$TMP/declines.lin" <<'LIN'
+(datatype T (leaf (v num)) (node (l T) (r T) (w num)))
+(datatype P (pr (a num) (b num)))
+(datatype L (lnil) (lcons (h num) (t L)))
+(define tree1 (\k (if (lt k 2) (mod k k) (sub (tree1 (sub k 1)) (tree1 (sub k 2))))))
+(define pb2 (\k (if (eq k 0) lnil (lcons (mod k 8) (pb2 (sub k 1))))))
+(define cl3 (\l (match l ((lcons 4 (lcons q rest)) (sub (add q q) (cl3 rest))) ((lcons a (lcons q rest)) (add (band q a) (cl3 rest))) ((lcons a lnil) (bor a a)) (lnil 5))))
+(define nm4 (\k (match k (4 (band 0 11)) (1 (bor -9 21)) (j (if (lt j 2) j (add (nm4 (sub j 1)) (nm4 (sub j 2))))))))
+(define build5 (\k (if (eq k 0) snil (scons (mul (div k 7) (mul k k)) (build5 (sub k 1))))))
+(define map6 (\s (match s (snil snil) ((scons h t) (scons (mod (mod 6 7) 2) (map6 t))))))
+(define filter7 (\s (match s (snil snil) ((scons h t) (if (gt (add 22 5) (bxor h 3)) (scons h (filter7 t)) (filter7 t))))))
+(define fold8 (\s (\a (match s (snil a) ((scons h t) (fold8 t (band (div a 7) h)))))))
+(define build9 (\k (if (eq k 0) snil (scons k (build9 (sub k 1))))))
+(define map10 (\s (match s (snil snil) ((scons h t) (scons (mul (mul h h) (bor h h)) (map10 t))))))
+(define filter11 (\s (match s (snil snil) ((scons h t) (if (eq (bor h h) h) (scons h (filter11 t)) (filter11 t))))))
+(define fold12 (\s (\a (match s (snil a) ((scons h t) (fold12 t (bor h (mul -1 -4))))))))
+(sub (bxor (bxor (add (tree1 2) (cl3 (pb2 6))) (nm4 5)) (let ((l (filter7 (map6 (build5 9))))) (add (fold8 l 0) (fold8 l 1)))) (let ((l (map10 (map10 (build9 5628))))) (add (fold12 l 0) (fold12 l 1))))
+LIN
+got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-declines" timeout 150 "$LIN_BIN" "$TMP/declines.lin" 2>&1 | head -c 200)
+[ "$got" = "=> -31" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL declines: '$got', want '=> -31'"; }
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail

@@ -581,26 +581,50 @@ static Term *expand(Term *t, Guard *g);
    expansion, on the names.  A definition being expanded right now (a cycle) stays a name: term_fix
    closes it. */
 static int in_meaning;
-typedef struct { Def *d; const char *name; } MeaningDef;
-static MeaningDef *gm; static int ngm, cgm, gm_on;
-static const char *m_name(Def *d) { return lin_internf(" m:%s", d->name); }
-static int gm_has(Def *d) { for (int i = 0; i < ngm; i++) if (gm[i].d == d) return 1; return 0; }
+typedef struct { Def *d; const char *name; int code; } SharedDef;   /* code: shared ordinary code (" c:"), not a meaning (" m:") */
+static SharedDef *gm; static int ngm, cgm, gm_on;
+static const char *shared_name(Def *d, int code) { return lin_internf(code ? " c:%s" : " m:%s", d->name); }
+static int gm_has(Def *d, int code) { for (int i = 0; i < ngm; i++) if (gm[i].d == d && gm[i].code == code) return 1; return 0; }
 static Term *expand_def_body(Def *d, int meaning, int *owned);
-static void gm_need(Def *d);
-static void gm_scan(const Term *t) {                /* every " m:" name an expansion refers to is bound */
+static void gm_need(Def *d, int code);
+static void gm_scan(const Term *t) {                /* every shared name an expansion refers to is bound */
   if (!t) return;
-  if (t->type == TVAR && !strncmp(t->name, " m:", 3)) { Def *d = def_find(t->name + 3); if (d) gm_need(d); return; }
+  if (t->type == TVAR && t->name[0] == ' ' && (t->name[1] == 'm' || t->name[1] == 'c') && t->name[2] == ':') {
+    Def *d = def_find(t->name + 3); if (d) gm_need(d, t->name[1] == 'c'); return; }
   gm_scan(t->l); gm_scan(t->r);
 }
-static void gm_need(Def *d) {
-  if (gm_has(d)) return;
+static void gm_need(Def *d, int code) {
+  if (gm_has(d, code)) return;
   int owned = 0;
-  Term *e = expand_def_body(d, 1, &owned);
+  Term *e = expand_def_body(d, !code, &owned);
   if (!e || owned) { if (owned) term_free(e); return; }   /* (an uncacheable one is expanded in place: see expand) */
   gm_scan(e);                                       /* its dependencies first: they are bound outside it */
-  if (gm_has(d)) return;
+  if (gm_has(d, code)) return;
   if (ngm >= cgm) gm = realloc(gm, (size_t)(cgm = cgm ? cgm * 2 : 16) * sizeof *gm);
-  gm[ngm++] = (MeaningDef){ d, m_name(d) };
+  gm[ngm++] = (SharedDef){ d, shared_name(d, code), code };
+}
+
+/* A LARGE DEFINITION IS SHARED CODE TOO.  Copied into each place that names it, a definition that names another
+   twice holds two copies of everything under it, and definitions naming definitions double at every level: ten
+   small ones were 380,000 nodes before the first step, and a game's build reached gigabytes.  One whose expansion
+   is large is bound once per top-level form, as a meaning is, and referred to by name; a smaller one is copied, so
+   a use costs a bounded amount and the whole is linear in the source.
+   What a driver reads by its SHAPE is never shared, whatever its size: an operator's definition, and the pieces
+   of a protocol (`_cl_cons`, any `_` name). */
+#define SHARE_NODES 20000
+static int tsize(const Term *t, int cap) { int n = 0; while (t && n < cap) { n += 1 + tsize(t->l, cap - n - 1); t = t->r; } return n; }
+static int is_protocol_def(const Def *d) {
+  const char *base = strrchr(d->name, '.'); base = base ? base + 1 : d->name;
+  if (base[0] == '_') return 1;
+  const Term *t = d->term;                          /* `\a.. ((\_op ..) operands)` */
+  while (t && t->type == TLAM && t->name[0] != '_') t = t->l ? t->l : t->r;
+  while (t && t->type == TAPP) t = t->l;
+  return t && t->type == TLAM && t->name[0] == '_';
+}
+static int share_nodes = -1;
+static int shares(const Def *d, const Term *x) {
+  if (share_nodes < 0) { const char *e = getenv("LIN_SHARE"); share_nodes = e ? atoi(e) : SHARE_NODES; }
+  return share_nodes && !d->rec && d->term && d->term->type == TLAM && !is_protocol_def(d) && tsize(x, share_nodes) >= share_nodes;
 }
 
 static Term *expand(Term *t, Guard *g) {
@@ -619,7 +643,8 @@ static Term *expand(Term *t, Guard *g) {
     Term *x = expand_def_body(d, in_meaning, &owned);
     if (!x) return NULL;
     if (owned || d->compiled) { if (gm_on) gm_scan(x); return x; }
-    if (in_meaning && gm_on) { gm_need(d); return term_new(TVAR, m_name(d), NULL, NULL); }   /* see in_meaning */
+    if (in_meaning && gm_on) { gm_need(d, 0); return term_new(TVAR, shared_name(d, 0), NULL, NULL); }   /* see in_meaning */
+    if (!in_meaning && gm_on && shares(d, x)) { gm_need(d, 1); return term_new(TVAR, shared_name(d, 1), NULL, NULL); }
     if (gm_on) gm_scan(x);
     return term_copy(x);
   }
@@ -675,7 +700,7 @@ static Term *expand_def_body(Def *d, int meaning, int *owned) {
        (match l (cons h t) A) (nil B)  ->  ((match l (cons h t) \x.A) (nil \x.B)) x      x after each arm's fields
 
    which is the same term up to beta, with x used once.  Only binders of the form itself are lifted, never a
-   protocol binder (`_op`, `_k`, ...: their shapes are what the fold drivers read) nor a shared meaning (" m:"). */
+   protocol binder (`_op`, `_k`, ...: their shapes are what the fold drivers read) nor a shared definition (" m:", " c:"). */
 typedef struct { const char **v; int n, cap; } LbNames;
 static LbNames lb_scope, lb_inner;
 /* (a fixpoint's own binder -- the `f` of `(Y \f. ..)` -- stays where it is: it is the knot, which nothing gains from
@@ -698,7 +723,7 @@ static int lb_lifts(const char *s) {               /* the innermost binder of s 
   return 0;
 }
 static void lb_add(LbNames *L, const char *s) { if (!lb_has(L, s)) lb_push(L, s); }
-static int lb_liftable(const char *s) { return s && s[0] && !shrink_protocol(s) && strncmp(s, " m:", 3); }
+static int lb_liftable(const char *s) { return s && s[0] && !shrink_protocol(s) && strncmp(s, " m:", 3) && strncmp(s, " c:", 3); }
 static int lb_binds(const Term *t) { return (t->type == TLAM || t->type == TLET) && t->name && t->name[0]; }
 static void lb_free(const Term *t, LbNames *out) {   /* the enclosing binders t uses */
   for (; t; t = t->r) {
@@ -778,11 +803,11 @@ static void lb_walk(Term **tp) {
 
 Term *expand_defs(Term *t) {
   /* one set of shared meanings per top-level form (see in_meaning); a nested call keeps its own */
-  MeaningDef *sgm = gm; int sn = ngm, sc = cgm, son = gm_on;
+  SharedDef *sgm = gm; int sn = ngm, sc = cgm, son = gm_on;
   gm = NULL; ngm = cgm = 0; gm_on = 1;
   Guard g = {0}; Term *res = expand(t, &g); free(g.names);
   for (int i = ngm - 1; i >= 0; i--)                /* dependencies come first in gm: they end up outermost */
-    res = term_new(TLET, gm[i].name, term_copy(gm[i].d->expanded_sh), res);
+    res = term_new(TLET, gm[i].name, term_copy(gm[i].code ? gm[i].d->expanded : gm[i].d->expanded_sh), res);
   free(gm);
   gm = sgm; ngm = sn; cgm = sc; gm_on = son;
   if (!getenv("LIN_NO_SHRINK")) { occ_walk(res); res = shrink(res); }  /* (see shrink, occ_walk) */
@@ -992,7 +1017,7 @@ static Type *resolve_dt_type(Type *ty, Type **params) {
   return ty;                                        /* TVR / TLINK */
 }
 static void process_datatype(Term *t) {
-  lin_ctor_prog = !quiet_forms;
+  lin_ctor_prog = !quiet_forms && !parse_std;
   int arity = (t->annot) ? (int)(intptr_t)t->annot : 0;    /* (datatype (Name p..) ..) arity; default 0 */
   nominal_register(t->name, arity);                         /* declare `Name` nominal with arity */
   int m = 0; for (Term *c = t->l; c; c = c->r) m++;
@@ -1432,7 +1457,7 @@ static int lazy_register(const char *full, const char *src) {
 /* Load what a name, as a program spells it here, would resolve to -- if a pending module supplies the first
    candidate in lookup order. */
 static int lazy_try(const char *cand) {               /* 1: this candidate settles the lookup */
-  if (lookup_raw(cand)) return 1;
+  { Def *d = lookup_raw(cand); if (d && !(parse_std && d->prog && !d->std)) return 1; }   /* (the library's own reads are not the program's) */
   int m = lz_get(cand);
   if (m < 0 || lzm[m].loaded) return 0;
   lzm[m].loaded = 1;
@@ -1597,11 +1622,11 @@ static int load_file(const char *path) {
   snprintf(dir_stack[dir_sp++], PATH_MAX, "%s", dir);
   const char *prev_ns = curr_ns; int prev_n_open = n_open_ns;
   const char *prev_file = lin_parse_file; lin_parse_file = lin_intern(path, strlen(path));
-  int prev_std = parse_std; parse_std = in_std_dir(full);
+  int prev_std = parse_std; lin_ctor_std = parse_std = in_std_dir(full);
   int q0 = nannq;
   parse_forms(src, form_cb, NULL);
   annot_flush(q0, 1);
-  lin_parse_file = prev_file; parse_std = prev_std;
+  lin_parse_file = prev_file; lin_ctor_std = parse_std = prev_std;
   curr_ns = prev_ns; n_open_ns = prev_n_open;
   if (dir_sp > 0) dir_sp--;
   free(src);

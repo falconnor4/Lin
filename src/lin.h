@@ -123,6 +123,7 @@ typedef struct {
      so there is no collector: a node is freed by the rule that consumes it, or by the eraser that reaches
      it.  Erasure is not demand-filtered (garbage is never demanded, and must still be reclaimed). */
   int *era; int era_top, era_cap;
+  int *ann; int ann_top, ann_cap;   /* queued pairs that only cancel (src/net.c, ann_drain) */
   /* Slots freed and not yet reusable (see net_flush_free).  A pending node keeps its tag and its wires:
      a reader that held a port into a pair a rule just consumed follows the consumed node's old wire one
      hop to where the value went (net_force_val), so wiping it at once would lose the value. */
@@ -533,6 +534,7 @@ int64_t lin_ctor_register(const char *dt, const char *name, int m, int i, int k)
 const LinCtor *lin_ctor_info(int64_t id);                                          /* NULL: no such ID */
 int64_t lin_ctor_lookup(const char *name);
 extern int lin_ctor_prog;   /* set by the loader: a constructor registered now is the program's (it wins a lookup by name) */
+extern int lin_ctor_std;    /* set by the loader: the library is being read, and a constructor name there is the library's */
 /* The core's own list datatype (src/main.c, builtin_list): its constructors' IDs, 0 before it is declared. */
 extern int64_t lin_list_cons_id, lin_list_nil_id;
 /* The constructor's FIELD TYPES as descriptors (type_desc), concatenated: what lets a reader print a value of a

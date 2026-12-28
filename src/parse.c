@@ -223,9 +223,9 @@ static int64_t ctor_find(const char *name) {
   return cid;
 }
 /* the latest declaration of constructor i of datatype dt (as lin_ctor_lookup: the latest wins) */
-static int64_t ctor_of(const char *dt, int i) {
+static int64_t ctor_of(const char *dt, int i, int prog) {
   int64_t best = 0;
-  for (int64_t id = 1; lin_ctor_info(id); id++) { const LinCtor *c = lin_ctor_info(id); if (c->i == i && !strcmp(c->dt, dt)) best = id; }
+  for (int64_t id = 1; lin_ctor_info(id); id++) { const LinCtor *c = lin_ctor_info(id); if (c->i == i && c->prog == prog && !strcmp(c->dt, dt)) best = id; }
   return best;
 }
 static Pat *pat_new(int kind, const char *name) { Pat *p = calloc(1, sizeof *p); p->kind = kind; p->name = name; return p; }
@@ -339,7 +339,7 @@ static Term *pcompile(const char **vs, int nv, PRow *rows, int nr) {
     out = pvar(vs[c]);
     char ctx[sizeof PCTXMSG]; memcpy(ctx, PCTXMSG, sizeof ctx);
     for (int i = 0; i < m; i++) {
-      int64_t cid = ctor_of(dt, i); const LinCtor *ci = lin_ctor_info(cid); int k = ci->k;
+      int64_t cid = ctor_of(dt, i, c0->prog); const LinCtor *ci = lin_ctor_info(cid); int k = ci->k;
       PRow *sp = malloc((size_t)nr * sizeof *sp); int ns = 0, nv2 = nv - 1 + k;
       for (int j = 0; j < nr; j++) {
         Pat *q = rs[j].ps[c];
@@ -503,7 +503,7 @@ static Term *parse_field_form(int with) {
     if (strcmp(ci->dt, c0->dt)) { char m[sizeof PMSG]; snprintf(m, sizeof m, "with: '%s' is a field of '%s' and '%s' of '%s'", fs[0], c0->dt, fs[i], ci->dt); pfail(m); } }
   int m = c0->m; Pat **pats = malloc(sizeof *pats * (size_t)m); PArm *arms = calloc((size_t)m, sizeof *arms);
   for (int i = 0; i < m; i++) {
-    int64_t cid = ctor_of(c0->dt, i); const LinCtor *ci = lin_ctor_info(cid);
+    int64_t cid = ctor_of(c0->dt, i, c0->prog); const LinCtor *ci = lin_ctor_info(cid);
     FieldRow *r = fields_of(ci->name);
     for (int x = 0; x < nf; x++) if (!r || field_ix(r, fs[x]) < 0) {
       char msg[sizeof PMSG]; snprintf(msg, sizeof msg, "%s: '%s' has no field '%s' (every constructor of '%s' must have it)", form, ci->name, fs[x], c0->dt); pfail(msg); }
