@@ -3689,6 +3689,11 @@ static int bool_const_port(const Net *n, Port p) {
   Port x = dhop(n, W(n, (Port){b.node, 2}));
   return x.port == 1 && (x.node == a.node || x.node == b.node);
 }
+/* The answer is kept by LAMBDA, per compile.  Asking evaluates the value, and that evaluation asks again about the
+   arguments of the calls it meets: asked afresh each time the work multiplied at every level of calls inside calls,
+   and no fuel bounded it, a trial read giving its fuel back (fuzz_net seed 41: nothing in minutes).  A lambda asked
+   about while it is being asked about is taken for a function, which is safe: specialising a callee to it is beta. */
+static unsigned char *isf_of; static unsigned *isf_at; static int isf_cap; static unsigned isf_gen;
 static int is_fun_value(V *v) {
   if (!v) return 0;
   if (v->k == V_FIX) return v->nargs == 0;
@@ -3697,11 +3702,18 @@ static int is_fun_value(V *v) {
   { int nl = 0; Port q = (Port){v->lam, 0}, mb, mid; int ml;
     for (int i = 0; i < N->nn && is(N, q, LAM, 0); i++) { nl++; q = dhop(N, W(N, (Port){q.node, 2})); }
     if (nl && marker_app(q, &mb, &ml, &mid)) return 0; }            /* a constructor value: data */
+  int lam = v->lam;
+  if (lam >= isf_cap) { int c = N->nn * 2 + 64; if (c <= lam) c = lam * 2 + 64;
+    isf_of = realloc(isf_of, (size_t)c); isf_at = realloc(isf_at, (size_t)c * sizeof *isf_at);
+    memset(isf_at + isf_cap, 0, (size_t)(c - isf_cap) * sizeof *isf_at); isf_cap = c; }
+  if (isf_at[lam] == isf_gen) return isf_of[lam];
+  isf_at[lam] = isf_gen; isf_of[lam] = 1;
   int sf = failed, snf = nfun, seid = eid; int64_t sfu = fuel; int ok = 0, isf = 1; fail_quiet++;
   const_int(v, &ok); if (!failed && ok) isf = 0;
   failed = 0; if (isf) { const_bool(v, &ok); if (!failed && ok) isf = 0; }
   failed = 0; if (isf && ffi_expr(v)) isf = 0;
   failed = sf; fuel = sfu; fun_rollback(snf); (void)seid; fail_quiet--;
+  isf_of[lam] = (unsigned char)isf;
   return isf;
 }
 /* is v a condition: a comparison, a choice between conditions, or one of the two boolean constants? */
@@ -6063,6 +6075,7 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
   fl_did = 0; hp_did = 0;
   N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
   helpers_reset();
+  isf_gen++;
   kt_on = aports && (lin_io_looping || kt_force) && !getenv("LIN_FN_NO_KT"); kt_n = 0;
   /* a one-time compile: the budget only stops an evaluation that does not end */
   DBG("compile F=%d (net %d nodes)%s%s\n", F, n->nn, aports ? " with its arguments" : "", kt_on ? " (in a loop: its constants a table)" : "");
@@ -6082,6 +6095,11 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
     failed = 0; nfun = 0;
     if (memocap) memset(memo, 0, (size_t)memocap * sizeof *memo);
     memon = 0;
+    /* ... and the functions themselves are read again: a closure read above holds the values the read forced, and
+       one of them may be a call of a function numbered then (`((\x \y (bxor x x)) (r1 id 6))` as r1's argument:
+       the call of r1 at id was number 0, which is now r1 at this closure, and it called itself for ever). */
+    for (int k = 0, ar = known ? fun_arity(F) : 0; k < ar && !failed; k++) if (known[k]) known[k] = eval(aports[k], NULL);
+    if (failed || nfun) { if (nfun) declined("a function argument that is computed by a recursion"); arena_free(); return NULL; }
   }
   nesh = 0; esh_data = 0; n_inp = 0; inp_on = aports != NULL;
   int *rt_of = NULL;
