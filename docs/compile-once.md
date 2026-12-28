@@ -48,8 +48,9 @@ by name (`src/main.c`, `LIN_SHARE` to change it, 0 to copy everything).  Smaller
 | 12 levels                 | 794 MB | 166 MB |
 | 20 levels                 | out of memory | 300 MB |
 
-Helpers returning datatypes: 11 levels, 391 MB to 111 MB.  **At 12 levels the unit still does not compile**, shared or
-not, and the net runs it in about 8 GB; the compiler declines without saying why.  That is the next thing to fix.
+Helpers returning datatypes, 12 levels: about 8 GB on the net, now 267 MB compiled.  Inline, the unit was one function
+making 4,096 calls in a row, past the nesting the code writer takes, and for a unit holding data it gave up without
+saying so.  It now says so under `LIN_FN_DEBUG`, and compiles the unit again with the helpers as functions.
 
 The threshold is high on purpose.  Sharing small definitions breaks compiling `examples/linden/three.lin`: applied at
 run time, a shared function is copied piece by piece, and the compiler cannot read a half-copied one.

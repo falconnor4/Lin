@@ -31,5 +31,16 @@ shared_nodes=$(echo "$out" | sed -n 's/.* \([0-9]*\) nodes (.*/\1/p')
 checks=$((checks+1))
 case "$out" in "$copied"*) ;; *) echo "FAIL net_memory: 13 levels of helpers: '$(echo "$out" | head -c 100)' where copying them answers '$copied'"; fail=1 ;; esac
 if [ -z "$shared_nodes" ] || [ "$shared_nodes" -gt 400000 ]; then echo "FAIL net_memory: 13 levels of helpers: ${shared_nodes:-no} nodes"; fail=1; fi
+# THE SAME OVER A DATATYPE, 12 levels: inline, the unit was one function making 4,096 calls in a row -- too deeply
+# nested to write, given up without a word, and left to the net (8 GB).  It is compiled with the helpers as functions.
+{ printf '(load "std/std.lin")\n(data p2 (mk a b))\n(define h0 (\\p (match p ((mk a b) (mk (add a 1) (add b 2))))))\n'
+  for k in $(seq 1 12); do printf '(define h%d (\\p (match (h%d p) ((mk a b) (h%d (mk b (band a 255)))))))\n' $k $((k-1)) $((k-1)); done
+  printf '(define go (\\i (\\r (if (eq i 0) r (go (sub i 1) (match (h12 (mk r i)) ((mk a b) (band (add a b) 255))))))))\n(go 20 1)\n'
+} > "$TMP/structs.lin"
+out=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" --bench "$TMP/structs.lin" 2>&1)
+nodes=$(echo "$out" | sed -n 's/.* \([0-9]*\) nodes (.*/\1/p')
+checks=$((checks+1))
+case "$out" in "=> 211"*) ;; *) echo "FAIL net_memory: 12 levels of helpers over a datatype: '$(echo "$out" | head -c 100)'"; fail=1 ;; esac
+if [ -z "$nodes" ] || [ "$nodes" -gt 400000 ]; then echo "FAIL net_memory: 12 levels of helpers over a datatype: ${nodes:-no} nodes"; fail=1; fi
 [ "$fail" -eq 0 ] && echo "net_memory: OK ($checks checks: the net no larger for more steps, or for deeper helpers)"
 exit $fail

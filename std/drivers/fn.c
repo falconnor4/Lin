@@ -299,6 +299,7 @@ static size_t ar_used, ar_budget;
 #define FN_INLINE_MB 256                             /* past this, helpers are compiled once and called (SHARED HELPERS) */
 static size_t ar_full(void) { const char *b = getenv("LIN_FN_MEM_MB"); return (size_t)(b && atoi(b) > 0 ? atoi(b) : 1024) << 20; }
 static int mem_hit;                                  /* the attempt passed its budget: said aloud if nothing compiles */
+static int big_hit;                                  /* the attempt's code could not be written: too deeply nested */
 /* (A decline is not an error and is not reported -- but this one can turn a two-second build into one that takes the
    machine's memory, the net doing what the unit would have, so it says so, once a place.) */
 static void mem_warn(void) {
@@ -6022,10 +6023,10 @@ static Compiled *compile_fn_ex2(Net *n, int F, const Port *aports, const int *an
   vop_used = 0;
   /* Everything inline first, the code a unit has always been; only one too large for that shares its helpers. */
   size_t full = ar_full(), first = (size_t)FN_INLINE_MB << 20;
-  ar_budget = full < first ? full : first; hp_off = 1;
+  ar_budget = full < first ? full : first; hp_off = 1; big_hit = 0;
   Compiled *r = compile_fn_ex1(n, F, aports, anum);
-  if (!r && mem_hit && !gen_deferred) {
-    ar_budget = full; hp_off = 0; mem_hit = 0; vop_used = 0;
+  if (!r && (mem_hit || big_hit) && !gen_deferred) {
+    ar_budget = full; hp_off = 0; mem_hit = 0; big_hit = 0; vop_used = 0;
     r = compile_fn_ex1(n, F, aports, anum);
     if (!r && hp_did && !gen_deferred) { hp_off = 1; vop_used = 0; r = compile_fn_ex1(n, F, aports, anum); }   /* (the retries below are inline too) */
   }
@@ -6344,6 +6345,10 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
         if (r) r->strict = funs[0].strict;
       }
       nsite = 0; emitting = 0; fscope++;
+      /* (not written: with everything inline one function nests as deep as the calls it makes in a row, past what
+         emit_region will write -- 4096 helper calls, twelve levels of helpers naming helpers.  Compiled again with
+         the helpers as functions of their own, see compile_fn_ex2) */
+      if (!ok) { big_hit = 1; DBG("declined: an expression nested too deeply to write\n"); }
       if (!ok || data || aports || nfv[0]) goto done;
       fp_tails_of(funs[0].body); ok = emit_region(&pb, &pre, funs[0].body, 1, 4096); free(fp_tail); fp_tail = NULL;
       if (ok) {
