@@ -38,6 +38,22 @@ those duplications could be retired.  Such a pair can only annihilate, so the re
 **Still growing on the net: a function passed along and applied.**  `(loop (sub n 1) f (f a))` keeps about 100 nodes a
 step and takes quadratically longer on the net alone.  Compiled, which is the default, it is flat.
 
+## Done so far: large definitions are shared
+
+A definition whose expansion reaches `SHARE_NODES` (20,000 term nodes) is bound once per top-level form and referred to
+by name (`src/main.c`, `LIN_SHARE` to change it, 0 to copy everything).  Smaller ones are still copied.
+
+| helpers returning numbers | copied | shared |
+|---------------------------|--------|--------|
+| 12 levels                 | 794 MB | 166 MB |
+| 20 levels                 | out of memory | 300 MB |
+
+Helpers returning datatypes: 11 levels, 391 MB to 111 MB.  **At 12 levels the unit still does not compile**, shared or
+not, and the net runs it in about 8 GB; the compiler declines without saying why.  That is the next thing to fix.
+
+The threshold is high on purpose.  Sharing small definitions breaks compiling `examples/linden/three.lin`: applied at
+run time, a shared function is copied piece by piece, and the compiler cannot read a half-copied one.
+
 ## What was tried
 
 Sharing helpers in the net (one `let` per helper, as operators' meanings are shared) bounds the net.  The compiler

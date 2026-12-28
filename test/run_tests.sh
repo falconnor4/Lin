@@ -166,7 +166,7 @@ rm -f "$FD_LOG"
 # Tier 2.73: memory the net must give back (test/net_memory.sh).
 # ----------------------------------------------------------------------------
 if NM_OUT=$(bash test/net_memory.sh "$LIN_BIN" 2>&1); then
-  pass=$((pass+1)); total_checks=$((total_checks + 3)); echo "PASS test/net_memory.sh ($NM_OUT)"
+  pass=$((pass+1)); total_checks=$((total_checks + 4)); echo "PASS test/net_memory.sh ($NM_OUT)"
 else
   fail=$((fail+1)); echo "FAIL test/net_memory.sh"; echo "$NM_OUT"
 fi

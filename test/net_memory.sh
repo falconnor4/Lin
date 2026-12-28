@@ -19,5 +19,17 @@ for pass_value in '7' '(\x (add x 1))' '(cons 1 nil)'; do
     echo "FAIL net_memory: passing $pass_value along: ${nodes[0]} nodes at 500 steps, ${nodes[1]} at 2000"; fail=1
   fi
 done
-[ "$fail" -eq 0 ] && echo "net_memory: OK ($checks values passed along a recursion, the net no larger for more steps)"
+# DEFINITIONS NAMING DEFINITIONS TWICE.  Copied into every use they double at every level (13 levels: 3 million nodes
+# before the first step); a large one is bound once and shared, so the net stops growing with the depth.
+{ printf '(define h0 (\\r (\\i (add (aget r i) 1))))\n'
+  for k in $(seq 1 13); do printf '(define h%d (\\r (\\i (add (h%d r i) (mul 2 (h%d r (add i 1)))))))\n' $k $((k-1)) $((k-1)); done
+  printf '(define go (\\i (\\r (if (eq i 0) r (go (sub i 1) (aset r 3 (band (h13 r i) 255)))))))\n(aget (go 3 (array 40 1)) 3)\n'
+} > "$TMP/helpers.lin"
+out=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" --bench "$TMP/helpers.lin" 2>&1)
+copied=$(LIN_SHARE=0 LIN_NO_CACHE=1 timeout 300 "$LIN_BIN" "$TMP/helpers.lin" 2>&1 | head -1)
+shared_nodes=$(echo "$out" | sed -n 's/.* \([0-9]*\) nodes (.*/\1/p')
+checks=$((checks+1))
+case "$out" in "$copied"*) ;; *) echo "FAIL net_memory: 13 levels of helpers: '$(echo "$out" | head -c 100)' where copying them answers '$copied'"; fail=1 ;; esac
+if [ -z "$shared_nodes" ] || [ "$shared_nodes" -gt 400000 ]; then echo "FAIL net_memory: 13 levels of helpers: ${shared_nodes:-no} nodes"; fail=1; fi
+[ "$fail" -eq 0 ] && echo "net_memory: OK ($checks checks: the net no larger for more steps, or for deeper helpers)"
 exit $fail

@@ -162,6 +162,7 @@ DECLARED = {
     ("std/linden/linden.c", "> 24"): "half of a pixel's alpha byte: what `sprite` counts as solid",
     ("std/linden/linden.c", "<< 24"): "a sprite's place or size far past any screen, refused before it is turned into screen coordinates",
     ("std/drivers/fn.c", "#define HELPER_NODES 400"): "a closed function this large, met twice, is compiled once and called; smaller ones stay inline (a choice about code size, not a limit)",
+    ("src/main.c", "#define SHARE_NODES 20000"): "a definition expanding to this many term nodes is bound once per form and shared; smaller ones are copied (a choice about sharing, not a limit)",
     ("src/main.c", "#define PATH_MAX 4096"): "POSIX path length, restated for hosts without limits.h",
     ("src/main.c", "<< 30"): "rlimit request: a 1 GB stack, capped at whatever the OS allows",
     ("src/io.c", "> 20000"): "net_reify_data's recursion depth: the C stack it walks on; deeper data is left as it is, not rebuilt",
