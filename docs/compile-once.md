@@ -35,17 +35,12 @@ principal to principal and waited for demand that never came, each step stacked 
 those duplications could be retired.  Such a pair can only annihilate, so the reducer now does it at once
 (`ann_drain`, `src/net.c`; test `test/net_memory.sh`).
 
-**Still growing on the net: a function with an operator in it, passed along and applied.**  With `f` as
-`(\x (add x 1))`, `(loop (sub n 1) f (f a))` keeps about 100 nodes a step on the net alone, and takes quadratically
-longer.  Passed functions without operators (identity, nested lambdas, `if`) are flat, and compiled, which is the
-default, all are flat.  What is known:
-
-- `f` reaches step k through k duplicators, and its body is copied piece by piece as each application demands it.
-- An operator folded inside a half-copied body discards that copy's lambdas, leaving the duplicator that fed their
-  variables with one input cut.  Those duplicators carry labels the core cannot retire, so each step's stays, with
-  the number it holds (about 19 nodes a step for `(add x 0)`, 96 for `(add x 1)`).
-- Copying a closed function whole when it is passed on, instead of piece by piece, is the likely fix.  It is a change
-  to the reducer and is not designed.
+**A function with an operator in it, passed along and applied, is flat too.**  With `f` as `(\x (add x 1))`,
+`(loop (sub n 1) f (f a))` used to keep about 100 nodes a step on the net alone, and took quadratically longer.
+Folding the operator in a half-copied body leaves the duplication that fed its variable with one dead side, under
+an *instance* label (a definition's label under a call's), and only fresh and call labels could be retired.  An
+instance's label now can be too, once its call has no duplicator left: after that no duplicator of the instance can
+be made, so the set of them is whole.  `test/net_memory.sh` holds the case.
 
 ## What was tried
 
