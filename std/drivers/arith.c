@@ -574,6 +574,27 @@ static void force_spine(Net *n, Port argp) {
   free(ops);
 }
 
+/* IS THE HEAD'S ARGUMENT AN OPERAND LIST?  Asked before anything is forced.  The head's shape (lin_pat_op_head) is one
+   ordinary code can have too -- `\x ((\unused e) x)` -- and forcing the argument of such a function computes what it
+   throws away: `(k (w -4))` never ended.  An operator's argument is a list already built, whose first slot names an
+   operator, or one not built yet: `_cl_cons` applied to two arguments.  Nothing here forces an application. */
+static int operand_list(Net *n, int app) {
+  Port l = net_dhop(n, wire_at(n, app, 2));
+  if (!IN_NET(n, l.node) || n->dead[l.node]) return 0;
+  if (n->tag[l.node] == LAM && l.port == 0) { const char *fn; Port ops; return op_head_of(n, app, &fn, &ops); }
+  for (int k = 0; k < 2; k++) {                       /* ((_cl_cons head) tail) */
+    if (n->tag[l.node] != APP || l.port != 1) return 0;
+    l = net_dhop(n, wire_at(n, l.node, 0));
+    if (!IN_NET(n, l.node) || n->dead[l.node]) return 0;
+  }
+  for (int k = 0; k < 4; k++) {                       /* \h.\t.\c.\n. */
+    if (n->tag[l.node] != LAM || l.port != 0) return 0;
+    l = net_dhop(n, wire_at(n, l.node, 2));
+    if (!IN_NET(n, l.node) || n->dead[l.node]) return 0;
+  }
+  return n->tag[l.node] == APP;
+}
+
 /* ---- LinDriver hooks ---- */
 
 /* claim: an `_op` head or an `_ffi` closure redex, recognized BY SHAPE.  The core hands wave pairs in
@@ -727,6 +748,7 @@ static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *cha
     if (net_wire(n, (Port){lam, 0}).node != app || net_wire(n, (Port){app, 0}).node != lam) continue;
     int ffi = head_is_ffi(n, lam);
     Val v; int ev = EV_NO;
+    int op = !ffi && lin_pat_op_head(n, (Port){lam, 0}, NULL) && operand_list(n, app);
     /* FORCE FIRST, READ AFTER.  Reading a compiled operand list means walking structure that is still
        a chain of applications, and every read forces the slot it reads -- which rebuilds the very
        cells the walk is standing on.  One up-front pass (force_spine forces the list, its cells and
@@ -737,11 +759,11 @@ static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *cha
       net_link(n, (Port){lam, 0}, (Port){app, 0}, 1);   /* held, as found before */
       continue;
     }
-    if (!ffi && lin_precompile_depth == 0 && lin_pat_op_head(n, (Port){lam, 0}, NULL)) {
+    if (op && lin_precompile_depth == 0) {
       Port list = wire_at(n, app, 2);
       if (IN_NET(n, list.node)) force_spine(n, list);
     }
-    if (!ffi && lin_pat_op_head(n, (Port){lam, 0}, NULL)) ev = op_eval(n, lam, app, &v);
+    if (op) ev = op_eval(n, lam, app, &v);
     else if (ffi) ev = ffi_eval(n, lam, &v, NULL, 0);
     /* A NOT-READY FOLD IS LEFT ALONE WHILE A BUILD MARKER IS UP, which is what a build KEEPS: β-ing it
        would replace the `_op`/`_ffi` head with the pure-Lin body, and the artifact would have lost the

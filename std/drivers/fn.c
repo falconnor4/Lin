@@ -3855,12 +3855,24 @@ static int compile_body_spec(int G, Env *outer, V **known, unsigned bools) {
 static int compile_body(int G, Env *outer) { return compile_body_spec(G, outer, NULL, 0); }
 /* A full call of the recursive function G (closure genv): the copy its function arguments select (`target`, the
    copy making a self call, when they are its own), and the call over the rest. */
+/* A READ THAT GOES ROUND.  A fan the net has not opened yet can lead a read back to where it started with a new
+   environment each time, so no thunk is found busy and no answer remembered: two calls each read the other's argument
+   for as long as there was fuel, every level dearer than the last (a variable is found by walking the environment),
+   and the program never finished (test/fuzz_net.py seed 100 program 180, seed 107 program 57).  Calls read inside one
+   another's arguments nest as deep as the source writes them (51 at most over the test suite), so past CALL_NEST the
+   read is going round.  The whole attempt is then given up: a speculative read hands its fuel back, and would be
+   tried again from every level. */
+#define CALL_NEST 512
+static int call_nest, went_round;
 static V *fix_call(int G, Env *genv, int target, Lz **args, int ar) {
   V **known = NULL;
+  if (went_round || call_nest >= CALL_NEST) { went_round = 1; ctx_fails++; fail("a call's argument leads back to the call"); return NULL; }
+  call_nest++;
   for (int i = 0; i < ar; i++) {
-    V *av = force(args[i]); if (!av) return NULL;
+    V *av = force(args[i]); if (!av) { call_nest--; return NULL; }
     if (is_fun_value(av)) { if (!known) known = A(sizeof(V *) * (size_t)ar); known[i] = av; }
   }
+  call_nest--;
   unsigned bools = 0;
   for (int i = 0; i < ar && i < (int)(sizeof bools * 8); i++) if (!(known && known[i]) && is_bool_value(force(args[i]))) bools |= 1u << i;
   int fid = target >= 0 && !(bools & ~funs[target].bools) && known_eq(funs[target].known, known, ar) ? target : compile_body_spec(G, genv, known, bools);
@@ -6073,7 +6085,7 @@ static Compiled *compile_fn_kt(Net *n, int F, const Port *aports, const int *anu
 }
 static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *anum) {
   fl_did = 0; hp_did = 0;
-  N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
+  N = n; failed = 0; went_round = 0; call_nest = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
   helpers_reset();
   isf_gen++;
   kt_on = aports && (lin_io_looping || kt_force) && !getenv("LIN_FN_NO_KT"); kt_n = 0;
@@ -7110,7 +7122,7 @@ static int const_tree(const Expr *e, int depth) {   /* constructors and numbers 
   return 1;
 }
 static int const_data(Net *n, Port p) {             /* does this value read as pure data? (a speculative read) */
-  N = n; failed = 0; fuel = 1000000; nfun = 0; eid = 0; sh_g++; hc_reset(); inp_on = 0; hp_on = 0; hp_did = 0;
+  N = n; failed = 0; went_round = 0; call_nest = 0; fuel = 1000000; nfun = 0; eid = 0; sh_g++; hc_reset(); inp_on = 0; hp_on = 0; hp_did = 0;
   fail_quiet++; V *v = eval(p, NULL); Expr *x = v && !failed ? to_expr(v) : NULL; fail_quiet--;
   int ok = x && !failed && const_tree(x, 0);
   failed = 0; nfun = 0; arena_free(); hc_reset();
