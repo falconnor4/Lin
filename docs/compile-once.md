@@ -35,25 +35,12 @@ principal to principal and waited for demand that never came, each step stacked 
 those duplications could be retired.  Such a pair can only annihilate, so the reducer now does it at once
 (`ann_drain`, `src/net.c`; test `test/net_memory.sh`).
 
-**Still growing on the net: a function passed along and applied.**  `(loop (sub n 1) f (f a))` keeps about 100 nodes a
-step and takes quadratically longer on the net alone.  Compiled, which is the default, it is flat.
-
-## Done so far: large definitions are shared
-
-A definition whose expansion reaches `SHARE_NODES` (20,000 term nodes) is bound once per top-level form and referred to
-by name (`src/main.c`, `LIN_SHARE` to change it, 0 to copy everything).  Smaller ones are still copied.
-
-| helpers returning numbers | copied | shared |
-|---------------------------|--------|--------|
-| 12 levels                 | 794 MB | 166 MB |
-| 20 levels                 | out of memory | 300 MB |
-
-Helpers returning datatypes, 12 levels: about 8 GB on the net, now 267 MB compiled.  Inline, the unit was one function
-making 4,096 calls in a row, past the nesting the code writer takes, and for a unit holding data it gave up without
-saying so.  It now says so under `LIN_FN_DEBUG`, and compiles the unit again with the helpers as functions.
-
-The threshold is high on purpose.  Sharing small definitions breaks compiling `examples/linden/three.lin`: applied at
-run time, a shared function is copied piece by piece, and the compiler cannot read a half-copied one.
+**A function with an operator in it, passed along and applied, is flat too.**  With `f` as `(\x (add x 1))`,
+`(loop (sub n 1) f (f a))` used to keep about 100 nodes a step on the net alone, and took quadratically longer.
+Folding the operator in a half-copied body leaves the duplication that fed its variable with one dead side, under
+an *instance* label (a definition's label under a call's), and only fresh and call labels could be retired.  An
+instance's label now can be too, once its call has no duplicator left: after that no duplicator of the instance can
+be made, so the set of them is whole.  `test/net_memory.sh` holds the case.
 
 ## What was tried
 

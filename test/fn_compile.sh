@@ -483,5 +483,24 @@ cat > "$TMP/declines.lin" <<'LIN'
 LIN
 got=$(LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native-declines" timeout 150 "$LIN_BIN" "$TMP/declines.lin" 2>&1 | head -c 200)
 [ "$got" = "=> -31" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL declines: '$got', want '=> -31'"; }
+# A FUNCTION ARGUMENT THAT CAPTURES A CALL OF THE SAME RECURSION: the compiler's trial read of the argument numbered
+# the captured call's function, threw the functions away and kept the value -- which then named the outer one, and
+# the unit called itself until the stack ran out (fuzz_net seed 42).
+printf '%s\n' '(define r1 (\f (\n (if (eq n 0) 0 (add (f n) (r1 f 0))))))' '(r1 ((\x (\y (bxor x x))) (r1 (\z z) 6)) 5)' > "$TMP/capcall.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/capcall.lin" 2>&1 | head -c 200)
+[ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL capcall: '$got', want '=> 0'"; }
+# TRIAL READS WITHOUT END: asking whether an argument is a function evaluated it, which asked again about every call
+# it met, at no cost to any budget -- the work multiplied with each level (fuzz_net seed 41: nothing in minutes).
+printf '%s\n' '(define r1 (\n (\g (if (eq n 0) g (r1 0 (\x2 0))))))' '(define r4 (\n (\g (if (leq n 0) g (r4 (sub n 1) (\x5 (if (gt x5 (r1 0 g 0)) 0 n)))))))' '(r4 0 (if (leq (r4 7 (\x11 x11) -2) 0) 0 (\x15 x15)) 0)' > "$TMP/trial.lin"
+got=$(LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" "$TMP/trial.lin" 2>&1 | head -c 200)
+[ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL trial: '$got', want '=> 0'"; }
+# CALLS THAT EACH READ THE OTHER'S ARGUMENT: a fan the net had not opened led the compiler's read round from one call's
+# argument to the other's and back, for as long as there was fuel (fuzz_net seed 100 program 180, seed 107 program 57).
+printf '%s\n' '(define r1 (\n (\a ((if (eq 0 0) (\b 0) (\b (r1 0 0))) 0))))' '(define r3 (\n (\a (if (leq n 0) a (r3 (sub n 1) (div 0 (r1 0 a)))))))' '((\f27 (f27 4)) (\x28 (r3 x28 0)))' > "$TMP/round1.lin"
+printf '%s\n' '(define r2 (\n (\a ((if (leq 0 0) (\b 0) (\b (r2 0 0))) 0))))' '(define r5 (\n (\a (if (eq n 0) (if (leq a 0) 0 7) (r5 (sub n 1) (band 0 (r2 6 a)))))))' '(if (geq 0 (r5 6 -3)) 0 3)' > "$TMP/round2.lin"
+for p in round1 round2; do
+  got=$(LIN_NO_CACHE=1 timeout 60 "$LIN_BIN" "$TMP/$p.lin" 2>&1 | head -c 200)
+  [ "$got" = "=> 0" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL $p: '$got', want '=> 0'"; }
+done
 if [ "$fail" -eq 0 ]; then echo "fn_compile: OK ($pass checks: programs compiled from their nets equal the net's own answers, at every thread count)"; else echo "fn_compile: $fail of $((pass+fail)) failed"; fi
 exit $fail

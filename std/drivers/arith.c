@@ -727,6 +727,7 @@ static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *cha
     if (net_wire(n, (Port){lam, 0}).node != app || net_wire(n, (Port){app, 0}).node != lam) continue;
     int ffi = head_is_ffi(n, lam);
     Val v; int ev = EV_NO;
+    int op = !ffi && lin_pat_op_head(n, (Port){lam, 0}, NULL) && lin_pat_op_list(n, app);
     /* FORCE FIRST, READ AFTER.  Reading a compiled operand list means walking structure that is still
        a chain of applications, and every read forces the slot it reads -- which rebuilds the very
        cells the walk is standing on.  One up-front pass (force_spine forces the list, its cells and
@@ -737,11 +738,11 @@ static int arith_reduce(Net *n, Port *redexes, int nred, int64_t limit, int *cha
       net_link(n, (Port){lam, 0}, (Port){app, 0}, 1);   /* held, as found before */
       continue;
     }
-    if (!ffi && lin_precompile_depth == 0 && lin_pat_op_head(n, (Port){lam, 0}, NULL)) {
+    if (op && lin_precompile_depth == 0) {
       Port list = wire_at(n, app, 2);
       if (IN_NET(n, list.node)) force_spine(n, list);
     }
-    if (!ffi && lin_pat_op_head(n, (Port){lam, 0}, NULL)) ev = op_eval(n, lam, app, &v);
+    if (op) ev = op_eval(n, lam, app, &v);
     else if (ffi) ev = ffi_eval(n, lam, &v, NULL, 0);
     /* A NOT-READY FOLD IS LEFT ALONE WHILE A BUILD MARKER IS UP, which is what a build KEEPS: β-ing it
        would replace the `_op`/`_ffi` head with the pure-Lin body, and the artifact would have lost the

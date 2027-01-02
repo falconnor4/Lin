@@ -58,6 +58,7 @@ static int op_head_of(Net *n, Port app, const char **fn, Port *ops) {
   *fn = NULL;
   *ops = (Port){-1, 0};
   if (app.node < 0 || app.node >= n->nn || n->dead[app.node] || n->tag[app.node] != APP) return 0;
+  if (!lin_pat_op_list(n, app.node)) return 0;   /* (before the read, which forces) */
   if (!net_read_cell(n, WIRE(n, ((Port){app.node, 2})), &head, &tail)) return 0;
   *fn = lin_op_fn((int)net_read_int(n, head, LIN_ENC_NUM));
   *ops = tail;

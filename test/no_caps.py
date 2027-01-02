@@ -96,6 +96,7 @@ DECLARED = {
     ("std/drivers/fn.c", ">= 64"): "the fork pool's spin before an idle worker yields its core (a pause, not a limit on any data)",
     ("std/drivers/fn.c", "> 20000"): "how deep the free-variable walk of a shared value goes (fv_of, WHAT A SHARED VALUE READS): deeper, the value is keyed by its whole environment as before -- less sharing, never a refusal; it bounds the walk's C stack",
     ("std/drivers/fn.c", "<< 22"): "the free-variable walks a run may take before it pays for them by evaluating (FV_FLOOR, WHAT A SHARED VALUE READS): past it a set is unknown and its value keyed by the whole environment as before -- less sharing, never a refusal; it bounds the walk where one compile is redone thousands of times",
+    ("std/drivers/fn.c", "#define CALL_NEST 512"): "how deep the compiler reads calls inside one another's arguments before it takes the read to be going round a cycle (A READ THAT GOES ROUND; 51 at most over the suite): deeper, the unit declines and the net computes the same answer",
     ("std/drivers/fn.c", "name[64]"): "an FFI name read to match against the float rows: a longer name is no row (the read declines)",
     ("std/drivers/fn.c", "lit[64]"): "a float literal's text: a longer one makes the compiler decline, and the net computes it",
     ("std/drivers/fn.c", "> 4096"): "a parallel element loop's claim size, at most: a claim is about a sixteenth of a thread's share, and 4096 elements keep the last claims short enough to balance uneven elements (a claim's cost, not a size the data must fit)",

@@ -24,6 +24,8 @@ static void fx_rebuild(Net *n);
 static int net_derive_step(Net *n, int at, int bit);
 static void fx_dirty_fan(Net *n, int fan);
 static inline int lv_is_fresh(const Net *n, Scope s);
+static inline int fx_tracked(const Net *n, Scope s);
+static void fx_call_done(Net *n, Scope call);
 static Scope call_new_level(Net *n, int call);
 static int inst_name_call(Net *n, int cur, int c);
 static int reduce_depth;  /* how deep the reducer is; only the outermost may publish or reclaim */
@@ -486,7 +488,7 @@ Port net_alloc(Net *n, int tag, Scope sc) {
   dc_touch_node(n, id);
   n->tag[id] = tag; n->dead[id] = 0; n->scope[id] = sc;
   if (tag == DUP && (int)sc < n->lvcap) __atomic_fetch_add(&n->lv_ndup[sc], 1, __ATOMIC_RELAXED);   /* (no interning in a wave: lvcap holds) */
-  if (tag == DUP && sc && lv_is_fresh(n, sc)) fx_alloc_note(n, id);
+  if (tag == DUP && sc && fx_tracked(n, sc)) fx_alloc_note(n, id);
   for (int i = 0; i < 3; i++) n->wire[id * 3 + i] = NONE;
   return (Port){id, 0};
 }
@@ -576,7 +578,7 @@ static void fx_alloc_note(Net *n, int id) { if (in_parallel) ib_push(&t_fx[my_ti
 static void node_free(Net *n, int v) {
   if (v <= 0 || v >= n->nn || n->dead[v] == 2) return;
   dc_touch_node(n, v);
-  if (n->tag[v] == DUP && (int)n->scope[v] < n->lvcap) n->lv_ndup[n->scope[v]]--;
+  if (n->tag[v] == DUP && (int)n->scope[v] < n->lvcap && !--n->lv_ndup[n->scope[v]] && n->fx) fx_call_done(n, n->scope[v]);
   if (n->tag[v] == DUP && n->fx) fx_dirty_fan(n, v);
   act_drop(n, v);
   /* its demand roots go (in order): searched from the top, where a force's root is, and only as far as the
@@ -718,6 +720,17 @@ struct LinFresh {
 };
 static inline int lv_is_fresh(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && n->lv_bit[s] >= 3; }
 static inline int lv_is_call(const Net *n, Scope s) { return s && (int)s <= n->nlv && !n->lv_parent[s] && n->lv_bit[s] == 4; }
+/* A duplication the core may retire as a whole: a fresh label's, or an INSTANCE's -- a label under a call's, made
+   when the call's fan crossed a fan of the definition (inst_derive) -- which becomes one once the call has no fan
+   left: an instance's fans are copies of instance fans or are derived through the call's fan, so then no new one
+   can appear (fx_check).  Without it a function handed along a recursion and applied kept, on the net, one such
+   duplication a step for ever (the operator folded in a half-copied body leaves it one dead side). */
+static inline int lv_call_of(const Net *n, Scope s) {
+  if (!s || (int)s > n->nlv || !n->lv_parent[s]) return 0;
+  int t = (int)s; while (n->lv_parent[t]) t = n->lv_parent[t];
+  return n->lv_bit[t] == 4 ? t : 0;
+}
+static inline int fx_tracked(const Net *n, Scope s) { return lv_is_fresh(n, s) || lv_call_of(n, s); }
 static struct LinFresh *fx_get(Net *n) { if (!n->fx) n->fx = calloc(1, sizeof *n->fx); return n->fx; }
 static int fx_set_of(Net *n, Scope lab, int make) {
   struct LinFresh *f = fx_get(n);
@@ -833,6 +846,7 @@ static void dup_rescope(Net *n, int v, Scope s) {
   if ((int)o < n->lvcap) n->lv_ndup[o]--;
   n->scope[v] = s;
   if ((int)s < n->lvcap) n->lv_ndup[s]++;
+  if (fx_tracked(n, s)) fx_alloc_note(n, v);
 }
 /* does any instance level of call label L still label a fan? */
 static int call_instances_live(Net *n, int L) {
@@ -847,15 +861,23 @@ static void fx_note(Net *n, int fan) {
   if (x->n == x->cap) x->v = realloc(x->v, (size_t)(x->cap = x->cap ? x->cap * 2 : 8) * sizeof(int));
   x->v[x->n++] = fan;
 }
-static void fx_dirty_fan(Net *n, int fan) {
-  if (!lv_is_fresh(n, n->scope[fan])) return;
-  int k = fx_set_of(n, n->scope[fan], 0);
-  if (k < 0) return;
+static void fx_dirty_set(Net *n, int k) {
   struct LinFresh *f = n->fx;
   if (f->set[k].dirty) return;
   f->set[k].dirty = 1;
   if (f->ndirty == f->cdirty) f->dirty = realloc(f->dirty, (size_t)(f->cdirty = f->cdirty ? f->cdirty * 2 : 64) * sizeof(int));
   f->dirty[f->ndirty++] = k;
+}
+static void fx_dirty_fan(Net *n, int fan) {
+  if (!fx_tracked(n, n->scope[fan])) return;
+  int k = fx_set_of(n, n->scope[fan], 0);
+  if (k >= 0) fx_dirty_set(n, k);
+}
+/* the last fan of call label `call` is gone: its instances' duplications are closed now -- look at each */
+static void fx_call_done(Net *n, Scope call) {
+  struct LinFresh *f = n->fx;
+  if (in_parallel || !lv_is_call(n, call) || (int)call >= f->dcap) return;
+  for (int l = f->dhead[call]; l; l = f->dnext[l]) { int k = fx_set_of(n, (Scope)l, 0); if (k >= 0) fx_dirty_set(n, k); }
 }
 /* flow at a port: 1 an OUTPUT (a value leaves it), 0 an INPUT, -1 not decided here (a fan, a root) */
 static int fx_flow(const Net *n, Port q) {
@@ -888,13 +910,15 @@ static void fx_check(Net *n, int k) {
     if (v > 0 && v < n->nn && !n->dead[v] && n->tag[v] == DUP && n->scope[v] == x->lab) x->v[m++] = v;
   }
   x->n = m;
+  if (m) { int c = lv_call_of(n, x->lab); if (c && n->lv_ndup[c]) return; }   /* (its call may yet make more: fx_call_done) */
   if (!m) {                                         /* the duplication is over: its label and set are reused */
-    if (n->lv_bit[x->lab] == 4 && call_instances_live(n, (int)x->lab)) {   /* not while an instance of it is live */
+    if (lv_is_call(n, x->lab) && call_instances_live(n, (int)x->lab)) {   /* not while an instance of it is live */
       if (f->nwait == f->cwait) f->wait = realloc(f->wait, (size_t)(f->cwait = f->cwait ? f->cwait * 2 : 64) * sizeof(int));
       f->wait[f->nwait++] = k;
       return;
     }
     f->slot_of[x->lab] = 0;
+    if (n->lv_parent[x->lab]) goto pinned;          /* (an instance's level is a path's: never handed out again) */
     if ((int)x->lab < f->pincap && f->pin[x->lab]) goto pinned;
     if (f->nfreelv == f->cfreelv) f->freelv = realloc(f->freelv, (size_t)(f->cfreelv = f->cfreelv ? f->cfreelv * 2 : 64) * sizeof(Scope));
     f->freelv[f->nfreelv++] = x->lab;
@@ -953,7 +977,7 @@ static void fx_free(Net *n) {
 /* a net made from another's arrays (a copy, a load): its fresh fans, found again */
 static void fx_rebuild(Net *n) {
   fx_free(n);
-  for (int i = 1; i < n->nn; i++) if (!n->dead[i] && n->tag[i] == DUP && lv_is_fresh(n, n->scope[i])) fx_note(n, i);
+  for (int i = 1; i < n->nn; i++) if (!n->dead[i] && n->tag[i] == DUP && fx_tracked(n, n->scope[i])) fx_note(n, i);
   int *top = calloc((size_t)n->nlv + 1, sizeof(int));   /* each call's instance levels (parents precede children) */
   for (int l = 1; l <= n->nlv; l++) {
     top[l] = n->lv_parent[l] ? top[n->lv_parent[l]] : l;

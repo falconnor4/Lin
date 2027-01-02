@@ -123,6 +123,7 @@ static int op_head_of(Net *n, int app, const char **fn, Port *ops) {
   *fn = NULL;
   *ops = (Port){-1, 0};
   if (!NAT_IN(n, app) || n->dead[app] || n->tag[app] != APP) return 0;
+  if (!lin_pat_op_list(n, app)) return 0;   /* (before the read, which forces) */
   if (!net_read_cell(n, wire_at(n, app, 2), &head, &tail)) return 0;
   *fn = lin_op_fn((int)net_read_int(n, head, LIN_ENC_NUM));
   *ops = tail;

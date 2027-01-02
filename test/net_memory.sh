@@ -19,6 +19,22 @@ for pass_value in '7' '(\x (add x 1))' '(cons 1 nil)'; do
     echo "FAIL net_memory: passing $pass_value along: ${nodes[0]} nodes at 500 steps, ${nodes[1]} at 2000"; fail=1
   fi
 done
+# A FUNCTION WITH AN OPERATOR, PASSED ALONG AND APPLIED.  Its body is copied piece by piece, and folding the operator
+# in a half-copied one leaves a duplication with a dead side under an instance label, which nothing retired: about
+# 100 nodes a step, and quadratic time.
+for fn in '(\x (add x 1))' '(\x (bxor x 1))'; do
+  nodes=()
+  for steps in 500 2000; do
+    printf '(define loop (\\n (\\f (\\a (if (eq n 0) a (if (eq a -1) 0 (loop (sub n 1) f (f a))))))))\n(loop %d %s 0)\n' "$steps" "$fn" > "$TMP/applied.lin"
+    out=$(LIN_FN_OFF=1 LIN_NO_CACHE=1 timeout 120 "$LIN_BIN" --bench "$TMP/applied.lin" 2>&1)
+    nodes+=("$(echo "$out" | sed -n 's/.* \([0-9]*\) nodes (.*/\1/p')")
+  done
+  checks=$((checks+1))
+  if [ -z "${nodes[1]}" ] || [ "${nodes[1]}" -gt $(( ${nodes[0]} * 2 )) ]; then
+    echo "FAIL net_memory: applying $fn along: ${nodes[0]} nodes at 500 steps, ${nodes[1]} at 2000"; fail=1
+  fi
+done
+
 # DEFINITIONS NAMING DEFINITIONS TWICE.  Copied into every use they double at every level (13 levels: 3 million nodes
 # before the first step); a large one is bound once and shared, so the net stops growing with the depth.
 { printf '(define h0 (\\r (\\i (add (aget r i) 1))))\n'

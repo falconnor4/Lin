@@ -3689,6 +3689,11 @@ static int bool_const_port(const Net *n, Port p) {
   Port x = dhop(n, W(n, (Port){b.node, 2}));
   return x.port == 1 && (x.node == a.node || x.node == b.node);
 }
+/* The answer is kept by LAMBDA, per compile.  Asking evaluates the value, and that evaluation asks again about the
+   arguments of the calls it meets: asked afresh each time the work multiplied at every level of calls inside calls,
+   and no fuel bounded it, a trial read giving its fuel back (fuzz_net seed 41: nothing in minutes).  A lambda asked
+   about while it is being asked about is taken for a function, which is safe: specialising a callee to it is beta. */
+static unsigned char *isf_of; static unsigned *isf_at; static int isf_cap; static unsigned isf_gen;
 static int is_fun_value(V *v) {
   if (!v) return 0;
   if (v->k == V_FIX) return v->nargs == 0;
@@ -3697,11 +3702,18 @@ static int is_fun_value(V *v) {
   { int nl = 0; Port q = (Port){v->lam, 0}, mb, mid; int ml;
     for (int i = 0; i < N->nn && is(N, q, LAM, 0); i++) { nl++; q = dhop(N, W(N, (Port){q.node, 2})); }
     if (nl && marker_app(q, &mb, &ml, &mid)) return 0; }            /* a constructor value: data */
+  int lam = v->lam;
+  if (lam >= isf_cap) { int c = N->nn * 2 + 64; if (c <= lam) c = lam * 2 + 64;
+    isf_of = realloc(isf_of, (size_t)c); isf_at = realloc(isf_at, (size_t)c * sizeof *isf_at);
+    memset(isf_at + isf_cap, 0, (size_t)(c - isf_cap) * sizeof *isf_at); isf_cap = c; }
+  if (isf_at[lam] == isf_gen) return isf_of[lam];
+  isf_at[lam] = isf_gen; isf_of[lam] = 1;
   int sf = failed, snf = nfun, seid = eid; int64_t sfu = fuel; int ok = 0, isf = 1; fail_quiet++;
   const_int(v, &ok); if (!failed && ok) isf = 0;
   failed = 0; if (isf) { const_bool(v, &ok); if (!failed && ok) isf = 0; }
   failed = 0; if (isf && ffi_expr(v)) isf = 0;
   failed = sf; fuel = sfu; fun_rollback(snf); (void)seid; fail_quiet--;
+  isf_of[lam] = (unsigned char)isf;
   return isf;
 }
 /* is v a condition: a comparison, a choice between conditions, or one of the two boolean constants? */
@@ -3843,12 +3855,24 @@ static int compile_body_spec(int G, Env *outer, V **known, unsigned bools) {
 static int compile_body(int G, Env *outer) { return compile_body_spec(G, outer, NULL, 0); }
 /* A full call of the recursive function G (closure genv): the copy its function arguments select (`target`, the
    copy making a self call, when they are its own), and the call over the rest. */
+/* A READ THAT GOES ROUND.  A fan the net has not opened yet can lead a read back to where it started with a new
+   environment each time, so no thunk is found busy and no answer remembered: two calls each read the other's argument
+   for as long as there was fuel, every level dearer than the last (a variable is found by walking the environment),
+   and the program never finished (test/fuzz_net.py seed 100 program 180, seed 107 program 57).  Calls read inside one
+   another's arguments nest as deep as the source writes them (51 at most over the test suite), so past CALL_NEST the
+   read is going round.  The whole attempt is then given up: a speculative read hands its fuel back, and would be
+   tried again from every level. */
+#define CALL_NEST 512
+static int call_nest, went_round;
 static V *fix_call(int G, Env *genv, int target, Lz **args, int ar) {
   V **known = NULL;
+  if (went_round || call_nest >= CALL_NEST) { went_round = 1; ctx_fails++; fail("a call's argument leads back to the call"); return NULL; }
+  call_nest++;
   for (int i = 0; i < ar; i++) {
-    V *av = force(args[i]); if (!av) return NULL;
+    V *av = force(args[i]); if (!av) { call_nest--; return NULL; }
     if (is_fun_value(av)) { if (!known) known = A(sizeof(V *) * (size_t)ar); known[i] = av; }
   }
+  call_nest--;
   unsigned bools = 0;
   for (int i = 0; i < ar && i < (int)(sizeof bools * 8); i++) if (!(known && known[i]) && is_bool_value(force(args[i]))) bools |= 1u << i;
   int fid = target >= 0 && !(bools & ~funs[target].bools) && known_eq(funs[target].known, known, ar) ? target : compile_body_spec(G, genv, known, bools);
@@ -6061,8 +6085,9 @@ static Compiled *compile_fn_kt(Net *n, int F, const Port *aports, const int *anu
 }
 static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *anum) {
   fl_did = 0; hp_did = 0;
-  N = n; failed = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
+  N = n; failed = 0; went_round = 0; call_nest = 0; fuel = 20000000; nfun = 0; eid = 0; sh_g++; nvar = 0; mr_ntok = 0; hc_reset(); uses_data = 0; rc_bor = NULL; rc_pure = NULL; rc_mt = 0;
   helpers_reset();
+  isf_gen++;
   kt_on = aports && (lin_io_looping || kt_force) && !getenv("LIN_FN_NO_KT"); kt_n = 0;
   /* a one-time compile: the budget only stops an evaluation that does not end */
   DBG("compile F=%d (net %d nodes)%s%s\n", F, n->nn, aports ? " with its arguments" : "", kt_on ? " (in a loop: its constants a table)" : "");
@@ -6082,6 +6107,11 @@ static Compiled *compile_fn_ex1(Net *n, int F, const Port *aports, const int *an
     failed = 0; nfun = 0;
     if (memocap) memset(memo, 0, (size_t)memocap * sizeof *memo);
     memon = 0;
+    /* ... and the functions themselves are read again: a closure read above holds the values the read forced, and
+       one of them may be a call of a function numbered then (`((\x \y (bxor x x)) (r1 id 6))` as r1's argument:
+       the call of r1 at id was number 0, which is now r1 at this closure, and it called itself for ever). */
+    for (int k = 0, ar = known ? fun_arity(F) : 0; k < ar && !failed; k++) if (known[k]) known[k] = eval(aports[k], NULL);
+    if (failed || nfun) { if (nfun) declined("a function argument that is computed by a recursion"); arena_free(); return NULL; }
   }
   nesh = 0; esh_data = 0; n_inp = 0; inp_on = aports != NULL;
   int *rt_of = NULL;
@@ -7092,7 +7122,7 @@ static int const_tree(const Expr *e, int depth) {   /* constructors and numbers 
   return 1;
 }
 static int const_data(Net *n, Port p) {             /* does this value read as pure data? (a speculative read) */
-  N = n; failed = 0; fuel = 1000000; nfun = 0; eid = 0; sh_g++; hc_reset(); inp_on = 0; hp_on = 0; hp_did = 0;
+  N = n; failed = 0; went_round = 0; call_nest = 0; fuel = 1000000; nfun = 0; eid = 0; sh_g++; hc_reset(); inp_on = 0; hp_on = 0; hp_did = 0;
   fail_quiet++; V *v = eval(p, NULL); Expr *x = v && !failed ? to_expr(v) : NULL; fail_quiet--;
   int ok = x && !failed && const_tree(x, 0);
   failed = 0; nfun = 0; arena_free(); hc_reset();
