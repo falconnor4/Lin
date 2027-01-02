@@ -1154,6 +1154,31 @@ static inline Port lin_pat_op_args(const Net *n, int app) {
   return ops;
 }
 
+/* PURE: IS THE ARGUMENT OF A HEAD AT `app` AN OPERAND LIST?  Asked before a driver reads it, because reading forces.
+   The head's shape (lin_pat_op_head) is one ordinary code can have too -- `\x ((\unused e) x)` -- and reading the
+   argument of such a function computes what it throws away: `(k (w -4))` never ended.  An operator's list states its
+   operator in its first slot, as a number already written: a cell built, or `_cl_cons` applied to that number and the
+   rest and not yet built.  (An ordinary list that begins with such a number, handed to such a function, is still read:
+   the net has no names to tell the two by.) */
+static inline int lin_pat_op_index(int64_t c) { return (c >= 0 && c < LIN_OP_N) || (c >= LIN_VOP_FIRST && c <= LIN_VOP_LAST); }
+static inline int lin_pat_op_list(const Net *n, int app) {
+  int64_t code = -1; Port head, rest;
+  if (lin_pat_live(n, app) && n->tag[app] == APP && lin_pat_cell_at(n, net_wire(n, (Port){app, 2}), &head, &rest))
+    return lin_pat_enc_num_nf(n, head, LIN_ENC_NUM, &code) && lin_pat_op_index(code);
+  if (!lin_pat_live(n, app) || n->tag[app] != APP) return 0;
+  Port l = net_dhop((Net *)n, net_wire(n, (Port){app, 2}));
+  if (!lin_pat_live(n, l.node) || n->tag[l.node] != APP || l.port != 1) return 0;
+  Port f = net_dhop((Net *)n, net_wire(n, (Port){l.node, 0}));          /* (_cl_cons index) */
+  if (!lin_pat_live(n, f.node) || n->tag[f.node] != APP || f.port != 1) return 0;
+  if (!lin_pat_enc_num_nf(n, net_wire(n, (Port){f.node, 2}), LIN_ENC_NUM, &code) || !lin_pat_op_index(code)) return 0;
+  Port c = net_dhop((Net *)n, net_wire(n, (Port){f.node, 0}));          /* _cl_cons: \h.\t.\c.\n. */
+  for (int k = 0; k < 4; k++) {
+    if (!lin_pat_live(n, c.node) || n->tag[c.node] != LAM || c.port != 0) return 0;
+    c = net_dhop((Net *)n, net_wire(n, (Port){c.node, 2}));
+  }
+  return 1;
+}
+
 /* The pure NUM reader declared above IS the LIN_ENC_NUM case of the enc-based walk. */
 static inline int lin_pat_num_nf(const Net *n, Port p, int64_t *out) {
   return lin_pat_enc_num_nf(n, p, LIN_ENC_NUM, out);

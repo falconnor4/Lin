@@ -20,5 +20,20 @@ check '(k (w -4))' '=> 1'
 check '(r1 1 (\x12 -3) (w -4))' '=> -3'
 check '(r1 3 (\x12 -3) (w -4))' '=> -3'
 check '(add (k (w -4)) 2)' '=> 3'
+# The same under each driver that reads operators itself, and with an ordinary list for the argument, whose first
+# element is what does not end.
+defs="$defs"'
+(define run2 (\n (\f (\a (if (eq n 0) (f a) (run2 (sub n 1) f a))))))'
+for driver in cpu native simd; do
+  for arg in '(w -4)' '(cons (w -4) nil)'; do
+    printf '(load "std/drivers/driver.lin")\n(set_driver "%s")\n%s\n(run2 2 (\\x ((\\y 7) x)) %s)\n' "$driver" "$defs" "$arg" > "$TMP/d.lin"
+    for off in 1 ""; do
+      checks=$((checks+1))
+      out=$( (ulimit -v 3000000; env ${off:+LIN_FN_OFF=1} LIN_NO_CACHE=1 LIN_NATIVE_CACHE="$TMP/native" timeout 60 "$LIN_BIN" "$TMP/d.lin") 2>&1); rc=$?
+      [ $rc = 0 ] && [ "$(echo "$out" | tail -1)" = "=> 7" ] || { echo "FAIL not_an_operator: $driver $arg ${off:+(compiler off)}: status $rc, '$(echo "$out" | tail -1 | head -c 80)'"; fail=1; }
+    done
+  done
+done
+
 [ $fail = 0 ] && echo "not_an_operator: OK ($checks checks)"
 exit $fail

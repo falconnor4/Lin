@@ -174,7 +174,7 @@ fi
 # ----------------------------------------------------------------------------
 # Tier 2.74: an ordinary function shaped like an operator's head does not compute its argument.
 if NO_OUT=$(bash test/not_an_operator.sh "$LIN_BIN" 2>&1); then
-  pass=$((pass+1)); total_checks=$((total_checks + 8)); echo "PASS test/not_an_operator.sh ($NO_OUT)"
+  pass=$((pass+1)); total_checks=$((total_checks + 20)); echo "PASS test/not_an_operator.sh ($NO_OUT)"
 else
   fail=$((fail+1)); echo "FAIL test/not_an_operator.sh"; echo "$NO_OUT"
 fi
